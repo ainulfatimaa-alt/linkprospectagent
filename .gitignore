@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+
+# Build output
+out/
+dist/
+release/
+*.tsbuildinfo
+
+# Environment / secrets
+.env
+.env.local
+.env.*.local
+
+# Local data
+data/*.sqlite
+data/*.sqlite-journal
+data/*.sqlite-wal
+data/*.sqlite-shm
+data/browser/
+exports/*
+!exports/.gitkeep
+logs/
+!logs/.gitkeep
+
+# Sensitive auth / session files (future LinkedIn / WhatsApp providers)
+*.session
+*.cookies
+*.cookies.json
+auth/
+sessions/
+storage-state*.json
+whatsapp-session/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

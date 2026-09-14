@@ -1,0 +1,9 @@
+packages:
+  - '.'
+
+# Native / postinstall build scripts that are allowed to run (pnpm >= 11).
+# electron: downloads the Electron binary; better-sqlite3: native module; esbuild: platform binary.
+allowBuilds:
+  better-sqlite3: true
+  electron: true
+  esbuild: true

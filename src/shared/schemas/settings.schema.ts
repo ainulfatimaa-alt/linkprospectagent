@@ -1,0 +1,76 @@
+import { z } from 'zod';
+import { DEFAULT_BUSINESS_TIMEZONE, DEFAULT_GROQ_MODEL, LINKEDIN_HARD_DAILY_CEILING } from '../constants/app';
+
+const timeHHMM = z
+  .string()
+  .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Must be a time in HH:MM (24h) format');
+
+const isoDateOrNull = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be a date in YYYY-MM-DD format')
+  .nullable();
+
+/**
+ * The full, typed application settings model. Every setting has a default so
+ * a fresh database can be hydrated and partial updates can be merged safely.
+ */
+export const AppSettingsSchema = z.object({
+  // General
+  businessTimezone: z.string().min(1).default(DEFAULT_BUSINESS_TIMEZONE),
+
+  // Groq
+  groqModel: z.string().min(1).default(DEFAULT_GROQ_MODEL),
+
+  // LinkedIn automation
+  autoSendFirstMessage: z.boolean().default(true),
+  approvalTriggerStage: z.number().int().min(0).max(10).default(1),
+  maxFirstMessagesPerDay: z.number().int().min(0).max(LINKEDIN_HARD_DAILY_CEILING).default(LINKEDIN_HARD_DAILY_CEILING),
+  minimumDelayBetweenMessages: z.number().int().min(30).max(86_400).default(300),
+  activeHoursStart: timeHHMM.default('09:00'),
+  activeHoursEnd: timeHHMM.default('18:00'),
+  pauseAutomation: z.boolean().default(false),
+  linkedinReplyPollMinutes: z.number().int().min(1).max(1440).default(15),
+
+  // LinkedIn browser / session (Phase 2)
+  /** Installed browser to drive: 'auto' tries Chrome, then Edge. Never the user's everyday profile. */
+  linkedinBrowserChannel: z.enum(['auto', 'chrome', 'msedge']).default('auto'),
+  linkedinNavigationTimeoutSeconds: z.number().int().min(10).max(180).default(45),
+  /** How long "Open LinkedIn Login" keeps watching for the user to finish signing in. */
+  linkedinLoginWatchMinutes: z.number().int().min(1).max(60).default(15),
+
+  // LinkedIn daily message ramp
+  messageRampEnabled: z.boolean().default(true),
+  messageRampStartLimit: z.number().int().min(0).max(LINKEDIN_HARD_DAILY_CEILING).default(50),
+  messageRampDailyIncrement: z.number().int().min(0).max(LINKEDIN_HARD_DAILY_CEILING).default(10),
+  messageRampMaximum: z.number().int().min(0).max(LINKEDIN_HARD_DAILY_CEILING).default(LINKEDIN_HARD_DAILY_CEILING),
+  /** YYYY-MM-DD in business timezone; null until automation first runs. Persisted so restarts do not reset the ramp. */
+  messageRampStartDate: isoDateOrNull.default(null),
+
+  // Scheduler / intelligence
+  companyScanIntervalHours: z.number().int().min(1).max(168).default(24),
+  propertyLeadScanIntervalHours: z.number().int().min(1).max(168).default(24)
+});
+
+export type AppSettings = z.infer<typeof AppSettingsSchema>;
+export type AppSettingsKey = keyof AppSettings;
+
+/** Partial update payload accepted from the renderer. */
+export const AppSettingsUpdateSchema = AppSettingsSchema.partial().strict();
+export type AppSettingsUpdate = z.infer<typeof AppSettingsUpdateSchema>;
+
+export const DEFAULT_SETTINGS: AppSettings = AppSettingsSchema.parse({});
+
+/** Cross-field validation that Zod's per-field rules cannot express. */
+export function validateSettingsInvariants(settings: AppSettings): string[] {
+  const problems: string[] = [];
+  if (settings.activeHoursStart >= settings.activeHoursEnd) {
+    problems.push('Active hours start must be earlier than active hours end.');
+  }
+  if (settings.messageRampStartLimit > settings.messageRampMaximum) {
+    problems.push('Ramp start limit cannot exceed the ramp maximum.');
+  }
+  if (settings.messageRampMaximum > settings.maxFirstMessagesPerDay) {
+    problems.push('Ramp maximum cannot exceed the daily hard ceiling (maxFirstMessagesPerDay).');
+  }
+  return problems;
+}
