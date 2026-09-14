@@ -95,6 +95,13 @@ export class ActivityRepository {
     return { items: rows.map(rowToEntry), total };
   }
 
+  listForEntity(entityType: string, entityId: string, limit: number): ActivityEntry[] {
+    const rows = this.db
+      .prepare('SELECT * FROM activity_log WHERE entity_type = ? AND entity_id = ? ORDER BY id DESC LIMIT ?')
+      .all(entityType, entityId, limit) as ActivityRow[];
+    return rows.map(rowToEntry);
+  }
+
   recent(limit: number): ActivityEntry[] {
     const rows = this.db.prepare('SELECT * FROM activity_log ORDER BY id DESC LIMIT ?').all(limit) as ActivityRow[];
     return rows.map(rowToEntry);

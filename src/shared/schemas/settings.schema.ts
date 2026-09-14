@@ -46,6 +46,19 @@ export const AppSettingsSchema = z.object({
   /** YYYY-MM-DD in business timezone; null until automation first runs. Persisted so restarts do not reset the ramp. */
   messageRampStartDate: isoDateOrNull.default(null),
 
+  // First-message drafting (Phase 3)
+  firstMessageMinChars: z.number().int().min(20).max(2000).default(60),
+  firstMessageMaxChars: z.number().int().min(80).max(4000).default(500),
+  firstMessageMaxParagraphs: z.number().int().min(1).max(10).default(3),
+  firstMessageAllowEmoji: z.boolean().default(false),
+  /** Let the scheduler create missing drafts for new prospects while the app runs. */
+  autoDraftFirstMessages: z.boolean().default(true),
+
+  // Outreach scheduler (Phase 3)
+  schedulerEnabled: z.boolean().default(true),
+  /** Non-aggressive polling; one cycle evaluates at most one send. */
+  schedulerPollSeconds: z.number().int().min(30).max(3600).default(60),
+
   // Scheduler / intelligence
   companyScanIntervalHours: z.number().int().min(1).max(168).default(24),
   propertyLeadScanIntervalHours: z.number().int().min(1).max(168).default(24)
@@ -71,6 +84,9 @@ export function validateSettingsInvariants(settings: AppSettings): string[] {
   }
   if (settings.messageRampMaximum > settings.maxFirstMessagesPerDay) {
     problems.push('Ramp maximum cannot exceed the daily hard ceiling (maxFirstMessagesPerDay).');
+  }
+  if (settings.firstMessageMinChars >= settings.firstMessageMaxChars) {
+    problems.push('First message minimum length must be smaller than the maximum length.');
   }
   return problems;
 }

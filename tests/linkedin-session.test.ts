@@ -215,8 +215,9 @@ describe('LinkedInSessionService', () => {
   });
 
   it('later-phase provider methods throw PhaseNotAvailableError (no fake implementations)', async () => {
-    await expect(ctx.linkedinProvider.sendMessage('x', 'y', 'z')).rejects.toBeInstanceOf(PhaseNotAvailableError);
     await expect(ctx.linkedinProvider.getNewReplies(null)).rejects.toBeInstanceOf(PhaseNotAvailableError);
+    await expect(ctx.linkedinProvider.getConversation('t')).rejects.toBeInstanceOf(PhaseNotAvailableError);
+    await expect(ctx.linkedinProvider.getProfile('https://www.linkedin.com/in/x')).rejects.toBeInstanceOf(PhaseNotAvailableError);
   });
 
   it('never logs cookies, tokens or credentials in activity metadata', () => {

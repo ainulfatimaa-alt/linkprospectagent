@@ -114,6 +114,9 @@ app.whenReady().then(() => {
   }
   registerAllIpc(context);
   mainWindow = createWindow();
+  // Phase 3: the local outreach scheduler runs only while the app is open. It never
+  // opens the browser or logs in; it only acts once the user has connected LinkedIn.
+  if (context.settings.get('schedulerEnabled')) context.scheduler.start();
 
   app.on('second-instance', () => {
     if (mainWindow) {

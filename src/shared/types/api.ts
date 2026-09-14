@@ -7,6 +7,9 @@ import type { DashboardSummary } from './dashboard';
 import type { DailyRampStatus } from './ramp';
 import type { AppInfo, IpcResult } from './ipc';
 import type { LinkedInSessionStatus } from './linkedin';
+import type { CsvImportInput, ProspectCreateInput, ProspectListQuery, ProspectUpdate } from '../schemas/prospect.schema';
+import type { CsvImportSummary, ProspectListResult, ProspectRecord } from './prospect';
+import type { FirstMessageSendResult, MessageRecord, ProspectDetail, SchedulerStatus, UncertainResolutionInput } from './outreach';
 
 /**
  * The complete, explicit surface exposed to the renderer via contextBridge as
@@ -47,5 +50,31 @@ export interface LinkProspectApi {
     checkConnection(): Promise<IpcResult<LinkedInSessionStatus>>;
     openLogin(): Promise<IpcResult<LinkedInSessionStatus>>;
     closeBrowser(): Promise<IpcResult<LinkedInSessionStatus>>;
+  };
+  /** Phase 3: prospect records. CSV content is passed as text; the renderer never touches the filesystem. */
+  prospects: {
+    list(query?: Partial<ProspectListQuery>): Promise<IpcResult<ProspectListResult>>;
+    get(prospectId: number): Promise<IpcResult<ProspectRecord>>;
+    create(input: ProspectCreateInput): Promise<IpcResult<ProspectRecord>>;
+    update(prospectId: number, update: ProspectUpdate): Promise<IpcResult<ProspectRecord>>;
+    importCsv(input: CsvImportInput): Promise<IpcResult<CsvImportSummary>>;
+  };
+  /**
+   * Phase 3: first-message outreach. `sendNow` runs the SAME guarded send
+   * path as the scheduler - every pre-send check applies; there is no bypass.
+   */
+  outreach: {
+    getDetail(prospectId: number): Promise<IpcResult<ProspectDetail>>;
+    draft(prospectId: number): Promise<IpcResult<MessageRecord>>;
+    regenerate(prospectId: number): Promise<IpcResult<MessageRecord>>;
+    sendNow(prospectId: number): Promise<IpcResult<FirstMessageSendResult>>;
+    resolveUncertain(input: UncertainResolutionInput): Promise<IpcResult<MessageRecord>>;
+  };
+  scheduler: {
+    getStatus(): Promise<IpcResult<SchedulerStatus>>;
+    start(): Promise<IpcResult<SchedulerStatus>>;
+    stop(): Promise<IpcResult<SchedulerStatus>>;
+    runNow(): Promise<IpcResult<SchedulerStatus>>;
+    clearHalt(): Promise<IpcResult<SchedulerStatus>>;
   };
 }

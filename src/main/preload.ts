@@ -38,6 +38,27 @@ const api: LinkProspectApi = {
     checkConnection: () => ipcRenderer.invoke(IPC.linkedin.checkConnection),
     openLogin: () => ipcRenderer.invoke(IPC.linkedin.openLogin),
     closeBrowser: () => ipcRenderer.invoke(IPC.linkedin.closeBrowser)
+  },
+  prospects: {
+    list: (query) => ipcRenderer.invoke(IPC.prospects.list, query),
+    get: (prospectId) => ipcRenderer.invoke(IPC.prospects.get, { prospectId }),
+    create: (input) => ipcRenderer.invoke(IPC.prospects.create, input),
+    update: (prospectId, update) => ipcRenderer.invoke(IPC.prospects.update, { prospectId, update }),
+    importCsv: (input) => ipcRenderer.invoke(IPC.prospects.importCsv, input)
+  },
+  outreach: {
+    getDetail: (prospectId) => ipcRenderer.invoke(IPC.outreach.getDetail, { prospectId }),
+    draft: (prospectId) => ipcRenderer.invoke(IPC.outreach.draft, { prospectId }),
+    regenerate: (prospectId) => ipcRenderer.invoke(IPC.outreach.regenerate, { prospectId }),
+    sendNow: (prospectId) => ipcRenderer.invoke(IPC.outreach.sendNow, { prospectId }),
+    resolveUncertain: (input) => ipcRenderer.invoke(IPC.outreach.resolveUncertain, input)
+  },
+  scheduler: {
+    getStatus: () => ipcRenderer.invoke(IPC.scheduler.getStatus),
+    start: () => ipcRenderer.invoke(IPC.scheduler.start),
+    stop: () => ipcRenderer.invoke(IPC.scheduler.stop),
+    runNow: () => ipcRenderer.invoke(IPC.scheduler.runNow),
+    clearHalt: () => ipcRenderer.invoke(IPC.scheduler.clearHalt)
   }
 };
 

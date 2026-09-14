@@ -9,13 +9,16 @@ import { computePacing, dailyLimitForRampDay, rampDayFor } from './ramp';
 /**
  * Computes the daily LinkedIn ramp/counter view. It NEVER sends anything; it
  * only reads settings + persisted counters and derives today's permitted
- * maximum and pacing. Phase 2's scheduler will consume this before each send.
+ * maximum and pacing. The send service and scheduler consult it before
+ * every send; only CONFIRMED sends ever raise `messagesSentToday`.
  */
 export class DailyCounterService {
   constructor(
     private readonly settings: SettingsService,
     private readonly counters: DailyCounterRepository,
-    private readonly dashboard: DashboardRepository
+    private readonly dashboard: DashboardRepository,
+    /** Live count of prospects with a sendable draft (Phase 3); optional so Phase 1 callers keep working. */
+    private readonly countEligible: () => number = () => 0
   ) {}
 
   getStatus(now: Date = new Date()): DailyRampStatus {
@@ -40,6 +43,10 @@ export class DailyCounterService {
     // Confirmed sends are derived from the messages table (source of truth), the counter row caches pacing state.
     const messagesSentToday = Math.max(counter.messages_sent, this.dashboard.firstMessagesSentOn(businessDate));
     const messagesUncertainToday = Math.max(counter.messages_uncertain, this.dashboard.uncertainSendsOn(businessDate));
+    const messagesEligibleToday = this.countEligible();
+    if (messagesEligibleToday !== counter.messages_eligible) this.counters.setEligible(businessDate, messagesEligibleToday);
+    // Pacing spaces from the last ATTEMPT (confirmed or uncertain), never only from confirmed sends.
+    const lastAttemptAt = latest(counter.last_message_sent_at, counter.last_send_attempt_at);
 
     const pacing = computePacing({
       dailyLimit: dailyMessageLimit,
@@ -49,7 +56,7 @@ export class DailyCounterService {
       activeEndMinutes: parseHHMM(s.activeHoursEnd),
       minimumDelaySeconds: s.minimumDelayBetweenMessages,
       paused: s.pauseAutomation,
-      lastMessageSentAt: counter.last_message_sent_at,
+      lastMessageSentAt: lastAttemptAt,
       now
     });
 
@@ -61,7 +68,7 @@ export class DailyCounterService {
       rampStartDate,
       dailyMessageLimit,
       hardDailyCeiling: LINKEDIN_HARD_DAILY_CEILING,
-      messagesEligibleToday: counter.messages_eligible,
+      messagesEligibleToday,
       messagesSentToday,
       messagesUncertainToday,
       remainingMessagesToday: pacing.remainingMessages,
@@ -72,4 +79,10 @@ export class DailyCounterService {
       automationPaused: s.pauseAutomation
     };
   }
+}
+
+function latest(a: string | null, b: string | null): string | null {
+  if (!a) return b;
+  if (!b) return a;
+  return Date.parse(a) >= Date.parse(b) ? a : b;
 }

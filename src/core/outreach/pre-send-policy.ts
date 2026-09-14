@@ -1,0 +1,147 @@
+import type { LinkedInAccountState } from '../../shared/types/linkedin';
+import type { MessageSendStatus, SendBlockReason } from '../../shared/types/outreach';
+import type { ProspectStatus } from '../../shared/schemas/prospect.schema';
+
+/**
+ * Pure pre-send policy. Every fact is supplied by the caller, so the exact
+ * order and wording of the 13 checks is unit-testable without a browser or
+ * database. The first failing check wins; nothing else is consulted.
+ */
+export interface PreSendContext {
+  // 1-6: automation + LinkedIn session
+  automationPausedSetting: boolean;
+  sessionPaused: boolean;
+  browserOpen: boolean;
+  accountState: LinkedInAccountState;
+  // 7-9: timing (all evaluated by the caller in the business timezone)
+  withinActiveHours: boolean;
+  remainingMessagesToday: number;
+  dailyMessageLimit: number;
+  /** Last send attempt (confirmed OR uncertain), ISO. */
+  lastSendAttemptAt: string | null;
+  minimumDelaySeconds: number;
+  now: Date;
+  // 10-12: prospect + message
+  prospect: { status: ProspectStatus; conversationStage: number } | null;
+  draft: { status: MessageSendStatus; fingerprint: string | null } | null;
+  hasConfirmedFirstMessage: boolean;
+  hasUncertainFirstMessage: boolean;
+  duplicateFingerprintExists: boolean;
+  /** Another send already holds the single-send lock. */
+  sendInProgress: boolean;
+  /** The scheduler halted itself after an UNCERTAIN / repeated FAILED outcome (scheduler trigger only). */
+  schedulerHalted: boolean;
+  trigger: 'manual' | 'scheduler';
+}
+
+export interface PreSendDecision {
+  allowed: boolean;
+  reason: SendBlockReason | null;
+  message: string;
+}
+
+const STATE_REASON: Partial<Record<LinkedInAccountState, SendBlockReason>> = {
+  LOGIN_REQUIRED: 'LINKEDIN_LOGIN_REQUIRED',
+  CHECKPOINT: 'LINKEDIN_CHECKPOINT',
+  CAPTCHA: 'LINKEDIN_CAPTCHA',
+  VERIFICATION_REQUIRED: 'LINKEDIN_VERIFICATION_REQUIRED',
+  TEMPORARILY_RESTRICTED: 'LINKEDIN_RESTRICTED',
+  SUSPICIOUS_ACTIVITY: 'LINKEDIN_SUSPICIOUS_ACTIVITY',
+  UNKNOWN: 'LINKEDIN_STATE_UNKNOWN',
+  DISCONNECTED: 'BROWSER_CLOSED'
+};
+
+export const BLOCK_MESSAGE: Record<SendBlockReason, string> = {
+  AUTOMATION_PAUSED: 'Automation is paused (pauseAutomation setting).',
+  SESSION_PAUSED: 'The LinkedIn session is paused after a security challenge. Run "Check Connection" once it is resolved.',
+  BROWSER_CLOSED: 'The LinkedIn browser is not open. Open LinkedIn Login and check the connection first.',
+  LINKEDIN_LOGIN_REQUIRED: 'LinkedIn requires sign-in.',
+  LINKEDIN_CHECKPOINT: 'LinkedIn is showing a security checkpoint.',
+  LINKEDIN_CAPTCHA: 'LinkedIn is showing a CAPTCHA.',
+  LINKEDIN_VERIFICATION_REQUIRED: 'LinkedIn requires identity verification.',
+  LINKEDIN_RESTRICTED: 'LinkedIn has temporarily restricted the account.',
+  LINKEDIN_SUSPICIOUS_ACTIVITY: 'LinkedIn flagged suspicious activity on the account.',
+  LINKEDIN_STATE_UNKNOWN: 'The LinkedIn account state could not be determined.',
+  LINKEDIN_NOT_CONNECTED: 'LinkedIn is not connected.',
+  OUTSIDE_ACTIVE_HOURS: 'Outside the configured active hours.',
+  DAILY_LIMIT_REACHED: 'The daily first-message limit has been reached.',
+  MINIMUM_DELAY_NOT_ELAPSED: 'The minimum delay since the last send has not elapsed.',
+  PROSPECT_NOT_FOUND: 'Prospect not found.',
+  PROSPECT_NOT_ELIGIBLE: 'The prospect is not eligible for a first message.',
+  NO_DRAFT: 'There is no draft to send. Generate a draft first.',
+  DRAFT_NOT_SENDABLE: 'The current message is not in a sendable state.',
+  ALREADY_SENT: 'A first message has already been sent and confirmed for this prospect.',
+  UNCERTAIN_PENDING_REVIEW: 'A previous send is UNCERTAIN. Review it in LinkedIn and resolve it before sending again.',
+  DUPLICATE_FINGERPRINT: 'An identical message has already entered the send path for this prospect.',
+  SEND_IN_PROGRESS: 'Another message is being sent right now. Only one send runs at a time.',
+  SCHEDULER_HALTED: 'The scheduler halted auto-sending after an uncertain or failed send. Clear the halt to resume.',
+  RECIPIENT_MISMATCH: 'The LinkedIn page did not match the intended prospect.',
+  EXISTING_CONVERSATION: 'LinkedIn already shows a conversation with this person; a first message would not be a first message.',
+  INVALID_PROFILE_URL: 'The stored profile URL is not a valid LinkedIn profile URL.'
+};
+
+const SENDABLE: readonly MessageSendStatus[] = ['draft', 'failed'];
+const CHALLENGE_STATES: readonly LinkedInAccountState[] = ['CHECKPOINT', 'CAPTCHA', 'VERIFICATION_REQUIRED', 'TEMPORARILY_RESTRICTED', 'SUSPICIOUS_ACTIVITY'];
+
+export function evaluatePreSend(ctx: PreSendContext): PreSendDecision {
+  const block = (reason: SendBlockReason, extra?: string): PreSendDecision => ({
+    allowed: false,
+    reason,
+    message: extra ? `${BLOCK_MESSAGE[reason]} ${extra}` : BLOCK_MESSAGE[reason]
+  });
+
+  // 0. concurrency / scheduler self-halt
+  if (ctx.sendInProgress) return block('SEND_IN_PROGRESS');
+  if (ctx.trigger === 'scheduler' && ctx.schedulerHalted) return block('SCHEDULER_HALTED');
+
+  // 3-6. A challenge on screen is the most specific reason; report it before the (derived) pause flags.
+  if (ctx.browserOpen && CHALLENGE_STATES.includes(ctx.accountState)) return block(STATE_REASON[ctx.accountState] ?? 'LINKEDIN_NOT_CONNECTED');
+
+  // 1. automation not paused (setting or runtime session pause)
+  if (ctx.automationPausedSetting) return block('AUTOMATION_PAUSED');
+  if (ctx.sessionPaused) return block('SESSION_PAUSED');
+
+  // 2. LinkedIn: browser open and CONNECTED
+  if (!ctx.browserOpen) return block('BROWSER_CLOSED');
+  if (ctx.accountState !== 'CONNECTED') return block(STATE_REASON[ctx.accountState] ?? 'LINKEDIN_NOT_CONNECTED');
+
+  // 7. active hours
+  if (!ctx.withinActiveHours) return block('OUTSIDE_ACTIVE_HOURS');
+
+  // 8. daily confirmed-send limit
+  if (ctx.dailyMessageLimit <= 0 || ctx.remainingMessagesToday <= 0) return block('DAILY_LIMIT_REACHED');
+
+  // 9. minimum delay since the last attempt
+  if (ctx.lastSendAttemptAt) {
+    const last = Date.parse(ctx.lastSendAttemptAt);
+    if (!Number.isNaN(last)) {
+      const elapsed = (ctx.now.getTime() - last) / 1000;
+      if (elapsed < ctx.minimumDelaySeconds) {
+        const wait = Math.ceil(ctx.minimumDelaySeconds - elapsed);
+        return block('MINIMUM_DELAY_NOT_ELAPSED', `Next send possible in ${wait} s.`);
+      }
+    }
+  }
+
+  // 10. prospect eligible
+  if (!ctx.prospect) return block('PROSPECT_NOT_FOUND');
+  if (ctx.prospect.conversationStage !== 0) return block('PROSPECT_NOT_ELIGIBLE', `Conversation stage is ${ctx.prospect.conversationStage}.`);
+  if (ctx.prospect.status !== 'new' && ctx.prospect.status !== 'queued') return block('PROSPECT_NOT_ELIGIBLE', `Prospect status is ${ctx.prospect.status}.`);
+
+  // 11. no confirmed first message; no uncertain awaiting review
+  if (ctx.hasConfirmedFirstMessage) return block('ALREADY_SENT');
+  if (ctx.hasUncertainFirstMessage) return block('UNCERTAIN_PENDING_REVIEW');
+
+  // draft present and sendable
+  if (!ctx.draft) return block('NO_DRAFT');
+  if (ctx.draft.status === 'uncertain') return block('UNCERTAIN_PENDING_REVIEW');
+  if (ctx.draft.status === 'sent') return block('ALREADY_SENT');
+  if (!SENDABLE.includes(ctx.draft.status)) return block('DRAFT_NOT_SENDABLE', `Status is ${ctx.draft.status}.`);
+  if (!ctx.draft.fingerprint) return block('DRAFT_NOT_SENDABLE', 'The draft has no send fingerprint.');
+
+  // 12. duplicate fingerprint
+  if (ctx.duplicateFingerprintExists) return block('DUPLICATE_FINGERPRINT');
+
+  // 13 (recipient verification) happens inside the browser provider right before submission.
+  return { allowed: true, reason: null, message: 'All pre-send checks passed.' };
+}

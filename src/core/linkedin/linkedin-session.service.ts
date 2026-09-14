@@ -156,6 +156,34 @@ export class LinkedInSessionService {
     });
   }
 
+  /**
+   * Live re-inspection used by the guarded send path right before a send.
+   * Only navigates (to the feed) when the browser has left linkedin.com and
+   * never opens the browser: if it is closed the result is DISCONNECTED.
+   * Any challenge state goes through the normal pause policy.
+   */
+  async verifyForAutomation(): Promise<LinkedInSessionStatus> {
+    return this.exclusive(async () => {
+      if (!this.provider.isBrowserOpen()) {
+        this.last = null;
+        return this.getStatus();
+      }
+      try {
+        const result = await this.provider.getAccountState({});
+        this.applyResult(result, 'check');
+      } catch (err) {
+        this.recordError(err, 'LINKEDIN_BROWSER_ERROR', 'Pre-send connection check failed.');
+      }
+      return this.getStatus();
+    });
+  }
+
+  /** The provider observed a state during a send; feed it through the pause policy. */
+  recordObservedState(result: LinkedInAccountStateResult): void {
+    if (!this.provider.isBrowserOpen()) return;
+    this.applyResult(result, 'check');
+  }
+
   /** Called by the provider when the browser disappears without the app closing it. */
   handleBrowserClosedExternally(reason: string): void {
     this.stopWatching();

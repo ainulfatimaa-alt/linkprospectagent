@@ -703,3 +703,99 @@ textarea {
   margin-bottom: 16px;
   font-size: 12px;
 }
+
+/* ---------- Phase 3: outreach / prospects ---------- */
+.status-bar {
+  margin-bottom: 16px;
+}
+
+.status-bar .stat-grid.compact {
+  margin-bottom: 10px;
+}
+
+.stat-card .value.small {
+  font-size: 14px;
+  font-weight: 600;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.split-layout {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  align-items: start;
+}
+
+.split-layout.with-detail {
+  grid-template-columns: minmax(0, 1.15fr) minmax(360px, 0.85fr);
+}
+
+.split-layout > .panel {
+  margin-top: 0;
+}
+
+.detail-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.detail-stack .panel + .panel {
+  margin-top: 0;
+}
+
+.table.prospects tbody tr {
+  cursor: pointer;
+}
+
+.table.prospects tbody tr.selected {
+  background: var(--accent-soft);
+}
+
+.cell-title {
+  font-weight: 600;
+}
+
+.message-body {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-family: var(--font);
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.5;
+}
+
+.message-body.sent {
+  border-color: var(--success);
+}
+
+.message-body.small {
+  font-size: 12px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  color: var(--text-muted);
+}
+
+.version-row {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  margin-top: 10px;
+}
+
+.version-head {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.filters .input {
+  width: 260px;
+}

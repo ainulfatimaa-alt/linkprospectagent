@@ -6,6 +6,8 @@ import { registerSettingsIpc } from './settings.ipc';
 import { registerActivityIpc } from './activity.ipc';
 import { registerGroqIpc } from './groq.ipc';
 import { registerLinkedInIpc } from './linkedin.ipc';
+import { registerProspectsIpc } from './prospects.ipc';
+import { registerOutreachIpc, registerSchedulerIpc } from './outreach.ipc';
 
 /** Registers every IPC handler. This is the complete list of what the renderer can call. */
 export function registerAllIpc(ctx: AppContext): void {
@@ -16,4 +18,7 @@ export function registerAllIpc(ctx: AppContext): void {
   registerActivityIpc(ctx);
   registerGroqIpc(ctx);
   registerLinkedInIpc(ctx);
+  registerProspectsIpc(ctx);
+  registerOutreachIpc(ctx);
+  registerSchedulerIpc(ctx);
 }

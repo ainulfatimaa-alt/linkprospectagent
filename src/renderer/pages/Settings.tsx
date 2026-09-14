@@ -246,11 +246,12 @@ export function SettingsPage(): JSX.Element {
                   </Field>
                 </div>
               </Panel>
-              <Panel title="Automation controls" hint="Applies to the LinkedIn automation that arrives in Phase 2. Nothing is sent in Phase 1.">
+              <Panel title="Automation controls" hint="Master controls for the Phase 3 first-message pipeline. Every send passes the pre-send checks regardless of these values.">
                 <div className="form-grid">
                   <div className="span-2">
                     <Toggle id="pauseAutomation" label="Pause automation" checked={form.pauseAutomation} onChange={(v) => set('pauseAutomation', v)} help="Master switch. Also set automatically if LinkedIn shows any restriction or challenge." />
-                    <Toggle id="autoSendFirstMessage" label="Auto-send first messages" checked={form.autoSendFirstMessage} onChange={(v) => set('autoSendFirstMessage', v)} help="When off, first messages wait for approval." />
+                    <Toggle id="autoSendFirstMessage" label="Auto-send first messages" checked={form.autoSendFirstMessage} onChange={(v) => set('autoSendFirstMessage', v)} help="When off, the scheduler only drafts; every send needs a manual 'Send now'. When on, the scheduler may send drafts - still only after all pre-send checks pass." />
+                    <Toggle id="autoDraftFirstMessages" label="Auto-draft first messages" checked={form.autoDraftFirstMessages} onChange={(v) => set('autoDraftFirstMessages', v)} help="Let the scheduler generate drafts for new prospects (max 2 per cycle)." />
                   </div>
                   <Field label="Approval trigger stage" htmlFor="approvalTriggerStage" help="Conversation stage from which replies require approval (0 = always).">
                     <NumberInput id="approvalTriggerStage" value={form.approvalTriggerStage} min={0} max={10} onChange={(v) => set('approvalTriggerStage', v)} />
@@ -267,6 +268,23 @@ export function SettingsPage(): JSX.Element {
                   <Field label="Minimum delay between messages (seconds)" htmlFor="minimumDelayBetweenMessages">
                     <NumberInput id="minimumDelayBetweenMessages" value={form.minimumDelayBetweenMessages} min={30} max={86400} onChange={(v) => set('minimumDelayBetweenMessages', v)} />
                   </Field>
+                </div>
+              </Panel>
+
+              <Panel title="First-message drafting" hint="Deterministic limits applied to every Groq draft. A draft outside these limits is rejected and regenerated once.">
+                <div className="form-grid">
+                  <Field label="Minimum length (characters)" htmlFor="firstMessageMinChars">
+                    <NumberInput id="firstMessageMinChars" value={form.firstMessageMinChars} min={20} max={2000} onChange={(v) => set('firstMessageMinChars', v)} />
+                  </Field>
+                  <Field label="Maximum length (characters)" htmlFor="firstMessageMaxChars">
+                    <NumberInput id="firstMessageMaxChars" value={form.firstMessageMaxChars} min={80} max={4000} onChange={(v) => set('firstMessageMaxChars', v)} />
+                  </Field>
+                  <Field label="Maximum paragraphs" htmlFor="firstMessageMaxParagraphs">
+                    <NumberInput id="firstMessageMaxParagraphs" value={form.firstMessageMaxParagraphs} min={1} max={10} onChange={(v) => set('firstMessageMaxParagraphs', v)} />
+                  </Field>
+                  <div>
+                    <Toggle id="firstMessageAllowEmoji" label="Allow emoji" checked={form.firstMessageAllowEmoji} onChange={(v) => set('firstMessageAllowEmoji', v)} help="Off by default; drafts containing emoji are rejected." />
+                  </div>
                 </div>
               </Panel>
 
@@ -294,7 +312,7 @@ export function SettingsPage(): JSX.Element {
               </Panel>
 
               {ramp && (
-                <Panel title="Today's counter" hint={`Business day ${ramp.businessDate} (${ramp.businessTimezone}). Read-only; updated by the scheduler in Phase 2.`}>
+                <Panel title="Today's counter" hint={`Business day ${ramp.businessDate} (${ramp.businessTimezone}). Read-only; only CONFIRMED sends increment the sent counter.`}>
                   <dl className="kv">
                     <dt>Current ramp day</dt>
                     <dd>{ramp.currentRampDay}{ramp.rampStartDate ? ` (since ${ramp.rampStartDate})` : ''}</dd>
@@ -338,8 +356,14 @@ export function SettingsPage(): JSX.Element {
           )}
 
           {section === 'scheduler' && (
-            <Panel title="Scheduler" hint="Timing rules used by the future SchedulerService. Pacing spreads work across active hours; it never bursts.">
+            <Panel title="Scheduler" hint="The local outreach scheduler runs only while the app is open. Pacing spreads sends across active hours; it never bursts and never catches up.">
               <div className="form-grid">
+                <div className="span-2">
+                  <Toggle id="schedulerEnabled" label="Enable scheduler" checked={form.schedulerEnabled} onChange={(v) => set('schedulerEnabled', v)} help="Starts automatically with the app when enabled. Drafting and sending still obey pauseAutomation and the LinkedIn connection state." />
+                </div>
+                <Field label="Poll interval (seconds)" htmlFor="schedulerPollSeconds" help="Each cycle drafts at most 2 messages and evaluates at most 1 send.">
+                  <NumberInput id="schedulerPollSeconds" value={form.schedulerPollSeconds} min={30} max={3600} onChange={(v) => set('schedulerPollSeconds', v)} />
+                </Field>
                 <Field label="Active hours start" htmlFor="schedActiveStart">
                   <TextInput id="schedActiveStart" type="time" value={form.activeHoursStart} onChange={(v) => set('activeHoursStart', v)} />
                 </Field>

@@ -15,7 +15,9 @@ Everything runs locally on the user's PC. There is no SaaS backend, no n8n, no R
 
 - **Phase 1 - foundation**: complete (below).
 - **Phase 2 - LinkedIn browser/session foundation**: complete (see "Phase 2" section).
-- Phase 3+ (message sending, reply detection, WhatsApp approvals, intelligence): not started.
+- **Phase 3 - guarded first-message outreach**: complete (see "Phase 3" section). Live send not yet
+  exercised against a real LinkedIn account (client credentials pending).
+- Phase 4+ (reply detection, WhatsApp approvals, intelligence): not started.
 
 ## Phase 1 scope
 
@@ -99,6 +101,97 @@ cannot trigger false pauses. Challenge signals always beat "looks logged in" sig
 `LINKEDIN_RESTRICTION_DETECTED`, `LINKEDIN_UNKNOWN_STATE`, `LINKEDIN_AUTOMATION_PAUSED`,
 `LINKEDIN_SESSION_RESUMED`, `LINKEDIN_LOGIN_TIMEOUT`, `LINKEDIN_BROWSER_ERROR`.
 Metadata holds only the state, a sanitised path and the detection reason.
+
+## Phase 3 - guarded first-message outreach
+
+Prospects -> Groq draft -> validation -> versioned draft -> guarded send -> CONFIRMED / FAILED /
+UNCERTAIN / BLOCKED. Reply handling and WhatsApp are still out of scope.
+
+### Prospects
+- `linkedin_prospects` holds one row per **normalised** profile URL
+  (`https://www.linkedin.com/in/<slug>`, lower-cased, query/fragment/tracking removed). Only
+  `linkedin.com/in/...` URLs are accepted; company/search/legacy URLs are rejected.
+- Manual creation (Conversations -> Add prospect) and CSV import (Conversations -> Import CSV).
+  The CSV is read in the renderer with the File API and sent as text; the main process never
+  opens user files. Recognised columns: `linkedinProfileUrl` (required), `firstName`, `lastName`,
+  `fullName`, `companyName`, `jobTitle`, `industry`, `location`, `notes` (many aliases). Invalid
+  rows and duplicates are counted and reported per line; one bad row never aborts the import.
+- No scraping, no search-result harvesting, no connection requests.
+
+### Drafting (`FirstMessageService`)
+prospect + persona + settings -> `GroqService.generateStructured` -> Zod (`FirstMessageDraftSchema`:
+`message`, `openerStyle`, `approach` DIRECT|INDIRECT, `reasoningSummary`) -> deterministic rule
+validation (`first-message.validation.ts`: length/paragraph limits, no emoji unless allowed, no
+links/emails/phones, no placeholders, no invented familiarity or mutual connections, no spam
+phrasing, prohibited wording, greeting must match the prospect's first name) -> persisted as a new
+`linkedin_messages` row with `version = n+1`; the previous draft becomes `superseded`. One automatic
+regeneration with the problems fed back; then a typed `DRAFT_REJECTED` error. `reasoningSummary`
+is a short user-facing rationale - no hidden chain-of-thought is requested or stored. Settings:
+`firstMessageMinChars`, `firstMessageMaxChars`, `firstMessageMaxParagraphs`,
+`firstMessageAllowEmoji`, `autoDraftFirstMessages`.
+
+### Sending (`FirstMessageSendService` - the ONLY send path)
+Manual **Send now** and the scheduler call the same `sendFirstMessage()`; there is no force-send.
+Sequence: single-send lock -> live LinkedIn re-check -> pre-send policy -> row `sending` ->
+`LinkedInBrowserProvider.sendMessage()` -> typed outcome persisted -> unlock.
+
+Pre-send checks (`pre-send-policy.ts`, pure): automation not paused (setting + runtime session
+pause), browser open, state `CONNECTED` (checkpoint / captcha / verification / restriction /
+suspicious activity / unknown all block with a specific reason), inside active hours, daily
+confirmed-send limit not reached (ramp 50/60/70/80/90/100, hard ceiling 100), minimum delay since
+the last **attempt** (confirmed or uncertain) elapsed, prospect at stage 0 and `new`/`queued`, no
+confirmed first message, no UNCERTAIN awaiting review, a sendable draft (`draft`/`failed`) with a
+fingerprint, no other row in the send path with the same fingerprint, no send in progress.
+Recipient verification happens in the browser right before submission.
+
+`LinkedInBrowserProvider.sendMessage()` (semantic locators in `linkedin-dom.ts`, no coordinates,
+no index clicking): navigate to the canonical profile -> verify the top-card name and URL slug ->
+one click on the profile's "Message" control -> verify the conversation header names the
+prospect and the thread is empty -> type the exact text and read it back -> re-verify state and
+header -> click Send **once** -> wait up to 25 s for the exact message to appear as a thread event.
+Evidence found = `CONFIRMED`; explicit LinkedIn failure UI = `FAILED`; anything else after the
+click = `UNCERTAIN`; any doubt before the click = `FAILED`/`BLOCKED` (nothing typed or sent).
+
+Outcomes: `CONFIRMED` -> `sent`, `sent_at`/`confirmed_at`, business-date counter +1, conversation
+stage 0 -> 1, message immutable. `FAILED` -> `failed`, not counted, operator may regenerate or
+re-send. `UNCERTAIN` -> `uncertain`, not counted as confirmed, counted as uncertain, **never
+retried automatically**; the operator checks LinkedIn and resolves it ("It was delivered" ->
+confirmed & counted, "It was NOT delivered" -> failed). `BLOCKED` -> stays `draft` with the reason.
+A row left in `sending` by a crash is recovered as `UNCERTAIN` at the next start.
+
+Send fingerprint = SHA-256 of prospect id + canonical URL + stage + whitespace-normalised message,
+stored on the draft row at creation (stable across retries and restarts). A partial unique index
+refuses a second `sending`/`sent`/`uncertain` row with the same fingerprint.
+
+### Scheduler (`OutreachSchedulerService`)
+Runs only while the app is open (`schedulerEnabled`, `schedulerPollSeconds`, default 60 s).
+Each cycle: drafts at most 2 missing messages (if `autoDraftFirstMessages` and Groq is configured),
+then - only if `autoSendFirstMessage` is on, the session is CONNECTED and unpaused, inside active
+hours, under the daily limit and past `nextEligibleSendAt` (pacing spreads the remaining allowance
+over the remaining window, never faster than the minimum delay, never catching up) - hands **one**
+prospect to the guarded send path. It never opens the browser or logs in. After an UNCERTAIN
+outcome or two consecutive FAILED sends it halts auto-sending until the operator clears the halt.
+
+### UI - LinkedIn Conversations
+Prospect table (name, company, title, profile, stage, draft, send status, last action, created),
+Add prospect, Import CSV, ramp/scheduler/LinkedIn status bar, and a detail panel with editable
+notes, the generated message (read-only once sent), opener style, approach, rationale, model
+metadata, fingerprint, timestamps, block/error reasons, draft history, related activity, and
+Generate / Regenerate / Send now / resolve-uncertain actions.
+
+### Activity events
+`PROSPECT_CREATED`, `PROSPECT_UPDATED`, `PROSPECT_IMPORTED`, `FIRST_MESSAGE_DRAFTED`,
+`FIRST_MESSAGE_REGENERATED`, `FIRST_MESSAGE_DRAFT_REJECTED`, `FIRST_MESSAGE_SEND_BLOCKED`,
+`FIRST_MESSAGE_SEND_STARTED`, `FIRST_MESSAGE_SENT`, `FIRST_MESSAGE_FAILED`,
+`FIRST_MESSAGE_UNCERTAIN`, `FIRST_MESSAGE_UNCERTAIN_RESOLVED`, `DAILY_LIMIT_REACHED`,
+`LINKEDIN_SEND_PAUSED`, `SCHEDULER_STARTED/STOPPED/HALTED/RESUMED`.
+
+### Database (migration `002_phase3_outreach`)
+`linkedin_prospects` + `first_name`, `last_name`, `job_title`, `conversation_stage`, `last_action`,
+`last_action_at`. `linkedin_messages` rebuilt with `prospect_id`, `stage`, `opener_style`,
+`approach`, `reasoning_summary`, `generation_json`, `version`, `submitted_at`, `confirmed_at`,
+`error_code` and the statuses `draft | superseded | sending | sent | failed | uncertain`.
+`linkedin_daily_counters` + `last_send_attempt_at`.
 
 ## Prerequisites
 
@@ -246,23 +339,19 @@ manual review. The `LinkedInProvider` interface reports account states such as
 
 ## Deliberately NOT implemented yet
 
-- No LinkedIn message sending, first-message automation, connection requests, reply detection,
-  profile scraping or prospect extraction (the provider methods for these throw
-  `PhaseNotAvailableError`)
+- No reply detection, reply drafting, connection requests, profile scraping or prospect
+  extraction (the provider methods for these throw `PhaseNotAvailableError`)
 - No cookie export / storage-state dumps of any kind
 - No WhatsApp sending, Meta credentials or webhooks
 - No Facebook / Instagram / Google / LinkedIn scanning for UAE intelligence
-- No scheduler loop, no approval workflow, no post publishing
-- No AI prompts beyond the connectivity test
+- No approval workflow, no post publishing
 
 ## Next phase
 
-**Phase 3: first-message drafting + guarded sending**
+**Phase 4: reply detection + reply drafting + approvals**
 
-1. `ConversationService.draftFirstMessage()` using the persona + Groq (data only)
-2. Prospect import (manual / CSV) into `linkedin_prospects` - no scraping
-3. `SchedulerService` that runs the 9 pre-send checks against `LinkedInSessionService`,
-   `DailyCounterService` and the ramp/pacing math before every send
-4. `LinkedInBrowserProvider.sendMessage()` with send-fingerprint de-duplication and
-   confirmed / uncertain / failed outcomes
-5. Approvals queue (desktop) for `approvalTriggerStage`
+1. `LinkedInBrowserProvider.getNewReplies()` / `getConversation()` (read-only inbox polling on
+   `linkedinReplyPollMinutes`) feeding `linkedin_conversations.unread_reply`
+2. Reply drafting with the persona (`followupStyle`) and the approvals queue gated by
+   `approvalTriggerStage`
+3. Desktop approvals UI, then the WhatsApp approval channel

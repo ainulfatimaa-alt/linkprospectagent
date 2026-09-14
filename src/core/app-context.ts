@@ -4,6 +4,9 @@ import { PersonaRepository } from './database/repositories/persona.repository';
 import { ActivityRepository } from './database/repositories/activity.repository';
 import { DashboardRepository } from './database/repositories/dashboard.repository';
 import { DailyCounterRepository } from './database/repositories/daily-counter.repository';
+import { ProspectRepository } from './database/repositories/prospect.repository';
+import { MessageRepository } from './database/repositories/message.repository';
+import { ConversationRepository } from './database/repositories/conversation.repository';
 import { ActivityService } from './activity/activity.service';
 import { SettingsService } from './settings/settings.service';
 import { PersonaService } from './persona/persona.service';
@@ -14,6 +17,12 @@ import type { GroqConfig } from './groq/groq.types';
 import type { LinkedInProvider } from './providers';
 import { LinkedInBrowserProvider } from './linkedin/LinkedInBrowserProvider';
 import { LinkedInSessionService } from './linkedin/linkedin-session.service';
+import { ProspectService } from './prospects/prospect.service';
+import { FirstMessageService } from './outreach/first-message.service';
+import { FirstMessageSendService } from './outreach/first-message-send.service';
+import { SendLock } from './outreach/send-lock';
+import { OutreachSchedulerService } from './scheduler/outreach-scheduler.service';
+import { OUTREACH_ACTIONS } from '../shared/constants/app';
 
 export interface AppContextOptions {
   databasePath: string;
@@ -23,6 +32,12 @@ export interface AppContextOptions {
   env: { groqApiKey: string | null; groqModel: string | null };
   /** Test seam: inject a fake LinkedIn provider instead of launching a real browser. */
   linkedinProviderFactory?: (opts: { onBrowserClosed: (reason: string) => void }) => LinkedInProvider;
+  /** Test seam: fake fetch for Groq. */
+  groqFetch?: typeof fetch;
+  /** Test seam: controllable clock for ramp / pacing / scheduler logic. */
+  now?: () => Date;
+  /** Test seam: timers for the scheduler. */
+  timers?: { setTimeoutFn: typeof setTimeout; clearTimeoutFn: typeof clearTimeout };
 }
 
 /**
@@ -40,8 +55,19 @@ export class AppContext {
   readonly groq: GroqService;
   readonly linkedinProvider: LinkedInProvider;
   readonly linkedinSession: LinkedInSessionService;
+  // Phase 3
+  readonly prospectRepo: ProspectRepository;
+  readonly messageRepo: MessageRepository;
+  readonly conversationRepo: ConversationRepository;
+  readonly counterRepo: DailyCounterRepository;
+  readonly prospects: ProspectService;
+  readonly firstMessages: FirstMessageService;
+  readonly sending: FirstMessageSendService;
+  readonly sendLock: SendLock;
+  readonly scheduler: OutreachSchedulerService;
 
   private constructor(opts: AppContextOptions, db: AppDatabase) {
+    const now = opts.now ?? (() => new Date());
     this.db = db;
     this.databasePath = opts.databasePath;
     this.activity = new ActivityService(new ActivityRepository(db));
@@ -49,7 +75,11 @@ export class AppContext {
     this.persona = new PersonaService(new PersonaRepository(db), this.activity);
     const dashboardRepo = new DashboardRepository(db);
     this.dashboard = new DashboardService(dashboardRepo, this.settings);
-    this.dailyCounter = new DailyCounterService(this.settings, new DailyCounterRepository(db), dashboardRepo);
+    this.prospectRepo = new ProspectRepository(db);
+    this.messageRepo = new MessageRepository(db);
+    this.conversationRepo = new ConversationRepository(db);
+    this.counterRepo = new DailyCounterRepository(db);
+    this.dailyCounter = new DailyCounterService(this.settings, this.counterRepo, dashboardRepo, () => this.prospectRepo.countSendable());
     this.groq = new GroqService(
       {
         getConfig: (): GroqConfig => ({
@@ -59,11 +89,12 @@ export class AppContext {
           baseUrl: 'https://api.groq.com/openai/v1'
         })
       },
-      this.activity
+      this.activity,
+      opts.groqFetch ?? fetch
     );
 
     // LinkedIn session (Phase 2). The provider is the only Playwright user; the
-    // service owns login flow, pause policy and status. No sending exists yet.
+    // service owns login flow, pause policy and status.
     let sessionRef: LinkedInSessionService | null = null;
     const onBrowserClosed = (reason: string): void => sessionRef?.handleBrowserClosedExternally(reason);
     this.linkedinProvider = opts.linkedinProviderFactory
@@ -78,9 +109,54 @@ export class AppContext {
         });
     this.linkedinSession = new LinkedInSessionService(this.linkedinProvider, this.settings, this.activity, {
       profilePath: opts.linkedinProfileDir,
-      loginPollMs: 3_000
+      loginPollMs: 3_000,
+      now
     });
     sessionRef = this.linkedinSession;
+
+    // Phase 3: prospects -> drafting -> guarded send -> scheduler. One lock, one send path.
+    this.prospects = new ProspectService(this.prospectRepo, this.activity);
+    this.firstMessages = new FirstMessageService({
+      prospects: this.prospects,
+      prospectRepo: this.prospectRepo,
+      messages: this.messageRepo,
+      conversations: this.conversationRepo,
+      persona: this.persona,
+      settings: this.settings,
+      groq: this.groq,
+      activity: this.activity,
+      now
+    });
+    this.sendLock = new SendLock();
+    let schedulerRef: OutreachSchedulerService | null = null;
+    this.sending = new FirstMessageSendService({
+      provider: this.linkedinProvider,
+      session: this.linkedinSession,
+      settings: this.settings,
+      dailyCounter: this.dailyCounter,
+      counters: this.counterRepo,
+      prospects: this.prospectRepo,
+      messages: this.messageRepo,
+      conversations: this.conversationRepo,
+      activity: this.activity,
+      lock: this.sendLock,
+      now,
+      isSchedulerHalted: () => schedulerRef?.isHalted() ?? false
+    });
+    this.scheduler = new OutreachSchedulerService({
+      settings: this.settings,
+      session: this.linkedinSession,
+      dailyCounter: this.dailyCounter,
+      groq: this.groq,
+      prospects: this.prospectRepo,
+      drafting: this.firstMessages,
+      sending: this.sending,
+      activity: this.activity,
+      now,
+      setTimeoutFn: opts.timers?.setTimeoutFn,
+      clearTimeoutFn: opts.timers?.clearTimeoutFn
+    });
+    schedulerRef = this.scheduler;
   }
 
   static create(opts: AppContextOptions): AppContext {
@@ -99,16 +175,37 @@ export class AppContext {
     if (opts.env.groqModel && !ctx.settings.get('groqModel')) {
       ctx.settings.update({ groqModel: opts.env.groqModel });
     }
+    ctx.recoverInterruptedSends();
     return ctx;
   }
 
-  /** Close the browser (profile kept) and then the database. */
+  /**
+   * A row left in 'sending' means the process died inside the browser send
+   * path. Whether Send was clicked is unknowable, so it becomes UNCERTAIN
+   * (never retried automatically) and is surfaced for manual review.
+   */
+  private recoverInterruptedSends(): void {
+    for (const m of this.messageRepo.listStuckSending()) {
+      const at = new Date().toISOString();
+      this.messageRepo.markUncertain(m.id, 'BROWSER_LOST_AFTER_SUBMIT', 'The app stopped while this message was in the send path; delivery is unknown.', m.submittedAt ?? at);
+      this.prospectRepo.recordAction(m.prospectId, OUTREACH_ACTIONS.FIRST_MESSAGE_UNCERTAIN, at);
+      this.activity.warning('linkedin', OUTREACH_ACTIONS.FIRST_MESSAGE_UNCERTAIN, `Message #${m.id} for prospect #${m.prospectId} was in the send path when the app last stopped; marked UNCERTAIN for manual review.`, {
+        entityType: 'prospect',
+        entityId: String(m.prospectId),
+        metadata: { prospectId: m.prospectId, messageId: m.id, code: 'BROWSER_LOST_AFTER_SUBMIT' }
+      });
+    }
+  }
+
+  /** Stop the scheduler, close the browser (profile kept) and then the database. */
   async shutdown(): Promise<void> {
+    this.scheduler.stop();
     await this.linkedinSession.shutdown();
     this.close();
   }
 
   close(): void {
+    this.scheduler.stop();
     closeDatabase(this.db);
   }
 }

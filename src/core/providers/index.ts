@@ -13,13 +13,35 @@ import type { LinkedInAccountState, LinkedInAccountStateResult } from '../../sha
 
 export type { LinkedInAccountState, LinkedInAccountStateResult };
 
-export interface LinkedInSendResult {
-  /** 'sent' only when the provider positively confirmed delivery. */
-  status: 'sent' | 'uncertain' | 'failed' | 'blocked';
-  providerMessageId?: string | null;
-  accountState: LinkedInAccountState;
-  errorSummary?: string | null;
+import type { SendBlockReason, SendFailureCode, SendUncertainCode } from '../../shared/types/outreach';
+
+/** What the provider must verify before it types anything. */
+export interface LinkedInSendTarget {
+  /** Canonical https://www.linkedin.com/in/<slug>. */
+  profileUrl: string;
+  /** Names used to verify the page shows the intended person. */
+  expectedFullName: string;
+  expectedFirstName: string;
 }
+
+/**
+ * Typed outcome of a browser send. The provider NEVER throws from
+ * sendMessage: every failure mode maps to one of these.
+ *
+ * - CONFIRMED: the exact outbound message was observed in the intended
+ *   conversation after submission.
+ * - FAILED: a clear, known failure BEFORE submission (or LinkedIn explicitly
+ *   reported the message was not sent and it is absent from the thread).
+ * - UNCERTAIN: the send control was activated but confirmation could not be
+ *   established. Never retried automatically.
+ * - BLOCKED: a safety stop before submission (state changed, recipient
+ *   mismatch, existing conversation). Nothing was typed or sent.
+ */
+export type LinkedInSendResult =
+  | { outcome: 'CONFIRMED'; code: 'CONFIRMED'; accountState: LinkedInAccountState; threadUrl: string | null; submittedAt: string; confirmedAt: string; message: string }
+  | { outcome: 'FAILED'; code: SendFailureCode; accountState: LinkedInAccountState; message: string }
+  | { outcome: 'UNCERTAIN'; code: SendUncertainCode; accountState: LinkedInAccountState; submittedAt: string; message: string }
+  | { outcome: 'BLOCKED'; code: SendBlockReason; accountState: LinkedInAccountState; message: string };
 
 export interface LinkedInInboundMessage {
   threadId: string;
@@ -51,10 +73,11 @@ export interface LinkedInProfile {
 /**
  * Contract for any LinkedIn integration. Phase 2 implements the session
  * lifecycle (LinkedInBrowserProvider over a dedicated persistent Chrome
- * profile). Messaging, replies and posting arrive in later phases and MUST
- * throw PhaseNotAvailableError until then - never fake a result.
+ * profile); Phase 3 adds the guarded first-message send. Replies and posting
+ * arrive in later phases and MUST throw PhaseNotAvailableError until then -
+ * never fake a result.
  *
- * Every future action must call `getAccountState()` first and stop on any
+ * Every action calls `getAccountState()` first and stops on any
  * non-CONNECTED state. Providers never bypass challenges or restrictions.
  */
 export interface LinkedInProvider {
@@ -72,11 +95,13 @@ export interface LinkedInProvider {
   /** Close the browser context. Never deletes the persistent profile. */
   close(): Promise<void>;
 
+  // --- Guarded first-message send (Phase 3). Never throws; see LinkedInSendResult. ---
+  sendMessage(target: LinkedInSendTarget, body: string, fingerprint: string): Promise<LinkedInSendResult>;
+
   // --- Later phases (must throw PhaseNotAvailableError until implemented) ---
   getNewConnections(since: string | null): Promise<LinkedInConnection[]>;
   getNewReplies(since: string | null): Promise<LinkedInInboundMessage[]>;
   getConversation(threadId: string): Promise<LinkedInConversation>;
-  sendMessage(threadOrProfileUrl: string, body: string, fingerprint: string): Promise<LinkedInSendResult>;
   createPost(body: string): Promise<{ draftId: string }>;
   publishPost(draftId: string): Promise<{ status: 'published' | 'uncertain' | 'failed'; postUrl?: string | null }>;
   getProfile(profileUrl: string): Promise<LinkedInProfile>;
@@ -145,7 +170,7 @@ export interface SchedulerService {
   isRunning(): boolean;
 }
 
-export interface ConversationService {
-  draftFirstMessage(prospectId: number): Promise<string>;
+/** Reply drafting arrives with reply handling in a later phase. */
+export interface ReplyDraftingService {
   draftReply(conversationId: number): Promise<string>;
 }

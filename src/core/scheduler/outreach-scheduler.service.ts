@@ -1,0 +1,217 @@
+import type { ActivityService } from '../activity/activity.service';
+import type { SettingsService } from '../settings/settings.service';
+import type { LinkedInSessionService } from '../linkedin/linkedin-session.service';
+import type { DailyCounterService } from '../linkedin/daily-counter.service';
+import type { GroqService } from '../groq/groq.service';
+import type { ProspectRepository } from '../database/repositories/prospect.repository';
+import type { FirstMessageService } from '../outreach/first-message.service';
+import type { FirstMessageSendService } from '../outreach/first-message-send.service';
+import type { SchedulerService } from '../providers';
+import type { SchedulerStatus, SendOutcome } from '../../shared/types/outreach';
+import { OUTREACH_ACTIONS } from '../../shared/constants/app';
+import { AppError, describeError } from '../errors';
+
+export interface OutreachSchedulerDeps {
+  settings: SettingsService;
+  session: LinkedInSessionService;
+  dailyCounter: DailyCounterService;
+  groq: GroqService;
+  prospects: ProspectRepository;
+  drafting: FirstMessageService;
+  sending: FirstMessageSendService;
+  activity: ActivityService;
+  now?: () => Date;
+  setTimeoutFn?: typeof setTimeout;
+  clearTimeoutFn?: typeof clearTimeout;
+}
+
+/** Drafts per cycle are capped so a big CSV import never floods Groq. */
+const MAX_DRAFTS_PER_CYCLE = 2;
+/** After this many consecutive FAILED sends the scheduler halts auto-sending until the operator clears it. */
+const MAX_CONSECUTIVE_FAILURES = 2;
+
+/**
+ * Local outreach scheduler. Runs only while the app is open, polls gently
+ * (default every 60 s), drafts at most two messages per cycle and hands at
+ * most ONE prospect per cycle to the guarded send path - the same path
+ * "Send Now" uses. It never opens the browser, never logs in, never
+ * retries an UNCERTAIN send, and never bursts to catch up: pacing comes
+ * from DailyCounterService.nextEligibleSendAt (>= minimum delay, spread
+ * over the remaining active window).
+ */
+export class OutreachSchedulerService implements SchedulerService {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private running = false;
+  private cycleInFlight: Promise<void> | null = null;
+  private lastCycleAt: string | null = null;
+  private nextCycleAt: string | null = null;
+  private lastCycleSummary: string | null = null;
+  private lastSendOutcome: SendOutcome | null = null;
+  private lastSendAt: string | null = null;
+  private draftsThisSession = 0;
+  private confirmedSendsThisSession = 0;
+  private consecutiveFailures = 0;
+  private haltedReason: string | null = null;
+  private readonly now: () => Date;
+  private readonly setTimeoutFn: typeof setTimeout;
+  private readonly clearTimeoutFn: typeof clearTimeout;
+
+  constructor(private readonly deps: OutreachSchedulerDeps) {
+    this.now = deps.now ?? (() => new Date());
+    this.setTimeoutFn = deps.setTimeoutFn ?? setTimeout;
+    this.clearTimeoutFn = deps.clearTimeoutFn ?? clearTimeout;
+  }
+
+  isRunning(): boolean {
+    return this.running;
+  }
+
+  isHalted(): boolean {
+    return this.haltedReason !== null;
+  }
+
+  getStatus(): SchedulerStatus {
+    return {
+      enabled: this.deps.settings.get('schedulerEnabled'),
+      running: this.running,
+      pollSeconds: this.deps.settings.get('schedulerPollSeconds'),
+      lastCycleAt: this.lastCycleAt,
+      nextCycleAt: this.nextCycleAt,
+      lastCycleSummary: this.lastCycleSummary,
+      lastSendOutcome: this.lastSendOutcome,
+      lastSendAt: this.lastSendAt,
+      draftsThisSession: this.draftsThisSession,
+      confirmedSendsThisSession: this.confirmedSendsThisSession,
+      haltedReason: this.haltedReason,
+      sendInProgress: this.deps.sending.sendInProgress
+    };
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.deps.activity.info('scheduler', OUTREACH_ACTIONS.SCHEDULER_STARTED, `Outreach scheduler started (poll every ${this.deps.settings.get('schedulerPollSeconds')} s).`);
+    this.schedule(5_000);
+  }
+
+  stop(): void {
+    if (!this.running) return;
+    this.running = false;
+    if (this.timer) {
+      this.clearTimeoutFn(this.timer);
+      this.timer = null;
+    }
+    this.nextCycleAt = null;
+    this.deps.activity.info('scheduler', OUTREACH_ACTIONS.SCHEDULER_STOPPED, 'Outreach scheduler stopped.');
+  }
+
+  /** Operator acknowledged the halt (after reviewing UNCERTAIN / failed sends). */
+  clearHalt(): void {
+    if (!this.haltedReason) return;
+    this.haltedReason = null;
+    this.consecutiveFailures = 0;
+    this.deps.activity.info('scheduler', OUTREACH_ACTIONS.SCHEDULER_RESUMED, 'Scheduler halt cleared by the operator; auto-sending may resume.');
+  }
+
+  /** Run one cycle now (still fully guarded). Used by the UI "Run now" and by tests. */
+  async runCycle(): Promise<void> {
+    if (this.cycleInFlight) return this.cycleInFlight;
+    this.cycleInFlight = this.cycle().finally(() => {
+      this.cycleInFlight = null;
+    });
+    return this.cycleInFlight;
+  }
+
+  // ---------------------------------------------------------------------------
+
+  private schedule(delayMs: number): void {
+    if (!this.running) return;
+    if (this.timer) this.clearTimeoutFn(this.timer);
+    this.nextCycleAt = new Date(this.now().getTime() + delayMs).toISOString();
+    this.timer = this.setTimeoutFn(() => {
+      this.timer = null;
+      void this.runCycle().finally(() => this.schedule(this.deps.settings.get('schedulerPollSeconds') * 1000));
+    }, delayMs);
+  }
+
+  private async cycle(): Promise<void> {
+    this.lastCycleAt = this.now().toISOString();
+    try {
+      const s = this.deps.settings.getAll();
+      if (!s.schedulerEnabled) return this.summarise('Scheduler disabled in settings.');
+      if (s.pauseAutomation) return this.summarise('Automation is paused.');
+
+      const drafted = await this.draftMissing(s.autoDraftFirstMessages);
+
+      if (!s.autoSendFirstMessage) return this.summarise(`${drafted} drafted. autoSendFirstMessage is off: drafts wait for manual Send Now.`);
+      if (this.haltedReason) return this.summarise(`${drafted} drafted. Auto-sending halted: ${this.haltedReason}`);
+      if (!this.deps.session.isAutomationAllowed()) {
+        const st = this.deps.session.getStatus();
+        return this.summarise(`${drafted} drafted. LinkedIn not ready for automation (${st.state}${st.sessionPaused ? ', session paused' : ''}).`);
+      }
+
+      const ramp = this.deps.dailyCounter.getStatus(this.now());
+      if (!ramp.withinActiveHours) return this.summarise(`${drafted} drafted. Outside active hours.`);
+      if (ramp.remainingMessagesToday <= 0) return this.summarise(`${drafted} drafted. Daily limit reached (${ramp.messagesSentToday}/${ramp.dailyMessageLimit}).`);
+      if (ramp.nextEligibleSendAt && Date.parse(ramp.nextEligibleSendAt) > this.now().getTime()) {
+        return this.summarise(`${drafted} drafted. Pacing: next send eligible at ${ramp.nextEligibleSendAt}.`);
+      }
+      if (this.deps.sending.sendInProgress) return this.summarise('A send is already in progress.');
+
+      const [candidate] = this.deps.prospects.listSendable(1);
+      if (!candidate) return this.summarise(`${drafted} drafted. No sendable drafts.`);
+
+      const result = await this.deps.sending.sendFirstMessage(candidate.id, 'scheduler');
+      this.lastSendOutcome = result.outcome;
+      this.lastSendAt = result.at;
+      switch (result.outcome) {
+        case 'CONFIRMED':
+          this.confirmedSendsThisSession++;
+          this.consecutiveFailures = 0;
+          break;
+        case 'UNCERTAIN':
+          this.halt(`UNCERTAIN send to prospect #${candidate.id} (${result.code}). Review it in LinkedIn, resolve it, then clear the halt.`);
+          break;
+        case 'FAILED':
+          this.consecutiveFailures++;
+          if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+            this.halt(`${this.consecutiveFailures} consecutive failed sends (last: ${result.code}). Check the LinkedIn browser, then clear the halt.`);
+          }
+          break;
+        case 'BLOCKED':
+        default:
+          break;
+      }
+      return this.summarise(`${drafted} drafted. Send to #${candidate.id}: ${result.outcome} (${result.code}).`);
+    } catch (err) {
+      const msg = err instanceof AppError ? err.userMessage : describeError(err);
+      this.deps.activity.error('scheduler', 'cycle_failed', `Scheduler cycle failed: ${msg}`, { cause: err });
+      this.summarise(`Cycle failed: ${msg}`);
+    }
+  }
+
+  private async draftMissing(enabled: boolean): Promise<number> {
+    if (!enabled || !this.deps.groq.isConfigured()) return 0;
+    let drafted = 0;
+    for (const prospect of this.deps.prospects.listNeedingDraft(MAX_DRAFTS_PER_CYCLE)) {
+      try {
+        await this.deps.drafting.draft(prospect.id, { trigger: 'scheduler' });
+        drafted++;
+        this.draftsThisSession++;
+      } catch (err) {
+        // Already logged by the drafting service; a Groq outage must not stop the cycle.
+        if (err instanceof AppError && (err.code === 'CONFIGURATION_ERROR' || err.code === 'GROQ_ERROR')) break;
+      }
+    }
+    return drafted;
+  }
+
+  private halt(reason: string): void {
+    this.haltedReason = reason;
+    this.deps.activity.warning('scheduler', OUTREACH_ACTIONS.SCHEDULER_HALTED, `Auto-sending halted: ${reason}`);
+  }
+
+  private summarise(text: string): void {
+    this.lastCycleSummary = text;
+  }
+}

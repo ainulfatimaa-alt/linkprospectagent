@@ -32,6 +32,27 @@ export const IPC = {
     checkConnection: 'linkedin:checkConnection',
     openLogin: 'linkedin:openLogin',
     closeBrowser: 'linkedin:closeBrowser'
+  },
+  prospects: {
+    list: 'prospects:list',
+    get: 'prospects:get',
+    create: 'prospects:create',
+    update: 'prospects:update',
+    importCsv: 'prospects:importCsv'
+  },
+  outreach: {
+    getDetail: 'outreach:getDetail',
+    draft: 'outreach:draft',
+    regenerate: 'outreach:regenerate',
+    sendNow: 'outreach:sendNow',
+    resolveUncertain: 'outreach:resolveUncertain'
+  },
+  scheduler: {
+    getStatus: 'scheduler:getStatus',
+    start: 'scheduler:start',
+    stop: 'scheduler:stop',
+    runNow: 'scheduler:runNow',
+    clearHalt: 'scheduler:clearHalt'
   }
 } as const;
 

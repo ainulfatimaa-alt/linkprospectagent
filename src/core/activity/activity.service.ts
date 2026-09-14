@@ -60,6 +60,10 @@ export class ActivityService {
     return this.repo.list(query);
   }
 
+  forEntity(entityType: string, entityId: string | number, limit = 50): ActivityEntry[] {
+    return this.repo.listForEntity(entityType, String(entityId), limit);
+  }
+
   recent(limit = 10): ActivityEntry[] {
     return this.repo.recent(limit);
   }
