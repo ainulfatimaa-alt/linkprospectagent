@@ -52,7 +52,8 @@ class FakeProvider implements LinkedInProvider {
     this.open = false;
     this.onBrowserClosed?.('The LinkedIn browser window was closed.');
   }
-  async getNewConnections(): Promise<never> { throw new PhaseNotAvailableError('x', 'Phase 3'); }
+  async getExistingConnections(): Promise<never> { throw new PhaseNotAvailableError('x', 'Phase 3.5'); }
+  async getConversationHistory(): Promise<never> { throw new PhaseNotAvailableError('x', 'Phase 3.5'); }
   async getNewReplies(): Promise<never> { throw new PhaseNotAvailableError('x', 'Phase 3'); }
   async getConversation(): Promise<never> { throw new PhaseNotAvailableError('x', 'Phase 3'); }
   async sendMessage(): Promise<never> { throw new PhaseNotAvailableError('x', 'Phase 3'); }

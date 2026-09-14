@@ -16,6 +16,11 @@ const prospect: ProspectRecord = {
   conversationStage: 0,
   lastAction: null,
   lastActionAt: null,
+  doNotContact: false,
+  doNotContactReason: null,
+  requiresReview: false,
+  reviewReason: null,
+  connectionId: null,
   createdAt: '',
   updatedAt: ''
 };

@@ -97,3 +97,82 @@ export function profileUrlMatches(currentUrl: string, expectedSlug: string): boo
     return false;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 3.5: existing connections list + thread reading
+// ---------------------------------------------------------------------------
+
+export const CONNECTIONS_URL = 'https://www.linkedin.com/mynetwork/invite-connect/connections/';
+
+export const CONNECTION_SELECTORS = {
+  /** One card per connection in the "My connections" infinite list. */
+  card: ['li.mn-connection-card', '[data-view-name="connections-list"] li', 'section.mn-connections ul > li'],
+  /** Profile link inside a card. */
+  link: ['a.mn-connection-card__link[href*="/in/"]', 'a[href*="/in/"]'],
+  name: ['.mn-connection-card__name', 'span[aria-hidden="true"]', '.entity-result__title-text'],
+  headline: ['.mn-connection-card__occupation', '.entity-result__primary-subtitle'],
+  /** "Show more results" control at the bottom of the list (when LinkedIn stops auto-loading). */
+  showMore: ['button.scaffold-finite-scroll__load-button', 'button[aria-label*="more results" i]']
+} as const;
+
+export const THREAD_SELECTORS = {
+  /** Sender name shown on the first message of a group. */
+  senderName: ['.msg-s-message-group__name', '.msg-s-message-group__profile-link'],
+  /** Time shown on a message group. */
+  timestamp: ['time.msg-s-message-group__timestamp', '.msg-s-message-group__timestamp'],
+  /** Date separators between groups. */
+  dateHeading: ['time.msg-s-message-list__time-heading', '.msg-s-message-list__time-heading'],
+  /** Close control of the overlay conversation bubble. */
+  closeOverlay: ['.msg-overlay-bubble-header__control--close', 'button[data-control-name="overlay.close_conversation_window"]', 'button[aria-label*="Close your conversation" i]']
+} as const;
+
+const MONTHS: Record<string, number> = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, sept: 8, oct: 9, nov: 10, dec: 11 };
+
+/**
+ * Best-effort conversion of LinkedIn's relative date headings ("Today",
+ * "Yesterday", "Jul 12", "Mar 3, 2025") plus a group time ("10:32 AM") into
+ * an ISO instant. Returns null whenever the text is not understood - the
+ * classifier treats null as "timing uncertain" rather than guessing.
+ */
+export function parseLinkedInThreadDate(dateText: string | null, timeText: string | null, now: Date): string | null {
+  const d = (dateText ?? '').trim().toLowerCase();
+  const t = (timeText ?? '').trim().toLowerCase();
+  let year = now.getUTCFullYear();
+  let month = now.getUTCMonth();
+  let day = now.getUTCDate();
+  if (!d && !t) return null;
+  if (d === 'today' || d === '') {
+    // keep today
+  } else if (d === 'yesterday') {
+    const y = new Date(Date.UTC(year, month, day) - 86_400_000);
+    year = y.getUTCFullYear();
+    month = y.getUTCMonth();
+    day = y.getUTCDate();
+  } else {
+    const m = d.match(/^([a-z]{3,4})\s+(\d{1,2})(?:,\s*(\d{4}))?$/);
+    const weekday = d.match(/^(mon|tue|wed|thu|fri|sat|sun)[a-z]*$/);
+    if (m && MONTHS[m[1]] !== undefined) {
+      month = MONTHS[m[1]];
+      day = Number(m[2]);
+      year = m[3] ? Number(m[3]) : year;
+      // A month/day without a year that lies in the future must be last year.
+      if (!m[3] && Date.UTC(year, month, day) > now.getTime() + 86_400_000) year -= 1;
+    } else if (weekday) {
+      return null; // "Monday" within the last week - ambiguous enough to leave uncertain
+    } else {
+      return null;
+    }
+  }
+  let hours = 12;
+  let minutes = 0;
+  const tm = t.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/);
+  if (tm) {
+    hours = Number(tm[1]) % 12;
+    minutes = Number(tm[2] ?? '0');
+    if (tm[3] === 'pm') hours += 12;
+  } else if (t) {
+    return null;
+  }
+  const instant = Date.UTC(year, month, day, hours, minutes);
+  return Number.isNaN(instant) ? null : new Date(instant).toISOString();
+}

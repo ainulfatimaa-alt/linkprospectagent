@@ -16,6 +16,7 @@ export const NAV_SECTIONS: NavSection[] = [
     title: 'LinkedIn',
     items: [
       { label: 'Conversations', path: '/linkedin/conversations', implemented: true },
+      { label: 'Existing Connections', path: '/linkedin/connections', implemented: true },
       { label: 'Content', path: '/linkedin/content', implemented: false },
       { label: 'Posting Calendar', path: '/linkedin/posting-calendar', implemented: false }
     ]

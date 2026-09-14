@@ -8,6 +8,9 @@ const NOW = new Date('2026-09-14T08:00:00.000Z');
 
 function ctx(overrides: Partial<PreSendContext> = {}): PreSendContext {
   return {
+    mode: 'FIRST_MESSAGE',
+    unansweredInbound: false,
+    followUp: null,
     automationPausedSetting: false,
     sessionPaused: false,
     browserOpen: true,
@@ -18,7 +21,7 @@ function ctx(overrides: Partial<PreSendContext> = {}): PreSendContext {
     lastSendAttemptAt: null,
     minimumDelaySeconds: 300,
     now: NOW,
-    prospect: { status: 'queued', conversationStage: 0 },
+    prospect: { status: 'queued', conversationStage: 0, doNotContact: false, requiresReview: false },
     draft: { status: 'draft', fingerprint: 'abc' },
     hasConfirmedFirstMessage: false,
     hasUncertainFirstMessage: false,
@@ -52,8 +55,14 @@ describe('pre-send policy', () => {
     ['zero limit', { dailyMessageLimit: 0, remainingMessagesToday: 0 }, 'DAILY_LIMIT_REACHED'],
     ['minimum delay not elapsed', { lastSendAttemptAt: new Date(NOW.getTime() - 120_000).toISOString() }, 'MINIMUM_DELAY_NOT_ELAPSED'],
     ['prospect missing', { prospect: null }, 'PROSPECT_NOT_FOUND'],
-    ['prospect at stage 1', { prospect: { status: 'messaged', conversationStage: 1 } }, 'PROSPECT_NOT_ELIGIBLE'],
-    ['prospect archived', { prospect: { status: 'archived', conversationStage: 0 } }, 'PROSPECT_NOT_ELIGIBLE'],
+    ['prospect at stage 1', { prospect: { status: 'messaged', conversationStage: 1, doNotContact: false, requiresReview: false } }, 'PROSPECT_NOT_ELIGIBLE'],
+    ['prospect archived', { prospect: { status: 'archived', conversationStage: 0, doNotContact: false, requiresReview: false } }, 'PROSPECT_NOT_ELIGIBLE'],
+    ['do-not-contact', { prospect: { status: 'queued', conversationStage: 0, doNotContact: true, requiresReview: false } }, 'DO_NOT_CONTACT'],
+    ['requires review', { prospect: { status: 'queued', conversationStage: 0, doNotContact: false, requiresReview: true } }, 'REQUIRES_REVIEW'],
+    ['follow-up: stage 0', { mode: 'FOLLOW_UP', prospect: { status: 'new', conversationStage: 0, doNotContact: false, requiresReview: false } }, 'NO_EXISTING_CONVERSATION'],
+    ['follow-up: unanswered inbound', { mode: 'FOLLOW_UP', prospect: { status: 'messaged', conversationStage: 1, doNotContact: false, requiresReview: false }, unansweredInbound: true }, 'UNANSWERED_INBOUND'],
+    ['follow-up: policy says too soon', { mode: 'FOLLOW_UP', prospect: { status: 'messaged', conversationStage: 1, doNotContact: false, requiresReview: false }, followUp: { eligible: false, reason: 'FOLLOWUP_TOO_SOON', message: 'too soon' } }, 'FOLLOWUP_TOO_SOON'],
+    ['follow-up: DNC wins', { mode: 'FOLLOW_UP', prospect: { status: 'messaged', conversationStage: 1, doNotContact: true, requiresReview: false } }, 'DO_NOT_CONTACT'],
     ['already sent', { hasConfirmedFirstMessage: true }, 'ALREADY_SENT'],
     ['uncertain pending', { hasUncertainFirstMessage: true }, 'UNCERTAIN_PENDING_REVIEW'],
     ['no draft', { draft: null }, 'NO_DRAFT'],
@@ -74,6 +83,11 @@ describe('pre-send policy', () => {
       expect(d.message.length).toBeGreaterThan(5);
     });
   }
+
+  it('follow-up mode allows a stage-1 prospect with an eligible policy and ignores the first-message "already sent" rule', () => {
+    const d = evaluatePreSend(ctx({ mode: 'FOLLOW_UP', prospect: { status: 'messaged', conversationStage: 1, doNotContact: false, requiresReview: false }, hasConfirmedFirstMessage: true, followUp: { eligible: true, reason: null, message: 'ok' } }));
+    expect(d.allowed).toBe(true);
+  });
 
   it('a scheduler halt does not block a manual Send Now', () => {
     expect(evaluatePreSend(ctx({ schedulerHalted: true, trigger: 'manual' })).allowed).toBe(true);

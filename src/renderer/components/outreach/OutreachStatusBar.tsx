@@ -64,11 +64,11 @@ export function OutreachStatusBar({ refreshKey }: OutreachStatusBarProps): JSX.E
       {error && <Alert kind="error" message={error} />}
       <div className="stat-grid compact">
         <div className="stat-card">
-          <div className="label">Sent today (confirmed)</div>
+          <div className="label">Outbound today (all types)</div>
           <div className="value">
             {ramp ? `${ramp.messagesSentToday} / ${ramp.dailyMessageLimit}` : '-'}
           </div>
-          <div className="hint">{ramp ? `Ramp day ${ramp.currentRampDay} · ceiling ${ramp.hardDailyCeiling} · ${ramp.remainingMessagesToday} remaining` : ''}</div>
+          <div className="hint">{ramp ? `${ramp.firstMessagesSentToday} first · ${ramp.followUpsSentToday} follow-up · day ${ramp.currentRampDay} · ${ramp.remainingMessagesToday} remaining` : ''}</div>
         </div>
         <div className="stat-card">
           <div className="label">Eligible / uncertain today</div>

@@ -18,7 +18,7 @@ export class DashboardService {
     return {
       pendingApprovals: this.repo.pendingApprovals(),
       newLinkedInReplies: this.repo.newLinkedInReplies(),
-      messagesSentToday: this.repo.messagesSentOn(businessDate),
+      messagesSentToday: this.repo.outboundSentOn(businessDate),
       firstMessagesSent: this.repo.firstMessagesSentOn(businessDate),
       postsDrafted: this.repo.postsDrafted(),
       postsPublished: this.repo.postsPublished(),

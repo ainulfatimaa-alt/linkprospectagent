@@ -4,6 +4,7 @@ import { Alert } from '../feedback/Alert';
 import { Badge } from '../feedback/Badge';
 import { TextArea } from '../forms/TextArea';
 import { ActivityTable } from '../tables/ActivityTable';
+import { ConversationThread } from '../connections/ConversationThread';
 import { getApi, unwrap, errorMessage, ApiError } from '../../api/client';
 import type { FirstMessageSendResult, MessageRecord, ProspectDetail } from '../../../shared/types/outreach';
 import { PROSPECT_STATUS_LABEL, SEND_STATUS_LABEL, displayName, fmtDate, outcomeKind, sendStatusKind } from './outreach-labels';
@@ -93,7 +94,7 @@ export function ProspectDetailPanel({ prospectId, onChanged, onClose }: Prospect
   if (loadError) return <Panel title="Prospect"><Alert kind="error" message={loadError} /></Panel>;
   if (!detail) return <Panel title="Prospect"><div className="loading">Loading…</div></Panel>;
 
-  const { prospect, currentMessage, versions, activity, canRegenerate, canSend } = detail;
+  const { prospect, currentMessage, versions, history, activity, canRegenerate, canSend } = detail;
   const sent = currentMessage?.status === 'sent';
   const uncertain = currentMessage?.status === 'uncertain';
   const notesDirty = notes !== prospect.notes;
@@ -120,6 +121,8 @@ export function ProspectDetailPanel({ prospectId, onChanged, onClose }: Prospect
             message="This send is UNCERTAIN: the message may or may not have been delivered. Open LinkedIn, check the conversation, then resolve it below. It will never be retried automatically."
           />
         )}
+        {prospect.doNotContact && <Alert kind="error" message={`Do not contact${prospect.doNotContactReason ? `: ${prospect.doNotContactReason}` : ''}. No message will ever be sent to this contact automatically.`} />}
+        {prospect.requiresReview && <Alert kind="warning" message={`Requires review${prospect.reviewReason ? `: ${prospect.reviewReason}` : ''}. Review the conversation on the Existing Connections page and mark it eligible before any automatic action.`} />}
         <dl className="kv">
           <dt>LinkedIn profile</dt>
           <dd className="mono">{prospect.linkedinProfileUrl}</dd>
@@ -247,6 +250,12 @@ export function ProspectDetailPanel({ prospectId, onChanged, onClose }: Prospect
           </div>
         )}
       </Panel>
+
+      {history.length > 0 && (
+        <Panel title="Conversation history" hint="Everything recorded for this contact: imported LinkedIn history and messages sent by the app.">
+          <ConversationThread messages={history} />
+        </Panel>
+      )}
 
       <Panel title="Related activity">
         <ActivityTable items={activity} compact />

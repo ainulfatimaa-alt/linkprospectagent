@@ -18,6 +18,10 @@ interface MessageRow {
   body: string;
   opener_style: string | null;
   approach: string | null;
+  followup_style: string | null;
+  candidate_id: number | null;
+  imported: number;
+  history_fingerprint: string | null;
   reasoning_summary: string | null;
   generation_json: string | null;
   version: number;
@@ -55,6 +59,9 @@ function rowToRecord(row: MessageRow): MessageRecord {
     messageText: row.body,
     openerStyle: row.opener_style,
     approach: (row.approach as MessageApproach | null) ?? null,
+    followupStyle: row.followup_style,
+    candidateId: row.candidate_id,
+    imported: row.imported === 1,
     reasoningSummary: row.reasoning_summary,
     generation: parseGeneration(row.generation_json),
     version: row.version,
@@ -87,6 +94,32 @@ export interface NewDraft {
 
 const TOUCH = `updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
 const FIRST_OUTBOUND = `direction = 'outbound' AND message_type = 'first_message'`;
+const FOLLOWUP_OUTBOUND = `direction = 'outbound' AND message_type = 'followup'`;
+
+export interface NewFollowUpDraft {
+  prospectId: number;
+  conversationId: number | null;
+  candidateId: number;
+  /** Stage this message would reach when confirmed (prior confirmed outbound + 1). */
+  stage: number;
+  messageText: string;
+  followupStyle: string;
+  reasoningSummary: string;
+  generation: DraftGenerationMeta;
+  sendFingerprint: string;
+}
+
+export interface ImportedHistoryMessage {
+  prospectId: number;
+  conversationId: number | null;
+  direction: MessageDirection;
+  messageType: MessageType;
+  stage: number;
+  text: string;
+  sentAt: string | null;
+  sentBusinessDate: string | null;
+  historyFingerprint: string;
+}
 
 /**
  * Outbound first-message rows. Every generation is a new row with an
@@ -163,6 +196,135 @@ export class MessageRepository {
     const created = this.get(id);
     if (!created) throw new Error('Message row missing after insert');
     return created;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Follow-ups (Phase 3.5)
+  // ---------------------------------------------------------------------------
+
+  /** Insert a new follow-up draft version for a candidate, superseding that candidate's previous draft/failed row. */
+  insertFollowUpDraft(draft: NewFollowUpDraft): MessageRecord {
+    const run = this.db.transaction((d: NewFollowUpDraft): number => {
+      this.db
+        .prepare(`UPDATE linkedin_messages SET send_status = 'superseded', ${TOUCH} WHERE candidate_id = @candidateId AND send_status IN ('draft','failed')`)
+        .run({ candidateId: d.candidateId });
+      const versionRow = this.db
+        .prepare(`SELECT COALESCE(MAX(version), 0) AS v FROM linkedin_messages WHERE candidate_id = ?`)
+        .get(d.candidateId) as { v: number };
+      const result = this.db
+        .prepare(
+          `INSERT INTO linkedin_messages
+             (prospect_id, conversation_id, candidate_id, direction, message_type, stage, body, followup_style, reasoning_summary,
+              generation_json, version, send_fingerprint, send_status, generated_by_ai)
+           VALUES
+             (@prospect_id, @conversation_id, @candidate_id, 'outbound', 'followup', @stage, @body, @followup_style, @reasoning_summary,
+              @generation_json, @version, @send_fingerprint, 'draft', 1)`
+        )
+        .run({
+          prospect_id: d.prospectId,
+          conversation_id: d.conversationId,
+          candidate_id: d.candidateId,
+          stage: d.stage,
+          body: d.messageText,
+          followup_style: d.followupStyle,
+          reasoning_summary: d.reasoningSummary,
+          generation_json: JSON.stringify(d.generation),
+          version: versionRow.v + 1,
+          send_fingerprint: d.sendFingerprint
+        });
+      return Number(result.lastInsertRowid);
+    });
+    const id = run(draft);
+    const created = this.get(id);
+    if (!created) throw new Error('Message row missing after insert');
+    return created;
+  }
+
+  /** The live (non-superseded) follow-up row for a candidate. */
+  currentFollowUpDraft(candidateId: number): MessageRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM linkedin_messages WHERE candidate_id = ? AND ${FOLLOWUP_OUTBOUND} AND send_status <> 'superseded' ORDER BY version DESC, id DESC LIMIT 1`)
+      .get(candidateId) as MessageRow | undefined;
+    return row ? rowToRecord(row) : null;
+  }
+
+  listFollowUpVersions(candidateId: number): MessageRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM linkedin_messages WHERE candidate_id = ? AND ${FOLLOWUP_OUTBOUND} ORDER BY version DESC, id DESC`)
+      .all(candidateId) as MessageRow[];
+    return rows.map(rowToRecord);
+  }
+
+  /**
+   * Store a message discovered on LinkedIn (sent or received outside the
+   * app). Idempotent via the history fingerprint. Never overwrites an
+   * existing row.
+   */
+  insertImportedHistory(m: ImportedHistoryMessage): MessageRecord | null {
+    const existing = this.db.prepare('SELECT id FROM linkedin_messages WHERE history_fingerprint = ?').get(m.historyFingerprint) as { id: number } | undefined;
+    if (existing) return null;
+    const status = m.direction === 'inbound' ? 'received' : 'sent';
+    const result = this.db
+      .prepare(
+        `INSERT INTO linkedin_messages
+           (prospect_id, conversation_id, direction, message_type, stage, body, version, send_status, sent_business_date,
+            sent_at, confirmed_at, generated_by_ai, imported, history_fingerprint)
+         VALUES
+           (@prospect_id, @conversation_id, @direction, @message_type, @stage, @body, 1, @status, @sent_business_date,
+            @sent_at, @confirmed_at, 0, 1, @history_fingerprint)`
+      )
+      .run({
+        prospect_id: m.prospectId,
+        conversation_id: m.conversationId,
+        direction: m.direction,
+        message_type: m.messageType,
+        stage: m.stage,
+        body: m.text,
+        status,
+        sent_business_date: m.sentBusinessDate,
+        sent_at: m.sentAt,
+        confirmed_at: m.direction === 'outbound' ? m.sentAt : null,
+        history_fingerprint: m.historyFingerprint
+      });
+    return this.get(Number(result.lastInsertRowid));
+  }
+
+  /** Whole conversation (inbound + outbound, confirmed/received only), oldest first. */
+  listHistory(prospectId: number): MessageRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM linkedin_messages
+         WHERE prospect_id = ? AND send_status IN ('sent','received','uncertain')
+         ORDER BY COALESCE(sent_at, created_at) ASC, id ASC`
+      )
+      .all(prospectId) as MessageRow[];
+    return rows.map(rowToRecord);
+  }
+
+  /** Confirmed outbound messages for the prospect (any type) - the basis of the conversation stage. */
+  countConfirmedOutbound(prospectId: number): number {
+    return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_messages WHERE prospect_id = ? AND direction = 'outbound' AND send_status = 'sent'`).get(prospectId) as { c: number }).c;
+  }
+
+  lastConfirmedOutbound(prospectId: number): MessageRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM linkedin_messages WHERE prospect_id = ? AND direction = 'outbound' AND send_status = 'sent' ORDER BY COALESCE(sent_at, created_at) DESC, id DESC LIMIT 1`)
+      .get(prospectId) as MessageRow | undefined;
+    return row ? rowToRecord(row) : null;
+  }
+
+  lastInbound(prospectId: number): MessageRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM linkedin_messages WHERE prospect_id = ? AND direction = 'inbound' ORDER BY COALESCE(sent_at, created_at) DESC, id DESC LIMIT 1`)
+      .get(prospectId) as MessageRow | undefined;
+    return row ? rowToRecord(row) : null;
+  }
+
+  /** Any outbound row (first message or follow-up) currently in the send path for this prospect. */
+  hasOutboundInSendPath(prospectId: number): boolean {
+    return Boolean(
+      this.db.prepare(`SELECT 1 AS x FROM linkedin_messages WHERE prospect_id = ? AND direction = 'outbound' AND send_status IN ('sending','uncertain') LIMIT 1`).get(prospectId)
+    );
   }
 
   /** Transition draft/failed -> sending. Returns false if the row was not in a sendable state (lost a race). */

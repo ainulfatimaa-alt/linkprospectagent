@@ -10,6 +10,19 @@ import type { LinkedInSessionStatus } from './linkedin';
 import type { CsvImportInput, ProspectCreateInput, ProspectListQuery, ProspectUpdate } from '../schemas/prospect.schema';
 import type { CsvImportSummary, ProspectListResult, ProspectRecord } from './prospect';
 import type { FirstMessageSendResult, MessageRecord, ProspectDetail, SchedulerStatus, UncertainResolutionInput } from './outreach';
+import type {
+  ConnectionListResult,
+  ConnectionNextAction,
+  ConnectionRecord,
+  ConnectionStats,
+  ConnectionSyncStatus,
+  ConversationState,
+  ConversationSummary,
+  FollowUpCandidate,
+  FollowUpCandidateDetail,
+  FollowUpListResult,
+  FollowUpStatus
+} from './connections';
 
 /**
  * The complete, explicit surface exposed to the renderer via contextBridge as
@@ -76,5 +89,26 @@ export interface LinkProspectApi {
     stop(): Promise<IpcResult<SchedulerStatus>>;
     runNow(): Promise<IpcResult<SchedulerStatus>>;
     clearHalt(): Promise<IpcResult<SchedulerStatus>>;
+  };
+  /** Phase 3.5: existing connections. Sync is read-only and resumable; the renderer only starts/pauses it. */
+  connections: {
+    getSyncStatus(): Promise<IpcResult<ConnectionSyncStatus>>;
+    startSync(): Promise<IpcResult<ConnectionSyncStatus>>;
+    resumeSync(): Promise<IpcResult<ConnectionSyncStatus>>;
+    pauseSync(): Promise<IpcResult<ConnectionSyncStatus>>;
+    runBatchNow(): Promise<IpcResult<ConnectionSyncStatus>>;
+    getStats(): Promise<IpcResult<ConnectionStats>>;
+    list(query?: { limit?: number; offset?: number; state?: ConversationState; nextAction?: ConnectionNextAction; search?: string }): Promise<IpcResult<ConnectionListResult>>;
+    setDoNotContact(connectionId: number, on: boolean, reason: string | null): Promise<IpcResult<ConnectionRecord>>;
+    markEligible(connectionId: number): Promise<IpcResult<ConnectionRecord>>;
+    getConversationSummary(connectionId: number): Promise<IpcResult<ConversationSummary>>;
+  };
+  /** Phase 3.5: follow-up candidates. `sendNow` uses the SAME guarded send path; there is no auto-send. */
+  followups: {
+    list(query?: { limit?: number; offset?: number; status?: FollowUpStatus }): Promise<IpcResult<FollowUpListResult>>;
+    getDetail(candidateId: number): Promise<IpcResult<FollowUpCandidateDetail>>;
+    draft(candidateId: number): Promise<IpcResult<MessageRecord>>;
+    skip(candidateId: number, reason: string): Promise<IpcResult<FollowUpCandidate>>;
+    sendNow(candidateId: number): Promise<IpcResult<FirstMessageSendResult>>;
   };
 }

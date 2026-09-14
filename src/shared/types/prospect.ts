@@ -16,8 +16,14 @@ export interface ProspectRecord {
   notes: string;
   source: ProspectSource;
   status: ProspectStatus;
-  /** 0 = nothing confirmed sent yet; 1 = first message confirmed. */
+  /** 0 = nothing confirmed sent yet; 1 = first message confirmed; 2+ = subsequent confirmed outbound. */
   conversationStage: number;
+  doNotContact: boolean;
+  doNotContactReason: string | null;
+  /** Set when history could not be classified confidently; blocks every automatic action. */
+  requiresReview: boolean;
+  reviewReason: string | null;
+  connectionId: number | null;
   /** Most recent outreach action (activity action name) and when it happened. */
   lastAction: string | null;
   lastActionAt: string | null;

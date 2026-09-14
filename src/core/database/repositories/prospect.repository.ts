@@ -20,6 +20,11 @@ interface ProspectRow {
   conversation_stage: number;
   last_action: string | null;
   last_action_at: string | null;
+  do_not_contact: number;
+  do_not_contact_reason: string | null;
+  requires_review: number;
+  review_reason: string | null;
+  connection_id: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -41,6 +46,11 @@ function rowToRecord(row: ProspectRow): ProspectRecord {
     conversationStage: row.conversation_stage,
     lastAction: row.last_action,
     lastActionAt: row.last_action_at,
+    doNotContact: row.do_not_contact === 1,
+    doNotContactReason: row.do_not_contact_reason,
+    requiresReview: row.requires_review === 1,
+    reviewReason: row.review_reason,
+    connectionId: row.connection_id,
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -122,6 +132,22 @@ export class ProspectRepository {
     this.db.prepare(`UPDATE linkedin_prospects SET conversation_stage = @stage, ${TOUCH} WHERE id = @id`).run({ id, stage });
   }
 
+  setDoNotContact(id: number, on: boolean, reason: string | null): void {
+    this.db
+      .prepare(`UPDATE linkedin_prospects SET do_not_contact = @on, do_not_contact_reason = @reason, ${TOUCH} WHERE id = @id`)
+      .run({ id, on: on ? 1 : 0, reason });
+  }
+
+  setRequiresReview(id: number, on: boolean, reason: string | null): void {
+    this.db
+      .prepare(`UPDATE linkedin_prospects SET requires_review = @on, review_reason = @reason, ${TOUCH} WHERE id = @id`)
+      .run({ id, on: on ? 1 : 0, reason });
+  }
+
+  linkConnection(id: number, connectionId: number): void {
+    this.db.prepare(`UPDATE linkedin_prospects SET connection_id = @connectionId, ${TOUCH} WHERE id = @id`).run({ id, connectionId });
+  }
+
   recordAction(id: number, action: string, at: string): void {
     this.db
       .prepare(`UPDATE linkedin_prospects SET last_action = @action, last_action_at = @at, ${TOUCH} WHERE id = @id`)
@@ -188,7 +214,7 @@ export class ProspectRepository {
     const rows = this.db
       .prepare(
         `SELECT p.* FROM linkedin_prospects p
-         WHERE p.status = 'new' AND p.conversation_stage = 0
+         WHERE p.status = 'new' AND p.conversation_stage = 0 AND p.do_not_contact = 0 AND p.requires_review = 0
            AND NOT EXISTS (
              SELECT 1 FROM linkedin_messages m
              WHERE m.prospect_id = p.id AND m.direction = 'outbound' AND m.message_type = 'first_message'
@@ -223,7 +249,7 @@ const SENDABLE_SQL = `
   SELECT p.* FROM linkedin_prospects p
   JOIN linkedin_messages m
     ON m.prospect_id = p.id AND m.direction = 'outbound' AND m.message_type = 'first_message' AND m.send_status = 'draft'
-  WHERE p.status IN ('new','queued') AND p.conversation_stage = 0
+  WHERE p.status IN ('new','queued') AND p.conversation_stage = 0 AND p.do_not_contact = 0 AND p.requires_review = 0
     AND NOT EXISTS (
       SELECT 1 FROM linkedin_messages x
       WHERE x.prospect_id = p.id AND x.direction = 'outbound'

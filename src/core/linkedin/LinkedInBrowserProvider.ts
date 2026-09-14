@@ -3,20 +3,36 @@
 import { chromium, type BrowserContext, type Locator, type Page } from 'playwright-core';
 import { BrowserError, PhaseNotAvailableError, describeError } from '../errors';
 import type {
-  LinkedInConnection,
+  LinkedInConnectionRecord,
+  LinkedInConnectionsCursor,
+  LinkedInConnectionsPage,
   LinkedInConversation,
+  LinkedInConversationHistory,
   LinkedInInboundMessage,
   LinkedInProfile,
   LinkedInProvider,
+  LinkedInSendOptions,
   LinkedInSendResult,
-  LinkedInSendTarget
+  LinkedInSendTarget,
+  LinkedInThreadMessage
 } from '../providers';
 import type { LinkedInAccountState, LinkedInAccountStateResult, LinkedInBrowserChannel } from '../../shared/types/linkedin';
 import type { SendBlockReason, SendFailureCode } from '../../shared/types/outreach';
 import { classifyAccountState, disconnectedState, isLinkedInHost, sanitizeUrl, type PageSignals } from './account-state';
 import { ensureWritableDirectory, looksLikeEverydayBrowserProfile } from './browser-paths';
-import { LINKEDIN_SELECTORS, PROFILE_MESSAGE_NAME, SEND_BUTTON_NAME, messageTextMatches, pageNameMatches, profileUrlMatches } from './linkedin-dom';
-import { linkedInProfileSlug } from '../../shared/utils/linkedin-url';
+import {
+  CONNECTIONS_URL,
+  CONNECTION_SELECTORS,
+  LINKEDIN_SELECTORS,
+  PROFILE_MESSAGE_NAME,
+  SEND_BUTTON_NAME,
+  THREAD_SELECTORS,
+  messageTextMatches,
+  pageNameMatches,
+  parseLinkedInThreadDate,
+  profileUrlMatches
+} from './linkedin-dom';
+import { linkedInProfileSlug, normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
 
 export interface LinkedInBrowserLaunchConfig {
   /** Installed browser channel to use. 'auto' tries Chrome then Edge. */
@@ -49,8 +65,10 @@ const LINKEDIN_LOGIN = 'https://www.linkedin.com/login';
  *   for classification. Never exports cookies, storage or raw HTML.
  * - Phase 3 adds exactly one write action: `sendMessage`, which verifies the
  *   recipient before typing, submits once, and reports CONFIRMED only when
- *   the exact message is visible in the thread afterwards. Replies, posting
- *   and any scraping still throw PhaseNotAvailableError.
+ *   the exact message is visible in the thread afterwards. Phase 3.5 adds
+ *   two read-only, batched flows (existing connections list, one thread at
+ *   a time) that reuse the same verification steps. Replies and posting
+ *   still throw PhaseNotAvailableError.
  * - Never solves captchas, never bypasses 2FA, never retries around a challenge.
  */
 export class LinkedInBrowserProvider implements LinkedInProvider {
@@ -127,7 +145,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
   }
 
   // ---------------------------------------------------------------------------
-  // Phase 3 - guarded first-message send
+  // Phase 3 / 3.5 - guarded send (FIRST_MESSAGE and FOLLOW_UP)
   // ---------------------------------------------------------------------------
 
   /**
@@ -139,74 +157,32 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
    *     checkpoint / login stop here)
    *  3. verify the top-card name matches the prospect (and the URL slug)
    *  4. one click on the profile's "Message" control; wait for the composer
-   *  5. verify the conversation header names the prospect; refuse if the
-   *     thread already contains messages
+   *  5. verify the conversation header names the prospect; then apply the
+   *     explicit mode: FIRST_MESSAGE refuses a thread with messages,
+   *     FOLLOW_UP requires one (and the expected prior outbound text)
    *  6. type the exact message; read it back and compare
    *  7. re-verify state + header, then click Send exactly once
    *  8. wait for the exact message to appear as a thread event
    *
    * Anything after step 7 that cannot be proven is UNCERTAIN, never FAILED.
    */
-  async sendMessage(target: LinkedInSendTarget, body: string, _fingerprint: string): Promise<LinkedInSendResult> {
-    const slug = linkedInProfileSlug(target.profileUrl);
-    if (!slug) return this.blockedResult('INVALID_PROFILE_URL', 'The profile URL is not a valid LinkedIn profile URL.', 'UNKNOWN');
-    if (!this.context) return this.blockedResult('BROWSER_CLOSED', 'The LinkedIn browser is not open.', 'DISCONNECTED');
+  async sendMessage(target: LinkedInSendTarget, body: string, _fingerprint: string, options: LinkedInSendOptions): Promise<LinkedInSendResult> {
+    const opened = await this.openVerifiedConversation(target);
+    if (!opened.ok) return opened.result;
+    const { page, composer, container } = opened;
+    let state = opened.state;
 
-    let page: Page;
-    try {
-      page = await this.ensurePage();
-    } catch (err) {
-      return this.failedResult('BROWSER_ERROR', describeError(err), 'DISCONNECTED');
-    }
-
-    // 1. state before doing anything
-    let state = await this.safeInspect(page);
-    if (state.state !== 'CONNECTED') return this.blockedForState(state.state, 'before navigating to the profile');
-
-    // 2. navigate to the profile
-    try {
-      await this.navigate(page, target.profileUrl);
-    } catch (err) {
-      return this.failedResult('NAVIGATION_FAILED', err instanceof BrowserError ? err.userMessage : describeError(err), (await this.safeInspect(page)).state);
-    }
-    state = await this.safeInspect(page);
-    if (state.state !== 'CONNECTED') return this.blockedForState(state.state, 'after opening the profile');
-    const title = (await page.title().catch(() => '')).toLowerCase();
-    if (/\/in\/unavailable|\/404/i.test(page.url()) || /page not found|this page doesn.t exist/i.test(title)) {
-      return this.failedResult('PROFILE_NOT_FOUND', 'LinkedIn reports this profile does not exist or is unavailable.', state.state);
-    }
-
-    // 3. verify the intended prospect
-    const nameLocator = await this.firstVisible(page, LINKEDIN_SELECTORS.profileName, Math.min(this.navigationTimeoutMs, 20_000));
-    if (!nameLocator) return this.failedResult('PROFILE_NOT_FOUND', 'The profile page did not show a member name.', state.state);
-    const shownName = (await nameLocator.innerText().catch(() => '')).trim();
-    if (!pageNameMatches(shownName, target.expectedFullName, target.expectedFirstName)) {
-      return this.blockedResult('RECIPIENT_MISMATCH', `The profile page shows a different name than the prospect on record (${target.expectedFullName}).`, state.state);
-    }
-    if (!profileUrlMatches(page.url(), slug)) {
-      return this.blockedResult('RECIPIENT_MISMATCH', 'The browser ended up on a different profile URL than requested.', state.state);
-    }
-
-    // 4. open the composer via the profile's "Message" control (exactly one click)
-    const messageControl = await this.findMessageControl(page);
-    if (!messageControl) {
-      return this.failedResult('MESSAGE_CONTROL_UNAVAILABLE', 'No "Message" action is available on this profile (not connected or messaging is restricted).', state.state);
-    }
-    try {
-      await messageControl.click({ timeout: 10_000 });
-    } catch (err) {
-      return this.failedResult('MESSAGE_CONTROL_UNAVAILABLE', `The "Message" control could not be activated: ${describeError(err)}`, (await this.safeInspect(page)).state);
-    }
-    const composer = await this.firstVisible(page, LINKEDIN_SELECTORS.composer, 15_000);
-    if (!composer) return this.failedResult('COMPOSER_NOT_FOUND', 'The message composer did not open.', (await this.safeInspect(page)).state);
-
-    // 5. verify the conversation belongs to the prospect and is empty
-    const container = await this.conversationContainerFor(composer);
-    const headerCheck = await this.verifyConversationHeader(page, container, target);
-    if (!headerCheck.ok) return this.blockedResult('RECIPIENT_MISMATCH', headerCheck.message, state.state);
+    // 5b. explicit mode check against the thread contents (never inferred from the DOM alone)
     const existing = await this.threadMessageBodies(page, container);
-    if (existing.length > 0) {
-      return this.blockedResult('EXISTING_CONVERSATION', `The LinkedIn thread already contains ${existing.length} message(s).`, state.state);
+    if (options.mode === 'FIRST_MESSAGE' && existing.length > 0) {
+      return this.blockedResult('EXISTING_CONVERSATION', `The LinkedIn thread already contains ${existing.length} message(s); a first message is not appropriate.`, state.state);
+    }
+    if (options.mode === 'FOLLOW_UP') {
+      if (existing.length === 0) return this.blockedResult('NO_EXISTING_CONVERSATION', 'A follow-up requires an existing conversation, but the thread is empty.', state.state);
+      const expected = options.expectedLastOutboundText?.trim();
+      if (expected && !existing.some((t) => messageTextMatches(t, expected))) {
+        return this.blockedResult('CONVERSATION_MISMATCH', 'The open thread does not contain the previous outbound message this follow-up continues.', state.state);
+      }
     }
 
     // 6. type the exact message and read it back
@@ -249,17 +225,115 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
   }
 
   // ---------------------------------------------------------------------------
+  // Phase 3.5 - existing connections (read-only)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * One batch of the "My connections" list. LinkedIn renders it as an
+   * infinite scroll, so the cursor is the number of cards already consumed:
+   * the page is scrolled (with explicit waits) until at least
+   * offset + batchSize cards exist or the list stops growing, and only the
+   * cards beyond the offset are returned. The connections page is kept
+   * open between batches; after a restart it is reloaded and scrolled back
+   * to the offset (dedupe upstream makes any overlap harmless).
+   */
+  async getExistingConnections(cursor: LinkedInConnectionsCursor | null, batchSize: number): Promise<LinkedInConnectionsPage> {
+    if (!this.context) return { ok: false, code: 'BROWSER_CLOSED', accountState: 'DISCONNECTED', message: 'The LinkedIn browser is not open.' };
+    let page: Page;
+    try {
+      page = await this.ensurePage();
+    } catch (err) {
+      return { ok: false, code: 'BROWSER_ERROR', accountState: 'DISCONNECTED', message: describeError(err) };
+    }
+    let state = await this.safeInspect(page);
+    if (state.state !== 'CONNECTED') return { ok: false, code: this.blockCodeForState(state.state), accountState: state.state, message: `LinkedIn state is ${state.state}.` };
+
+    const offset = Math.max(0, cursor?.offset ?? 0);
+    const target = offset + Math.max(1, batchSize);
+    const onList = page.url().startsWith(CONNECTIONS_URL) && (await this.countConnectionCards(page)) > 0;
+    if (!onList) {
+      try {
+        await this.navigate(page, CONNECTIONS_URL);
+      } catch (err) {
+        return { ok: false, code: 'NAVIGATION_FAILED', accountState: (await this.safeInspect(page)).state, message: err instanceof BrowserError ? err.userMessage : describeError(err) };
+      }
+      state = await this.safeInspect(page);
+      if (state.state !== 'CONNECTED') return { ok: false, code: this.blockCodeForState(state.state), accountState: state.state, message: `LinkedIn state is ${state.state} on the connections page.` };
+      await this.firstVisible(page, CONNECTION_SELECTORS.card, 15_000);
+    }
+
+    // Scroll gently until enough cards are loaded or the list stops growing.
+    let count = await this.countConnectionCards(page);
+    let stale = 0;
+    while (count < target && stale < 4) {
+      await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight)).catch(() => undefined);
+      await page.waitForTimeout(1_500 + Math.floor(Math.random() * 700));
+      const more = await this.firstVisible(page, CONNECTION_SELECTORS.showMore, 500);
+      if (more) await more.click({ timeout: 3_000 }).catch(() => undefined);
+      await page.waitForTimeout(1_000);
+      const next = await this.countConnectionCards(page);
+      stale = next > count ? 0 : stale + 1;
+      count = next;
+      const mid = await this.safeInspect(page);
+      if (mid.state !== 'CONNECTED') return { ok: false, code: this.blockCodeForState(mid.state), accountState: mid.state, message: `LinkedIn state changed to ${mid.state} while reading connections.` };
+    }
+
+    const raw = await this.readConnectionCards(page, offset, target);
+    const items: LinkedInConnectionRecord[] = [];
+    for (const card of raw) {
+      const normalised = normalizeLinkedInProfileUrl(card.href);
+      if (!normalised.ok) continue;
+      items.push({ profileUrl: normalised.value.url, fullName: card.name.trim(), headline: card.headline?.trim() || null });
+    }
+    const consumed = offset + raw.length;
+    const endReached = count < target && raw.length < batchSize;
+    const nextCursor = endReached ? null : { offset: consumed, lastSlug: items.length ? linkedInProfileSlug(items[items.length - 1].profileUrl) : (cursor?.lastSlug ?? null) };
+    return { ok: true, items, nextCursor, accountState: (await this.safeInspect(page)).state };
+  }
+
+  /**
+   * Read the thread with one connection. Opens the composer the same way a
+   * send would (profile -> verified name -> Message), reads the visible
+   * events, attributes each to the contact (name matches) or to us, then
+   * closes the overlay. Nothing is typed.
+   */
+  async getConversationHistory(target: LinkedInSendTarget): Promise<LinkedInConversationHistory> {
+    const opened = await this.openVerifiedConversation(target);
+    if (!opened.ok) {
+      const r = opened.result;
+      if (r.outcome === 'FAILED' && r.code === 'MESSAGE_CONTROL_UNAVAILABLE') {
+        // Not messageable from the profile: no thread we can read. Report an empty, found=false history.
+        return { ok: true, found: false, threadUrl: null, participantName: null, messages: [], accountState: r.accountState };
+      }
+      const code: SendBlockReason | SendFailureCode = r.outcome === 'BLOCKED' || r.outcome === 'FAILED' ? r.code : 'INTERNAL_ERROR';
+      return { ok: false, code, accountState: r.accountState, message: r.message };
+    }
+    const { page, container } = opened;
+    const raw = await this.readThreadEvents(page, container);
+    const now = new Date();
+    const messages: LinkedInThreadMessage[] = [];
+    let lastSender: string | null = null;
+    for (const ev of raw) {
+      const sender: string | null = ev.senderName?.trim() || lastSender;
+      lastSender = sender;
+      let direction: 'inbound' | 'outbound' | null = null;
+      if (sender) direction = pageNameMatches(sender, target.expectedFullName, target.expectedFirstName) ? 'inbound' : 'outbound';
+      messages.push({ direction, text: ev.text.trim(), sentAt: parseLinkedInThreadDate(ev.dateText, ev.timeText, now) });
+    }
+    const threadUrl = await this.threadUrl(page, container);
+    await this.closeConversationOverlay(page, container);
+    return { ok: true, found: messages.length > 0, threadUrl, participantName: opened.headerName, messages, accountState: (await this.safeInspect(page)).state };
+  }
+
+  // ---------------------------------------------------------------------------
   // Later phases - intentionally unimplemented
   // ---------------------------------------------------------------------------
 
-  async getNewConnections(_since: string | null): Promise<LinkedInConnection[]> {
-    throw new PhaseNotAvailableError('Reading new connections', 'Phase 4');
-  }
   async getNewReplies(_since: string | null): Promise<LinkedInInboundMessage[]> {
     throw new PhaseNotAvailableError('Reply detection', 'Phase 4');
   }
   async getConversation(_threadId: string): Promise<LinkedInConversation> {
-    throw new PhaseNotAvailableError('Conversation reading', 'Phase 4');
+    throw new PhaseNotAvailableError('Conversation reading by thread id', 'Phase 4');
   }
   async createPost(_body: string): Promise<{ draftId: string }> {
     throw new PhaseNotAvailableError('Post creation', 'a later phase');
@@ -269,6 +343,187 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
   }
   async getProfile(_profileUrl: string): Promise<LinkedInProfile> {
     throw new PhaseNotAvailableError('Profile reading', 'Phase 4');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shared guarded steps
+  // ---------------------------------------------------------------------------
+
+  /** Steps 1-5 shared by sending and history reading: profile -> verified name -> Message -> composer -> verified header. */
+  private async openVerifiedConversation(
+    target: LinkedInSendTarget
+  ): Promise<{ ok: true; page: Page; composer: Locator; container: Locator | null; state: LinkedInAccountStateResult; headerName: string | null } | { ok: false; result: LinkedInSendResult }> {
+    const fail = (result: LinkedInSendResult): { ok: false; result: LinkedInSendResult } => ({ ok: false, result });
+    const slug = linkedInProfileSlug(target.profileUrl);
+    if (!slug) return fail(this.blockedResult('INVALID_PROFILE_URL', 'The profile URL is not a valid LinkedIn profile URL.', 'UNKNOWN'));
+    if (!this.context) return fail(this.blockedResult('BROWSER_CLOSED', 'The LinkedIn browser is not open.', 'DISCONNECTED'));
+
+    let page: Page;
+    try {
+      page = await this.ensurePage();
+    } catch (err) {
+      return fail(this.failedResult('BROWSER_ERROR', describeError(err), 'DISCONNECTED'));
+    }
+
+    let state = await this.safeInspect(page);
+    if (state.state !== 'CONNECTED') return fail(this.blockedForState(state.state, 'before navigating to the profile'));
+
+    try {
+      await this.navigate(page, target.profileUrl);
+    } catch (err) {
+      return fail(this.failedResult('NAVIGATION_FAILED', err instanceof BrowserError ? err.userMessage : describeError(err), (await this.safeInspect(page)).state));
+    }
+    state = await this.safeInspect(page);
+    if (state.state !== 'CONNECTED') return fail(this.blockedForState(state.state, 'after opening the profile'));
+    const title = (await page.title().catch(() => '')).toLowerCase();
+    if (/\/in\/unavailable|\/404/i.test(page.url()) || /page not found|this page doesn.t exist/i.test(title)) {
+      return fail(this.failedResult('PROFILE_NOT_FOUND', 'LinkedIn reports this profile does not exist or is unavailable.', state.state));
+    }
+
+    const nameLocator = await this.firstVisible(page, LINKEDIN_SELECTORS.profileName, Math.min(this.navigationTimeoutMs, 20_000));
+    if (!nameLocator) return fail(this.failedResult('PROFILE_NOT_FOUND', 'The profile page did not show a member name.', state.state));
+    const shownName = (await nameLocator.innerText().catch(() => '')).trim();
+    if (!pageNameMatches(shownName, target.expectedFullName, target.expectedFirstName)) {
+      return fail(this.blockedResult('RECIPIENT_MISMATCH', `The profile page shows a different name than the prospect on record (${target.expectedFullName}).`, state.state));
+    }
+    if (!profileUrlMatches(page.url(), slug)) {
+      return fail(this.blockedResult('RECIPIENT_MISMATCH', 'The browser ended up on a different profile URL than requested.', state.state));
+    }
+
+    const messageControl = await this.findMessageControl(page);
+    if (!messageControl) {
+      return fail(this.failedResult('MESSAGE_CONTROL_UNAVAILABLE', 'No "Message" action is available on this profile (not connected or messaging is restricted).', state.state));
+    }
+    try {
+      await messageControl.click({ timeout: 10_000 });
+    } catch (err) {
+      return fail(this.failedResult('MESSAGE_CONTROL_UNAVAILABLE', `The "Message" control could not be activated: ${describeError(err)}`, (await this.safeInspect(page)).state));
+    }
+    const composer = await this.firstVisible(page, LINKEDIN_SELECTORS.composer, 15_000);
+    if (!composer) return fail(this.failedResult('COMPOSER_NOT_FOUND', 'The message composer did not open.', (await this.safeInspect(page)).state));
+
+    const container = await this.conversationContainerFor(composer);
+    const headerCheck = await this.verifyConversationHeader(page, container, target);
+    if (!headerCheck.ok) return fail(this.blockedResult('RECIPIENT_MISMATCH', headerCheck.message, state.state));
+    return { ok: true, page, composer, container, state, headerName: headerCheck.shownName };
+  }
+
+  private blockCodeForState(state: LinkedInAccountState): SendBlockReason {
+    const map: Partial<Record<LinkedInAccountState, SendBlockReason>> = {
+      LOGIN_REQUIRED: 'LINKEDIN_LOGIN_REQUIRED',
+      CHECKPOINT: 'LINKEDIN_CHECKPOINT',
+      CAPTCHA: 'LINKEDIN_CAPTCHA',
+      VERIFICATION_REQUIRED: 'LINKEDIN_VERIFICATION_REQUIRED',
+      TEMPORARILY_RESTRICTED: 'LINKEDIN_RESTRICTED',
+      SUSPICIOUS_ACTIVITY: 'LINKEDIN_SUSPICIOUS_ACTIVITY',
+      DISCONNECTED: 'BROWSER_CLOSED'
+    };
+    return map[state] ?? 'LINKEDIN_STATE_UNKNOWN';
+  }
+
+  private async countConnectionCards(page: Page): Promise<number> {
+    for (const selector of CONNECTION_SELECTORS.card) {
+      const n = await page.locator(selector).count().catch(() => 0);
+      if (n > 0) return n;
+    }
+    return 0;
+  }
+
+  /** Read cards [from, to) as plain strings. Runs in the page; returns only href/name/headline text. */
+  private async readConnectionCards(page: Page, from: number, to: number): Promise<{ href: string; name: string; headline: string | null }[]> {
+    const selectors = { card: [...CONNECTION_SELECTORS.card], link: [...CONNECTION_SELECTORS.link], name: [...CONNECTION_SELECTORS.name], headline: [...CONNECTION_SELECTORS.headline] };
+    try {
+      return await page.evaluate(
+        ({ sel, from, to }) => {
+          const pick = (root: Element, list: string[]): Element | null => {
+            for (const s of list) {
+              const el = root.querySelector(s);
+              if (el) return el;
+            }
+            return null;
+          };
+          let cards: Element[] = [];
+          for (const s of sel.card) {
+            cards = Array.from(document.querySelectorAll(s));
+            if (cards.length > 0) break;
+          }
+          return cards.slice(from, to).flatMap((card) => {
+            const link = pick(card, sel.link) as HTMLAnchorElement | null;
+            if (!link) return [];
+            const name = (pick(card, sel.name) as HTMLElement | null)?.innerText || link.innerText || '';
+            const headline = (pick(card, sel.headline) as HTMLElement | null)?.innerText ?? null;
+            return [{ href: link.href, name: name.replace(/\s+/g, ' ').trim(), headline }];
+          });
+        },
+        { sel: selectors, from, to }
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  /** Read thread events (sender name, date heading, time, body) as plain strings. */
+  private async readThreadEvents(page: Page, container: Locator | null): Promise<{ senderName: string | null; dateText: string | null; timeText: string | null; text: string }[]> {
+    const scope = container ?? page.locator('body');
+    const handle = await scope.elementHandle().catch(() => null);
+    if (!handle) return [];
+    const selectors = { event: [...LINKEDIN_SELECTORS.messageEvent], body: [...LINKEDIN_SELECTORS.messageBody], sender: [...THREAD_SELECTORS.senderName], time: [...THREAD_SELECTORS.timestamp], date: [...THREAD_SELECTORS.dateHeading] };
+    try {
+      return await handle.evaluate((root, sel) => {
+        const pick = (el: Element, list: string[]): HTMLElement | null => {
+          for (const s of list) {
+            const found = el.querySelector(s) as HTMLElement | null;
+            if (found) return found;
+          }
+          return null;
+        };
+        let events: Element[] = [];
+        for (const s of sel.event) {
+          events = Array.from(root.querySelectorAll(s));
+          if (events.length > 0) break;
+        }
+        const out: { senderName: string | null; dateText: string | null; timeText: string | null; text: string }[] = [];
+        let currentDate: string | null = null;
+        for (const ev of events) {
+          // A date heading may live inside the event item (LinkedIn nests it) or precede it.
+          const inner = pick(ev, sel.date);
+          if (inner) currentDate = inner.innerText;
+          else {
+            let prev = ev.previousElementSibling;
+            while (prev && !prev.matches(sel.event.join(','))) {
+              const heading = prev.matches(sel.date.join(',')) ? (prev as HTMLElement) : pick(prev, sel.date);
+              if (heading) {
+                currentDate = heading.innerText;
+                break;
+              }
+              prev = prev.previousElementSibling;
+            }
+          }
+          const body = pick(ev, sel.body);
+          if (!body || !body.innerText.trim()) continue;
+          out.push({
+            senderName: pick(ev, sel.sender)?.innerText ?? null,
+            dateText: currentDate,
+            timeText: pick(ev, sel.time)?.innerText ?? null,
+            text: body.innerText
+          });
+        }
+        return out;
+      }, selectors);
+    } catch {
+      return [];
+    }
+  }
+
+  private async closeConversationOverlay(page: Page, container: Locator | null): Promise<void> {
+    const scope = container ?? page.locator('body');
+    for (const selector of THREAD_SELECTORS.closeOverlay) {
+      const btn = scope.locator(selector).filter({ visible: true }).first();
+      if ((await btn.count().catch(() => 0)) > 0) {
+        await btn.click({ timeout: 3_000 }).catch(() => undefined);
+        return;
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -343,17 +598,17 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     return null;
   }
 
-  private async verifyConversationHeader(page: Page, container: Locator | null, target: LinkedInSendTarget): Promise<{ ok: boolean; message: string }> {
+  private async verifyConversationHeader(page: Page, container: Locator | null, target: LinkedInSendTarget): Promise<{ ok: boolean; message: string; shownName: string | null }> {
     const scope = container ?? page.locator('body');
     for (const selector of LINKEDIN_SELECTORS.conversationHeading) {
       const heading = scope.locator(selector).filter({ visible: true }).first();
       if ((await heading.count().catch(() => 0)) === 0) continue;
       const text = (await heading.innerText().catch(() => '')).trim();
       if (!text) continue;
-      if (pageNameMatches(text, target.expectedFullName, target.expectedFirstName)) return { ok: true, message: 'Conversation header matches the prospect.' };
-      return { ok: false, message: `The open conversation is with someone else ("${text.slice(0, 60)}"), not ${target.expectedFullName}.` };
+      if (pageNameMatches(text, target.expectedFullName, target.expectedFirstName)) return { ok: true, message: 'Conversation header matches the prospect.', shownName: text };
+      return { ok: false, message: `The open conversation is with someone else ("${text.slice(0, 60)}"), not ${target.expectedFullName}.`, shownName: text };
     }
-    return { ok: false, message: 'The conversation header naming the recipient could not be found; refusing to send unverified.' };
+    return { ok: false, message: 'The conversation header naming the recipient could not be found; refusing to proceed unverified.', shownName: null };
   }
 
   private async threadMessageBodies(page: Page, container: Locator | null): Promise<string[]> {

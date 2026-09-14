@@ -37,16 +37,35 @@ export class ConversationRepository {
     return created;
   }
 
-  /** Confirmed outbound first message: stage 1, awaiting reply. */
-  markFirstMessageSent(id: number, sentAt: string, threadId: string | null): void {
+  /** Confirmed outbound message (first message or follow-up): stage = confirmed outbound count, awaiting reply. */
+  markOutboundSent(id: number, stage: number, sentAt: string, threadId: string | null): void {
     this.db
       .prepare(
         `UPDATE linkedin_conversations
-         SET stage = 1, status = 'awaiting_reply', last_message_at = @sentAt,
+         SET stage = MAX(stage, @stage), status = 'awaiting_reply', last_message_at = @sentAt,
              linkedin_thread_id = COALESCE(@threadId, linkedin_thread_id),
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = @id`
       )
-      .run({ id, sentAt, threadId });
+      .run({ id, stage, sentAt, threadId });
+  }
+
+  /** Phase 3 alias. */
+  markFirstMessageSent(id: number, sentAt: string, threadId: string | null): void {
+    this.markOutboundSent(id, 1, sentAt, threadId);
+  }
+
+  /** Apply discovered history (imported from LinkedIn) to the conversation row. */
+  applyHistory(id: number, input: { stage: number; lastMessageAt: string | null; lastInboundAt: string | null; unreadReply: boolean; status: 'open' | 'awaiting_reply' | 'awaiting_approval' | 'paused' | 'closed'; threadId: string | null }): void {
+    this.db
+      .prepare(
+        `UPDATE linkedin_conversations
+         SET stage = MAX(stage, @stage), status = @status, last_message_at = COALESCE(@lastMessageAt, last_message_at),
+             last_inbound_at = COALESCE(@lastInboundAt, last_inbound_at), unread_reply = @unreadReply,
+             linkedin_thread_id = COALESCE(@threadId, linkedin_thread_id),
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = @id`
+      )
+      .run({ id, stage: input.stage, status: input.status, lastMessageAt: input.lastMessageAt, lastInboundAt: input.lastInboundAt, unreadReply: input.unreadReply ? 1 : 0, threadId: input.threadId });
   }
 }

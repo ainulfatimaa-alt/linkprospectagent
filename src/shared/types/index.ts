@@ -6,3 +6,4 @@ export * from './api';
 export * from './linkedin';
 export * from './prospect';
 export * from './outreach';
+export * from './connections';

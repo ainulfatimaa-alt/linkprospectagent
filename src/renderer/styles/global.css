@@ -799,3 +799,38 @@ textarea {
 .filters .input {
   width: 260px;
 }
+
+/* ---------- Phase 3.5: conversation thread ---------- */
+.thread {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.thread-msg {
+  max-width: 88%;
+}
+
+.thread-msg.inbound {
+  align-self: flex-start;
+}
+
+.thread-msg.outbound {
+  align-self: flex-end;
+}
+
+.thread-msg.outbound .message-body {
+  border-color: var(--accent);
+}
+
+.thread-msg.uncertain .message-body {
+  border-color: var(--warning);
+}
+
+.thread-meta {
+  display: flex;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 3px;
+}

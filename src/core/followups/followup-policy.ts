@@ -1,0 +1,76 @@
+import type { ConversationState, FollowUpStatus } from '../../shared/types/connections';
+import type { SendBlockReason } from '../../shared/types/outreach';
+
+export interface FollowUpPolicyInput {
+  followUpEnabled: boolean;
+  followUpRequireApproval: boolean;
+  minimumHoursAfterOutbound: number;
+  maximumAttempts: number;
+  now: Date;
+  conversationState: ConversationState;
+  doNotContact: boolean;
+  requiresReview: boolean;
+  lastOutboundAt: string | null;
+  lastInboundAt: string | null;
+  /** Follow-ups already confirmed for this prospect. */
+  sentFollowUps: number;
+  /** Another live candidate for the same conversation stage already exists. */
+  duplicateStageCandidate: boolean;
+  /** A previous follow-up for this prospect is UNCERTAIN. */
+  uncertainPending: boolean;
+  /** 'manual' = operator clicked Send; 'scheduler' = automatic. */
+  trigger: 'manual' | 'scheduler';
+}
+
+export interface FollowUpPolicyDecision {
+  eligible: boolean;
+  /** Candidate status that best describes the situation. */
+  status: FollowUpStatus;
+  reason: SendBlockReason | null;
+  message: string;
+  eligibleAt: string | null;
+}
+
+/**
+ * Pure follow-up eligibility. This is only the follow-up-specific layer; the
+ * generic pre-send checks (session, hours, cap, delay, fingerprint) run
+ * afterwards in the shared send path. Nothing here ever sends.
+ */
+export function evaluateFollowUp(i: FollowUpPolicyInput): FollowUpPolicyDecision {
+  const no = (status: FollowUpStatus, reason: SendBlockReason, message: string, eligibleAt: string | null = null): FollowUpPolicyDecision => ({
+    eligible: false,
+    status,
+    reason,
+    message,
+    eligibleAt
+  });
+
+  if (i.doNotContact || i.conversationState === 'OPTED_OUT') return no('OPTED_OUT', 'DO_NOT_CONTACT', 'The contact opted out or is marked do-not-contact. Never message.');
+  if (i.requiresReview || i.conversationState === 'UNCLEAR') return no('REQUIRES_REVIEW', 'REQUIRES_REVIEW', 'The conversation history is unclear; an operator must review it before any follow-up.');
+  if (i.conversationState === 'ACTIVE_CONVERSATION') return no('REQUIRES_REVIEW', 'ACTIVE_CONVERSATION', 'The conversation is active; a cold follow-up is not appropriate.');
+  if (i.conversationState === 'INBOUND_REPLY') return no('REQUIRES_REVIEW', 'UNANSWERED_INBOUND', 'The contact replied; this needs a reply, not a follow-up.');
+  if (i.lastInboundAt && i.lastOutboundAt && Date.parse(i.lastInboundAt) > Date.parse(i.lastOutboundAt)) {
+    return no('REQUIRES_REVIEW', 'UNANSWERED_INBOUND', 'There is an unanswered inbound message.');
+  }
+  if (i.conversationState !== 'OUTBOUND_NO_REPLY') return no('SKIPPED', 'FOLLOWUP_NOT_ELIGIBLE', `Follow-ups only apply to OUTBOUND_NO_REPLY conversations (state is ${i.conversationState}).`);
+  if (i.uncertainPending) return no('REQUIRES_REVIEW', 'UNCERTAIN_PENDING_REVIEW', 'A previous follow-up is UNCERTAIN and must be resolved first.');
+  if (!i.followUpEnabled) return no('SKIPPED', 'FOLLOWUP_DISABLED', 'Follow-ups are disabled in Settings.');
+  if (i.sentFollowUps >= i.maximumAttempts) return no('SKIPPED', 'FOLLOWUP_MAX_ATTEMPTS', `Maximum follow-up attempts reached (${i.sentFollowUps}/${i.maximumAttempts}).`);
+  if (i.duplicateStageCandidate) return no('SKIPPED', 'FOLLOWUP_NOT_ELIGIBLE', 'A follow-up candidate for this conversation stage already exists.');
+  if (!i.lastOutboundAt) return no('REQUIRES_REVIEW', 'FOLLOWUP_NOT_ELIGIBLE', 'The time of the last outbound message is unknown; review before following up.');
+
+  const lastOut = Date.parse(i.lastOutboundAt);
+  if (Number.isNaN(lastOut)) return no('REQUIRES_REVIEW', 'FOLLOWUP_NOT_ELIGIBLE', 'The last outbound timestamp is invalid; review required.');
+  const eligibleAt = new Date(lastOut + i.minimumHoursAfterOutbound * 3_600_000);
+  if (eligibleAt.getTime() > i.now.getTime()) {
+    const hours = Math.ceil((eligibleAt.getTime() - i.now.getTime()) / 3_600_000);
+    return no('NOT_YET_ELIGIBLE', 'FOLLOWUP_TOO_SOON', `Only ${Math.floor((i.now.getTime() - lastOut) / 3_600_000)} h since the last outbound; eligible in ${hours} h.`, eligibleAt.toISOString());
+  }
+
+  // Phase 3.5: follow-ups are never auto-sent. The scheduler is refused even when approval is not required.
+  if (i.trigger === 'scheduler') {
+    return no('CANDIDATE', 'FOLLOWUP_NOT_ELIGIBLE', i.followUpRequireApproval ? 'Follow-ups require operator approval; the scheduler does not send them.' : 'Automatic follow-up sending is not enabled in this phase; send manually after review.', eligibleAt.toISOString());
+  }
+
+  return { eligible: true, status: 'CANDIDATE', reason: null, message: 'Eligible for a follow-up (operator action required to send).', eligibleAt: eligibleAt.toISOString() };
+}

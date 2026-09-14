@@ -59,6 +59,25 @@ const api: LinkProspectApi = {
     stop: () => ipcRenderer.invoke(IPC.scheduler.stop),
     runNow: () => ipcRenderer.invoke(IPC.scheduler.runNow),
     clearHalt: () => ipcRenderer.invoke(IPC.scheduler.clearHalt)
+  },
+  connections: {
+    getSyncStatus: () => ipcRenderer.invoke(IPC.connections.getSyncStatus),
+    startSync: () => ipcRenderer.invoke(IPC.connections.startSync),
+    resumeSync: () => ipcRenderer.invoke(IPC.connections.resumeSync),
+    pauseSync: () => ipcRenderer.invoke(IPC.connections.pauseSync),
+    runBatchNow: () => ipcRenderer.invoke(IPC.connections.runBatchNow),
+    getStats: () => ipcRenderer.invoke(IPC.connections.getStats),
+    list: (query) => ipcRenderer.invoke(IPC.connections.list, query),
+    setDoNotContact: (connectionId, on, reason) => ipcRenderer.invoke(IPC.connections.setDoNotContact, { connectionId, on, reason }),
+    markEligible: (connectionId) => ipcRenderer.invoke(IPC.connections.markEligible, { connectionId }),
+    getConversationSummary: (connectionId) => ipcRenderer.invoke(IPC.connections.getConversationSummary, { connectionId })
+  },
+  followups: {
+    list: (query) => ipcRenderer.invoke(IPC.followups.list, query),
+    getDetail: (candidateId) => ipcRenderer.invoke(IPC.followups.getDetail, { candidateId }),
+    draft: (candidateId) => ipcRenderer.invoke(IPC.followups.draft, { candidateId }),
+    skip: (candidateId, reason) => ipcRenderer.invoke(IPC.followups.skip, { candidateId, reason }),
+    sendNow: (candidateId) => ipcRenderer.invoke(IPC.followups.sendNow, { candidateId })
   }
 };
 

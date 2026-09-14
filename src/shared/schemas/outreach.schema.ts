@@ -22,6 +22,27 @@ export type FirstMessageDraft = z.infer<typeof FirstMessageDraftSchema>;
 
 export const DraftRequestSchema = z.object({ prospectId: z.number().int().positive() }).strict();
 export const SendNowRequestSchema = z.object({ prospectId: z.number().int().positive() }).strict();
+export const ConnectionListQuerySchema = z
+  .object({
+    limit: z.number().int().min(1).max(1000).default(200),
+    offset: z.number().int().min(0).default(0),
+    state: z.enum(['NEVER_CONTACTED', 'OUTBOUND_NO_REPLY', 'INBOUND_REPLY', 'OPTED_OUT', 'ACTIVE_CONVERSATION', 'UNCLEAR', 'UNKNOWN']).optional(),
+    nextAction: z.enum(['first_message', 'followup_candidate', 'reply_candidate', 'conversation_candidate', 'manual_review', 'do_not_contact', 'pending_sync', 'none']).optional(),
+    search: z.string().trim().max(200).optional()
+  })
+  .strict();
+export const ConnectionIdSchema = z.object({ connectionId: z.number().int().positive() }).strict();
+export const DoNotContactSchema = z.object({ connectionId: z.number().int().positive(), on: z.boolean(), reason: z.string().trim().max(300).nullable().default(null) }).strict();
+export const FollowUpListQuerySchema = z
+  .object({
+    limit: z.number().int().min(1).max(500).default(200),
+    offset: z.number().int().min(0).default(0),
+    status: z.enum(['CANDIDATE', 'NOT_YET_ELIGIBLE', 'DRAFTED', 'REQUIRES_REVIEW', 'OPTED_OUT', 'SKIPPED', 'SENT', 'FAILED', 'UNCERTAIN']).optional()
+  })
+  .strict();
+export const CandidateIdSchema = z.object({ candidateId: z.number().int().positive() }).strict();
+export const FollowUpSkipSchema = z.object({ candidateId: z.number().int().positive(), reason: z.string().trim().min(1).max(300) }).strict();
+
 export const UncertainResolutionSchema = z
   .object({ messageId: z.number().int().positive(), resolution: z.enum(['sent', 'not_sent']) })
   .strict();

@@ -13,7 +13,7 @@ import type { LinkedInAccountState, LinkedInAccountStateResult } from '../../sha
 
 export type { LinkedInAccountState, LinkedInAccountStateResult };
 
-import type { SendBlockReason, SendFailureCode, SendUncertainCode } from '../../shared/types/outreach';
+import type { SendBlockReason, SendFailureCode, SendMode, SendUncertainCode } from '../../shared/types/outreach';
 
 /** What the provider must verify before it types anything. */
 export interface LinkedInSendTarget {
@@ -22,6 +22,17 @@ export interface LinkedInSendTarget {
   /** Names used to verify the page shows the intended person. */
   expectedFullName: string;
   expectedFirstName: string;
+}
+
+/**
+ * Explicit send mode - never inferred from the DOM.
+ * FIRST_MESSAGE refuses a thread that already has messages; FOLLOW_UP
+ * requires one and, when `expectedLastOutboundText` is given, refuses a
+ * thread that does not contain that exact prior message.
+ */
+export interface LinkedInSendOptions {
+  mode: SendMode;
+  expectedLastOutboundText?: string | null;
 }
 
 /**
@@ -35,13 +46,45 @@ export interface LinkedInSendTarget {
  * - UNCERTAIN: the send control was activated but confirmation could not be
  *   established. Never retried automatically.
  * - BLOCKED: a safety stop before submission (state changed, recipient
- *   mismatch, existing conversation). Nothing was typed or sent.
+ *   mismatch, existing/missing conversation). Nothing was typed or sent.
  */
 export type LinkedInSendResult =
   | { outcome: 'CONFIRMED'; code: 'CONFIRMED'; accountState: LinkedInAccountState; threadUrl: string | null; submittedAt: string; confirmedAt: string; message: string }
   | { outcome: 'FAILED'; code: SendFailureCode; accountState: LinkedInAccountState; message: string }
   | { outcome: 'UNCERTAIN'; code: SendUncertainCode; accountState: LinkedInAccountState; submittedAt: string; message: string }
   | { outcome: 'BLOCKED'; code: SendBlockReason; accountState: LinkedInAccountState; message: string };
+
+/** One existing 1st-degree connection as listed by LinkedIn. */
+export interface LinkedInConnectionRecord {
+  /** Canonical profile URL. */
+  profileUrl: string;
+  fullName: string;
+  headline: string | null;
+}
+
+export interface LinkedInConnectionsCursor {
+  /** Number of connection cards already consumed. */
+  offset: number;
+  /** Slug of the last consumed card, used to detect list drift. */
+  lastSlug: string | null;
+}
+
+/** A page of existing connections. `nextCursor` null = end of list reached. Never throws. */
+export type LinkedInConnectionsPage =
+  | { ok: true; items: LinkedInConnectionRecord[]; nextCursor: LinkedInConnectionsCursor | null; accountState: LinkedInAccountState }
+  | { ok: false; code: SendBlockReason | SendFailureCode; accountState: LinkedInAccountState; message: string };
+
+/** One message as read from a LinkedIn thread. */
+export interface LinkedInThreadMessage {
+  direction: 'inbound' | 'outbound' | null;
+  text: string;
+  sentAt: string | null;
+}
+
+/** Result of reading the thread with one connection. `found=false` with ok=true means an empty/no thread. Never throws. */
+export type LinkedInConversationHistory =
+  | { ok: true; found: boolean; threadUrl: string | null; participantName: string | null; messages: LinkedInThreadMessage[]; accountState: LinkedInAccountState }
+  | { ok: false; code: SendBlockReason | SendFailureCode; accountState: LinkedInAccountState; message: string };
 
 export interface LinkedInInboundMessage {
   threadId: string;
@@ -95,11 +138,14 @@ export interface LinkedInProvider {
   /** Close the browser context. Never deletes the persistent profile. */
   close(): Promise<void>;
 
-  // --- Guarded first-message send (Phase 3). Never throws; see LinkedInSendResult. ---
-  sendMessage(target: LinkedInSendTarget, body: string, fingerprint: string): Promise<LinkedInSendResult>;
+  // --- Guarded send (Phase 3 first message, Phase 3.5 follow-up). Never throws; see LinkedInSendResult. ---
+  sendMessage(target: LinkedInSendTarget, body: string, fingerprint: string, options: LinkedInSendOptions): Promise<LinkedInSendResult>;
+
+  // --- Existing connections (Phase 3.5). Read-only, batched, never throws. ---
+  getExistingConnections(cursor: LinkedInConnectionsCursor | null, batchSize: number): Promise<LinkedInConnectionsPage>;
+  getConversationHistory(target: LinkedInSendTarget): Promise<LinkedInConversationHistory>;
 
   // --- Later phases (must throw PhaseNotAvailableError until implemented) ---
-  getNewConnections(since: string | null): Promise<LinkedInConnection[]>;
   getNewReplies(since: string | null): Promise<LinkedInInboundMessage[]>;
   getConversation(threadId: string): Promise<LinkedInConversation>;
   createPost(body: string): Promise<{ draftId: string }>;

@@ -7,6 +7,9 @@ import { DailyCounterRepository } from './database/repositories/daily-counter.re
 import { ProspectRepository } from './database/repositories/prospect.repository';
 import { MessageRepository } from './database/repositories/message.repository';
 import { ConversationRepository } from './database/repositories/conversation.repository';
+import { ConnectionRepository } from './database/repositories/connection.repository';
+import { SyncStateRepository } from './database/repositories/sync-state.repository';
+import { FollowUpRepository } from './database/repositories/followup.repository';
 import { ActivityService } from './activity/activity.service';
 import { SettingsService } from './settings/settings.service';
 import { PersonaService } from './persona/persona.service';
@@ -19,7 +22,9 @@ import { LinkedInBrowserProvider } from './linkedin/LinkedInBrowserProvider';
 import { LinkedInSessionService } from './linkedin/linkedin-session.service';
 import { ProspectService } from './prospects/prospect.service';
 import { FirstMessageService } from './outreach/first-message.service';
-import { FirstMessageSendService } from './outreach/first-message-send.service';
+import { OutboundSendService } from './outreach/first-message-send.service';
+import { FollowUpService } from './followups/followup.service';
+import { ConnectionSyncService } from './connections/connection-sync.service';
 import { SendLock } from './outreach/send-lock';
 import { OutreachSchedulerService } from './scheduler/outreach-scheduler.service';
 import { OUTREACH_ACTIONS } from '../shared/constants/app';
@@ -36,8 +41,8 @@ export interface AppContextOptions {
   groqFetch?: typeof fetch;
   /** Test seam: controllable clock for ramp / pacing / scheduler logic. */
   now?: () => Date;
-  /** Test seam: timers for the scheduler. */
-  timers?: { setTimeoutFn: typeof setTimeout; clearTimeoutFn: typeof clearTimeout };
+  /** Test seam: timers for the scheduler / sync loops and the intra-batch wait. */
+  timers?: { setTimeoutFn: typeof setTimeout; clearTimeoutFn: typeof clearTimeout; waitFn?: (ms: number) => Promise<void> };
 }
 
 /**
@@ -62,9 +67,15 @@ export class AppContext {
   readonly counterRepo: DailyCounterRepository;
   readonly prospects: ProspectService;
   readonly firstMessages: FirstMessageService;
-  readonly sending: FirstMessageSendService;
+  readonly sending: OutboundSendService;
   readonly sendLock: SendLock;
   readonly scheduler: OutreachSchedulerService;
+  // Phase 3.5
+  readonly connectionRepo: ConnectionRepository;
+  readonly syncStateRepo: SyncStateRepository;
+  readonly followUpRepo: FollowUpRepository;
+  readonly followUps: FollowUpService;
+  readonly connectionSync: ConnectionSyncService;
 
   private constructor(opts: AppContextOptions, db: AppDatabase) {
     const now = opts.now ?? (() => new Date());
@@ -127,9 +138,24 @@ export class AppContext {
       activity: this.activity,
       now
     });
+    // Phase 3.5: existing connections, follow-ups. One browser lock is shared by sends and sync batches.
+    this.connectionRepo = new ConnectionRepository(db);
+    this.syncStateRepo = new SyncStateRepository(db);
+    this.followUpRepo = new FollowUpRepository(db);
+    this.followUps = new FollowUpService({
+      candidates: this.followUpRepo,
+      messages: this.messageRepo,
+      prospects: this.prospectRepo,
+      connections: this.connectionRepo,
+      persona: this.persona,
+      settings: this.settings,
+      groq: this.groq,
+      activity: this.activity,
+      now
+    });
     this.sendLock = new SendLock();
     let schedulerRef: OutreachSchedulerService | null = null;
-    this.sending = new FirstMessageSendService({
+    this.sending = new OutboundSendService({
       provider: this.linkedinProvider,
       session: this.linkedinSession,
       settings: this.settings,
@@ -138,10 +164,29 @@ export class AppContext {
       prospects: this.prospectRepo,
       messages: this.messageRepo,
       conversations: this.conversationRepo,
+      followUps: this.followUpRepo,
+      connections: this.connectionRepo,
       activity: this.activity,
       lock: this.sendLock,
       now,
       isSchedulerHalted: () => schedulerRef?.isHalted() ?? false
+    });
+    this.connectionSync = new ConnectionSyncService({
+      provider: this.linkedinProvider,
+      session: this.linkedinSession,
+      settings: this.settings,
+      connections: this.connectionRepo,
+      syncState: this.syncStateRepo,
+      prospects: this.prospectRepo,
+      messages: this.messageRepo,
+      conversations: this.conversationRepo,
+      followUps: this.followUps,
+      activity: this.activity,
+      lock: this.sendLock,
+      now,
+      setTimeoutFn: opts.timers?.setTimeoutFn,
+      clearTimeoutFn: opts.timers?.clearTimeoutFn,
+      waitFn: opts.timers?.waitFn
     });
     this.scheduler = new OutreachSchedulerService({
       settings: this.settings,
@@ -151,6 +196,7 @@ export class AppContext {
       prospects: this.prospectRepo,
       drafting: this.firstMessages,
       sending: this.sending,
+      followUps: this.followUps,
       activity: this.activity,
       now,
       setTimeoutFn: opts.timers?.setTimeoutFn,
@@ -176,6 +222,7 @@ export class AppContext {
       ctx.settings.update({ groqModel: opts.env.groqModel });
     }
     ctx.recoverInterruptedSends();
+    ctx.recoverInterruptedSync();
     return ctx;
   }
 
@@ -188,6 +235,7 @@ export class AppContext {
     for (const m of this.messageRepo.listStuckSending()) {
       const at = new Date().toISOString();
       this.messageRepo.markUncertain(m.id, 'BROWSER_LOST_AFTER_SUBMIT', 'The app stopped while this message was in the send path; delivery is unknown.', m.submittedAt ?? at);
+      if (m.candidateId) this.followUpRepo.setStatus(m.candidateId, 'UNCERTAIN', 'The app stopped while this follow-up was in the send path.');
       this.prospectRepo.recordAction(m.prospectId, OUTREACH_ACTIONS.FIRST_MESSAGE_UNCERTAIN, at);
       this.activity.warning('linkedin', OUTREACH_ACTIONS.FIRST_MESSAGE_UNCERTAIN, `Message #${m.id} for prospect #${m.prospectId} was in the send path when the app last stopped; marked UNCERTAIN for manual review.`, {
         entityType: 'prospect',
@@ -197,15 +245,25 @@ export class AppContext {
     }
   }
 
-  /** Stop the scheduler, close the browser (profile kept) and then the database. */
+  /** A sync that was 'running' when the app stopped resumes only when the operator says so. */
+  private recoverInterruptedSync(): void {
+    const st = this.syncStateRepo.get();
+    if (st.status === 'running') {
+      this.syncStateRepo.update({ status: 'paused', paused_reason: 'The app stopped while a sync was running. Resume to continue from the saved position.' });
+    }
+  }
+
+  /** Stop the scheduler and sync, close the browser (profile kept) and then the database. */
   async shutdown(): Promise<void> {
     this.scheduler.stop();
+    this.connectionSync.stop();
     await this.linkedinSession.shutdown();
     this.close();
   }
 
   close(): void {
     this.scheduler.stop();
+    this.connectionSync.stop();
     closeDatabase(this.db);
   }
 }

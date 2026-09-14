@@ -3,7 +3,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AppContext } from '../../src/core/app-context';
 import { PhaseNotAvailableError } from '../../src/core/errors';
-import type { LinkedInProvider, LinkedInSendResult, LinkedInSendTarget } from '../../src/core/providers';
+import type {
+  LinkedInConnectionsCursor,
+  LinkedInConnectionsPage,
+  LinkedInConversationHistory,
+  LinkedInProvider,
+  LinkedInSendOptions,
+  LinkedInSendResult,
+  LinkedInSendTarget,
+  LinkedInThreadMessage
+} from '../../src/core/providers';
 import type { LinkedInAccountState, LinkedInAccountStateResult } from '../../src/shared/types/linkedin';
 import type { FirstMessageDraft } from '../../src/shared/schemas/outreach.schema';
 
@@ -18,8 +27,17 @@ export class FakeLinkedInProvider implements LinkedInProvider {
   state: LinkedInAccountState = 'CONNECTED';
   /** Optional state to report from inside sendMessage (e.g. a checkpoint mid-send). */
   stateDuringSend: LinkedInAccountState | null = null;
-  sendCalls: { target: LinkedInSendTarget; body: string; fingerprint: string; at: number }[] = [];
-  sendScript: (call: { target: LinkedInSendTarget; body: string; fingerprint: string }) => Promise<LinkedInSendResult> | LinkedInSendResult = () => this.confirmed();
+  sendCalls: { target: LinkedInSendTarget; body: string; fingerprint: string; options: LinkedInSendOptions; at: number }[] = [];
+  sendScript: (call: { target: LinkedInSendTarget; body: string; fingerprint: string; options: LinkedInSendOptions }) => Promise<LinkedInSendResult> | LinkedInSendResult = () => this.confirmed();
+  /** Phase 3.5: the fake "LinkedIn": connections list + per-slug thread histories. */
+  connectionsList: { profileUrl: string; fullName: string; headline: string | null }[] = [];
+  histories: Record<string, LinkedInThreadMessage[]> = {};
+  historyCalls: string[] = [];
+  connectionsCalls: { offset: number; batchSize: number }[] = [];
+  /** Slugs whose thread read should fail with the given code. */
+  historyFailures: Record<string, 'RECIPIENT_MISMATCH' | 'PROFILE_NOT_FOUND' | 'COMPOSER_NOT_FOUND'> = {};
+  /** When set, thread contents are ALSO enforced by sendMessage (FIRST_MESSAGE blocks on non-empty, FOLLOW_UP requires non-empty + expected text). */
+  enforceThreadRules = false;
   /** Resolve this to release an in-flight send (for mutex tests). */
   gate: Promise<void> | null = null;
   onBrowserClosed: ((reason: string) => void) | null = null;
@@ -62,13 +80,39 @@ export class FakeLinkedInProvider implements LinkedInProvider {
   async close(): Promise<void> {
     this.open = false;
   }
-  async sendMessage(target: LinkedInSendTarget, body: string, fingerprint: string): Promise<LinkedInSendResult> {
-    this.sendCalls.push({ target, body, fingerprint, at: this.now().getTime() });
+  async sendMessage(target: LinkedInSendTarget, body: string, fingerprint: string, options: LinkedInSendOptions): Promise<LinkedInSendResult> {
+    this.sendCalls.push({ target, body, fingerprint, options, at: this.now().getTime() });
     if (this.gate) await this.gate;
-    return this.sendScript({ target, body, fingerprint });
+    if (this.enforceThreadRules) {
+      const slug = target.profileUrl.replace('https://www.linkedin.com/in/', '');
+      const thread = this.histories[slug] ?? [];
+      if (options.mode === 'FIRST_MESSAGE' && thread.length > 0) return this.blocked('EXISTING_CONVERSATION');
+      if (options.mode === 'FOLLOW_UP') {
+        if (thread.length === 0) return { outcome: 'BLOCKED', code: 'NO_EXISTING_CONVERSATION', accountState: this.state, message: 'fake empty thread' };
+        const expected = options.expectedLastOutboundText?.trim();
+        if (expected && !thread.some((m) => m.text.trim() === expected)) return { outcome: 'BLOCKED', code: 'CONVERSATION_MISMATCH', accountState: this.state, message: 'fake mismatch' };
+      }
+    }
+    return this.sendScript({ target, body, fingerprint, options });
   }
-  async getNewConnections(): Promise<never> {
-    throw new PhaseNotAvailableError('x', 'Phase 4');
+  async getExistingConnections(cursor: LinkedInConnectionsCursor | null, batchSize: number): Promise<LinkedInConnectionsPage> {
+    const offset = cursor?.offset ?? 0;
+    this.connectionsCalls.push({ offset, batchSize });
+    if (!this.open) return { ok: false, code: 'BROWSER_CLOSED', accountState: 'DISCONNECTED', message: 'closed' };
+    if (this.state !== 'CONNECTED') return { ok: false, code: 'LINKEDIN_CHECKPOINT', accountState: this.state, message: `fake ${this.state}` };
+    const items = this.connectionsList.slice(offset, offset + batchSize);
+    const end = offset + items.length >= this.connectionsList.length;
+    return { ok: true, items, nextCursor: end ? null : { offset: offset + items.length, lastSlug: items[items.length - 1]?.profileUrl.split('/in/')[1] ?? null }, accountState: this.state };
+  }
+  async getConversationHistory(target: LinkedInSendTarget): Promise<LinkedInConversationHistory> {
+    const slug = target.profileUrl.replace('https://www.linkedin.com/in/', '');
+    this.historyCalls.push(slug);
+    if (!this.open) return { ok: false, code: 'BROWSER_CLOSED', accountState: 'DISCONNECTED', message: 'closed' };
+    if (this.state !== 'CONNECTED') return { ok: false, code: 'LINKEDIN_CHECKPOINT', accountState: this.state, message: `fake ${this.state}` };
+    const failure = this.historyFailures[slug];
+    if (failure) return { ok: false, code: failure, accountState: this.state, message: `fake ${failure}` };
+    const messages = this.histories[slug] ?? [];
+    return { ok: true, found: messages.length > 0, threadUrl: messages.length ? `https://www.linkedin.com/messaging/thread/${slug}/` : null, participantName: target.expectedFullName, messages, accountState: this.state };
   }
   async getNewReplies(): Promise<never> {
     throw new PhaseNotAvailableError('x', 'Phase 4');
@@ -89,7 +133,7 @@ export class FakeLinkedInProvider implements LinkedInProvider {
 
 /** Fake Groq endpoint. Queue raw response bodies (strings) or draft objects. */
 export class FakeGroq {
-  queue: (string | FirstMessageDraft | { status: number; body: string })[] = [];
+  queue: (string | FirstMessageDraft | Record<string, unknown> | { status: number; body: string })[] = [];
   calls: { body: unknown }[] = [];
 
   /** A sensible default draft for the prospect used in most tests. */
@@ -106,8 +150,8 @@ export class FakeGroq {
   fetch: typeof fetch = async (_url, init) => {
     this.calls.push({ body: init?.body ? JSON.parse(String(init.body)) : null });
     const next = this.queue.shift() ?? FakeGroq.goodDraft();
-    if (typeof next === 'object' && 'status' in next && 'body' in next) {
-      return new Response(next.body, { status: next.status, headers: { 'Content-Type': 'application/json' } });
+    if (typeof next === 'object' && 'status' in next && 'body' in next && typeof next.status === 'number') {
+      return new Response(String(next.body), { status: next.status, headers: { 'Content-Type': 'application/json' } });
     }
     const content = typeof next === 'string' ? next : JSON.stringify(next);
     const body = { id: 'x', model: 'fake-model', choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 } };
@@ -149,7 +193,7 @@ export function createHarness(options: { groqKey?: string | null; nowIso?: strin
       env: { groqApiKey: options.groqKey === undefined ? 'gsk_test_key_1234567890' : options.groqKey, groqModel: null },
       groqFetch: groq.fetch,
       now: () => clock.now,
-      timers: { setTimeoutFn: (() => 0) as unknown as typeof setTimeout, clearTimeoutFn: () => undefined },
+      timers: { setTimeoutFn: (() => 0) as unknown as typeof setTimeout, clearTimeoutFn: () => undefined, waitFn: async () => undefined },
       linkedinProviderFactory: ({ onBrowserClosed }) => {
         provider = new FakeLinkedInProvider();
         provider.onBrowserClosed = onBrowserClosed;

@@ -1,0 +1,346 @@
+import { z } from 'zod';
+import type { ActivityService } from '../activity/activity.service';
+import type { GroqService } from '../groq/groq.service';
+import type { PersonaService } from '../persona/persona.service';
+import type { SettingsService } from '../settings/settings.service';
+import type { FollowUpRepository } from '../database/repositories/followup.repository';
+import type { MessageRepository } from '../database/repositories/message.repository';
+import type { ProspectRepository } from '../database/repositories/prospect.repository';
+import type { ConnectionRepository } from '../database/repositories/connection.repository';
+import type { FollowUpCandidate, FollowUpCandidateDetail, FollowUpListResult, FollowUpStatus } from '../../shared/types/connections';
+import type { MessageRecord } from '../../shared/types/outreach';
+import type { ProspectRecord } from '../../shared/types/prospect';
+import { OUTREACH_ACTIONS } from '../../shared/constants/app';
+import { AppError, ConfigurationError, GroqError, NotFoundError, ValidationError, describeError } from '../errors';
+import { FOLLOWUP_SYSTEM, buildFollowUpPrompt } from '../groq/prompts/followup';
+import { validateFirstMessage, type FirstMessageRules } from '../outreach/first-message.validation';
+import { computeSendFingerprint } from '../outreach/send-fingerprint';
+import type { Classification } from '../connections/conversation-classifier';
+import { evaluateFollowUp, type FollowUpPolicyDecision } from './followup-policy';
+
+/** Strict Groq contract for follow-ups. */
+export const FollowUpDraftSchema = z
+  .object({
+    message: z.string().trim().min(1).max(4000),
+    followupStyle: z.preprocess((v) => (typeof v === 'string' ? v.trim().toLowerCase().replace(/[\s_]+/g, '-') : v), z.enum(['gentle', 'value-add', 'direct', 'close'])),
+    reasoningSummary: z.string().trim().min(1).max(600)
+  })
+  .strict();
+export type FollowUpDraft = z.infer<typeof FollowUpDraftSchema>;
+
+const MAX_ATTEMPTS = 2;
+const REPEAT_PATTERNS = [/\bjust (following|checking|circling|touching) (up|in|back)( again)?\b/i, /\bfollowing up again\b/i, /\bbumping this\b/i, /\bin case (you|this) (missed|got buried)\b/i];
+
+export interface FollowUpServiceDeps {
+  candidates: FollowUpRepository;
+  messages: MessageRepository;
+  prospects: ProspectRepository;
+  connections: ConnectionRepository;
+  persona: PersonaService;
+  settings: SettingsService;
+  groq: GroqService;
+  activity: ActivityService;
+  now?: () => Date;
+}
+
+/**
+ * Follow-up candidates: creation from classification, policy evaluation,
+ * Groq drafting with validation + versioning. This service never sends;
+ * the shared OutboundSendService does, and only on an explicit operator
+ * action in this phase.
+ */
+export class FollowUpService {
+  private readonly now: () => Date;
+
+  constructor(private readonly deps: FollowUpServiceDeps) {
+    this.now = deps.now ?? (() => new Date());
+  }
+
+  // ---------------------------------------------------------------------------
+  // Candidates
+  // ---------------------------------------------------------------------------
+
+  /** Called by the sync after an OUTBOUND_NO_REPLY classification. Idempotent per prospect + stage. */
+  createFromClassification(prospect: ProspectRecord, connectionId: number | null, conversationId: number | null, c: Classification, summary: string): FollowUpCandidate | null {
+    const stage = Math.max(c.stage, prospect.conversationStage);
+    const existing = this.deps.candidates.liveForProspect(prospect.id);
+    if (existing && existing.stage === stage) return existing;
+    const decision = this.policyFor(prospect, {
+      lastOutboundAt: c.lastOutboundAt,
+      lastInboundAt: c.lastInboundAt,
+      conversationState: c.state,
+      trigger: 'manual'
+    });
+    const status: FollowUpStatus = decision.eligible ? 'CANDIDATE' : decision.status === 'SKIPPED' && decision.reason === 'FOLLOWUP_MAX_ATTEMPTS' ? 'SKIPPED' : decision.status;
+    try {
+      const created = this.deps.candidates.insert({
+        prospectId: prospect.id,
+        connectionId,
+        conversationId,
+        stage,
+        priorMessageSummary: summary,
+        lastOutboundText: c.lastOutboundText,
+        lastOutboundAt: c.lastOutboundAt,
+        lastInboundText: c.lastInboundText,
+        lastInboundAt: c.lastInboundAt,
+        followupType: 'no_reply',
+        status,
+        eligibleAt: decision.eligibleAt,
+        statusReason: decision.eligible ? null : decision.message
+      });
+      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.FOLLOWUP_CANDIDATE_CREATED, `Follow-up candidate for ${prospect.fullName || prospect.linkedinProfileUrl} (stage ${stage}): ${status}${decision.eligible ? '' : ` - ${decision.message}`}`, {
+        entityType: 'prospect',
+        entityId: String(prospect.id),
+        metadata: { candidateId: created.id, prospectId: prospect.id, stage, status, eligibleAt: decision.eligibleAt }
+      });
+      return created;
+    } catch (err) {
+      if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) return this.deps.candidates.liveForProspect(prospect.id);
+      throw err;
+    }
+  }
+
+  /** Operator path (Mark eligible / manual candidate). */
+  ensureCandidate(prospect: ProspectRecord, connectionId: number | null, note: string): FollowUpCandidate | null {
+    const existing = this.deps.candidates.liveForProspect(prospect.id);
+    if (existing) return existing;
+    const lastOut = this.deps.messages.lastConfirmedOutbound(prospect.id);
+    const lastIn = this.deps.messages.lastInbound(prospect.id);
+    const history = this.deps.messages.listHistory(prospect.id);
+    const summary = history.map((m) => `[${(m.sentAt ?? m.createdAt).slice(0, 10)}] ${m.direction === 'inbound' ? 'Contact' : 'Sender'}: ${m.messageText.replace(/\s+/g, ' ').slice(0, 240)}`).join('\n');
+    return this.createFromClassification(
+      prospect,
+      connectionId,
+      null,
+      {
+        state: 'OUTBOUND_NO_REPLY',
+        reason: note,
+        nextAction: 'followup_candidate',
+        stage: prospect.conversationStage,
+        messageCount: history.length,
+        lastMessageAt: history.length ? (history[history.length - 1].sentAt ?? null) : null,
+        lastInboundAt: lastIn?.sentAt ?? null,
+        lastOutboundAt: lastOut?.sentAt ?? null,
+        lastOutboundText: lastOut?.messageText ?? null,
+        lastInboundText: lastIn?.messageText ?? null,
+        timingUncertain: !lastOut?.sentAt
+      },
+      summary
+    );
+  }
+
+  cancelForProspect(prospectId: number, status: 'OPTED_OUT' | 'SKIPPED', reason: string): void {
+    const live = this.deps.candidates.liveForProspect(prospectId);
+    if (live) this.deps.candidates.setStatus(live.id, status, reason);
+  }
+
+  skip(candidateId: number, reason: string): FollowUpCandidate {
+    const c = this.get(candidateId);
+    if (['SENT', 'UNCERTAIN'].includes(c.status)) throw new ValidationError(`A ${c.status} candidate cannot be skipped.`);
+    this.deps.candidates.setStatus(c.id, 'SKIPPED', reason);
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.FOLLOWUP_SKIPPED, `Follow-up candidate #${c.id} skipped: ${reason}`, {
+      entityType: 'prospect',
+      entityId: String(c.prospectId),
+      metadata: { candidateId: c.id, prospectId: c.prospectId, reason }
+    });
+    return this.get(candidateId);
+  }
+
+  get(candidateId: number): FollowUpCandidate {
+    const c = this.deps.candidates.get(candidateId);
+    if (!c) throw new NotFoundError(`Follow-up candidate #${candidateId} was not found.`);
+    return c;
+  }
+
+  list(query: { limit?: number; offset?: number; status?: FollowUpStatus } = {}): FollowUpListResult {
+    return this.deps.candidates.list({ limit: query.limit ?? 200, offset: query.offset ?? 0, status: query.status });
+  }
+
+  detail(candidateId: number): FollowUpCandidateDetail {
+    const candidate = this.get(candidateId);
+    const prospect = this.deps.prospects.get(candidate.prospectId);
+    if (!prospect) throw new NotFoundError(`Prospect #${candidate.prospectId} was not found.`);
+    const policy = this.evaluate(candidate, prospect, 'manual');
+    return {
+      candidate,
+      prospectName: prospect.fullName || prospect.linkedinProfileUrl,
+      linkedinProfileUrl: prospect.linkedinProfileUrl,
+      draft: this.deps.messages.currentFollowUpDraft(candidate.id),
+      history: this.deps.messages.listHistory(prospect.id),
+      policy: { eligible: policy.eligible, reason: policy.reason, message: policy.message }
+    };
+  }
+
+  /** Re-evaluate timing for NOT_YET_ELIGIBLE candidates (called by the scheduler; never sends). */
+  refreshEligibility(limit = 50): number {
+    let changed = 0;
+    for (const item of this.deps.candidates.list({ limit, offset: 0, status: 'NOT_YET_ELIGIBLE' }).items) {
+      const prospect = this.deps.prospects.get(item.prospectId);
+      if (!prospect) continue;
+      const decision = this.evaluate(item, prospect, 'manual');
+      if (decision.eligible) {
+        this.deps.candidates.setStatus(item.id, 'CANDIDATE', null);
+        changed++;
+      } else if (decision.status !== 'NOT_YET_ELIGIBLE') {
+        this.deps.candidates.setStatus(item.id, decision.status, decision.message);
+        changed++;
+      }
+    }
+    return changed;
+  }
+
+  evaluate(candidate: FollowUpCandidate, prospect: ProspectRecord, trigger: 'manual' | 'scheduler'): FollowUpPolicyDecision {
+    const connection = candidate.connectionId ? this.deps.connections.get(candidate.connectionId) : this.deps.connections.getByProspect(prospect.id);
+    return this.policyFor(prospect, {
+      lastOutboundAt: candidate.lastOutboundAt ?? this.deps.messages.lastConfirmedOutbound(prospect.id)?.sentAt ?? null,
+      lastInboundAt: this.deps.messages.lastInbound(prospect.id)?.sentAt ?? candidate.lastInboundAt,
+      conversationState: connection?.conversationState ?? 'OUTBOUND_NO_REPLY',
+      trigger,
+      excludeCandidateId: candidate.id
+    });
+  }
+
+  private policyFor(prospect: ProspectRecord, ctx: { lastOutboundAt: string | null; lastInboundAt: string | null; conversationState: Classification['state']; trigger: 'manual' | 'scheduler'; excludeCandidateId?: number }): FollowUpPolicyDecision {
+    const s = this.deps.settings.getAll();
+    const live = this.deps.candidates.liveForProspect(prospect.id);
+    return evaluateFollowUp({
+      followUpEnabled: s.followUpEnabled,
+      followUpRequireApproval: s.followUpRequireApproval,
+      minimumHoursAfterOutbound: s.followUpMinimumHoursAfterOutbound,
+      maximumAttempts: s.followUpMaximumAttempts,
+      now: this.now(),
+      conversationState: ctx.conversationState,
+      doNotContact: prospect.doNotContact,
+      requiresReview: prospect.requiresReview,
+      lastOutboundAt: ctx.lastOutboundAt,
+      lastInboundAt: ctx.lastInboundAt,
+      sentFollowUps: this.deps.candidates.sentCount(prospect.id),
+      duplicateStageCandidate: Boolean(live && live.id !== ctx.excludeCandidateId),
+      uncertainPending: this.deps.candidates.hasUncertain(prospect.id) || this.deps.messages.hasOutboundInSendPath(prospect.id),
+      trigger: ctx.trigger
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Drafting
+  // ---------------------------------------------------------------------------
+
+  rules(): FirstMessageRules {
+    const s = this.deps.settings.getAll();
+    const persona = this.deps.persona.getPersona();
+    return { minChars: Math.min(s.firstMessageMinChars, 40), maxChars: s.firstMessageMaxChars, maxParagraphs: s.firstMessageMaxParagraphs, allowEmoji: s.firstMessageAllowEmoji, prohibitedWording: persona.prohibitedWording };
+  }
+
+  /** Generate (or regenerate) a follow-up draft for a candidate. Never sends. */
+  async draft(candidateId: number): Promise<MessageRecord> {
+    const candidate = this.get(candidateId);
+    const prospect = this.deps.prospects.get(candidate.prospectId);
+    if (!prospect) throw new NotFoundError(`Prospect #${candidate.prospectId} was not found.`);
+    if (['SENT', 'UNCERTAIN', 'OPTED_OUT'].includes(candidate.status)) throw new ValidationError(`A ${candidate.status} candidate cannot be drafted.`);
+    if (prospect.doNotContact) throw new AppError('DO_NOT_CONTACT', 'The contact is marked do-not-contact.');
+    if (prospect.requiresReview) throw new AppError('REQUIRES_REVIEW', 'The conversation must be reviewed before drafting a follow-up.');
+    if (!this.deps.groq.isConfigured()) throw new ConfigurationError('Groq API key is not configured. Add GROQ_API_KEY to your .env file and restart the app.');
+
+    const persona = this.deps.persona.getPersona();
+    const rules = this.rules();
+    const isRegeneration = this.deps.messages.currentFollowUpDraft(candidate.id) !== null;
+    let problems: string[] = [];
+    let attempts = 0;
+    let generated: { draft: FollowUpDraft; model: string; latencyMs: number; promptTokens: number | null; completionTokens: number | null } | null = null;
+
+    while (attempts < MAX_ATTEMPTS && !generated) {
+      attempts++;
+      const prompt = buildFollowUpPrompt({ prospect, persona, candidate, rules, previousProblems: attempts > 1 ? problems : undefined });
+      let result: Awaited<ReturnType<GroqService['generateStructured']>>;
+      try {
+        result = await this.deps.groq.generateStructured(FollowUpDraftSchema, prompt, { system: FOLLOWUP_SYSTEM, temperature: attempts === 1 ? 0.5 : 0.35, maxTokens: 600, timeoutMs: 45_000 });
+      } catch (err) {
+        this.logRejected(candidate, err instanceof AppError ? err.userMessage : describeError(err), attempts);
+        throw err instanceof AppError ? err : new GroqError('The AI request failed.', { cause: err });
+      }
+      const data = result.data as FollowUpDraft;
+      const validation = this.validate(data.message, prospect, candidate, rules);
+      if (validation.ok) {
+        generated = { draft: data, model: result.raw.model, latencyMs: result.raw.latencyMs, promptTokens: result.raw.usage?.promptTokens ?? null, completionTokens: result.raw.usage?.completionTokens ?? null };
+      } else {
+        problems = validation.problems;
+        this.logRejected(candidate, validation.problems.join(' '), attempts);
+      }
+    }
+    if (!generated) throw new AppError('DRAFT_REJECTED', 'The generated follow-up did not pass validation and was not saved.', { details: problems });
+
+    const messageText = generated.draft.message.replace(/\r\n?/g, '\n').trim();
+    const stage = candidate.stage + 1;
+    const record = this.deps.messages.insertFollowUpDraft({
+      prospectId: prospect.id,
+      conversationId: candidate.conversationId,
+      candidateId: candidate.id,
+      stage,
+      messageText,
+      followupStyle: generated.draft.followupStyle,
+      reasoningSummary: generated.draft.reasoningSummary,
+      generation: { model: generated.model, latencyMs: generated.latencyMs, promptTokens: generated.promptTokens, completionTokens: generated.completionTokens, attempts, generatedAt: this.now().toISOString() },
+      sendFingerprint: computeSendFingerprint({ prospectId: prospect.id, normalizedProfileUrl: prospect.linkedinProfileUrl, stage, messageText })
+    });
+    this.deps.candidates.setDraft(candidate.id, record.id);
+    this.deps.prospects.recordAction(prospect.id, OUTREACH_ACTIONS.FOLLOWUP_DRAFTED, this.now().toISOString());
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.FOLLOWUP_DRAFTED, `${isRegeneration ? 'Regenerated' : 'Drafted'} follow-up v${record.version} (stage ${stage}, ${generated.draft.followupStyle}) for ${prospect.fullName || prospect.linkedinProfileUrl}. Requires operator review before sending.`, {
+      entityType: 'prospect',
+      entityId: String(prospect.id),
+      metadata: { candidateId: candidate.id, messageId: record.id, version: record.version, stage, model: generated.model, attempts, chars: messageText.length }
+    });
+    return record;
+  }
+
+  /** First-message rules plus follow-up specifics: no "following up again" loops, no repetition of the last outbound. */
+  validate(message: string, prospect: ProspectRecord, candidate: FollowUpCandidate, rules: FirstMessageRules): { ok: boolean; problems: string[] } {
+    const persona = this.deps.persona.getPersona();
+    const base = validateFirstMessage(message, prospect, persona, rules);
+    const problems = [...base.problems];
+    for (const re of REPEAT_PATTERNS) {
+      if (re.test(message)) {
+        problems.push(`Message uses a "following up again" pattern ("${message.match(re)?.[0]}").`);
+        break;
+      }
+    }
+    if (candidate.lastOutboundText) {
+      const overlap = sentenceOverlap(message, candidate.lastOutboundText);
+      if (overlap > 0) problems.push(`Message repeats ${overlap} sentence(s) from the previous outbound message.`);
+      if (wordOverlapRatio(message, candidate.lastOutboundText) > 0.6) problems.push('Message is too similar to the previous outbound message.');
+    }
+    if (/\b(you promised|as you said|you mentioned|you agreed|when we (met|spoke))\b/i.test(message) && !candidate.lastInboundText) {
+      problems.push('Message attributes statements to the contact, but the contact has not written anything.');
+    }
+    return { ok: problems.length === 0, problems: [...new Set(problems)] };
+  }
+
+  private logRejected(candidate: FollowUpCandidate, reason: string, attempt: number): void {
+    this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.FOLLOWUP_DRAFT_REJECTED, `Follow-up draft attempt ${attempt} for candidate #${candidate.id} rejected: ${reason}`, {
+      entityType: 'prospect',
+      entityId: String(candidate.prospectId),
+      metadata: { candidateId: candidate.id, prospectId: candidate.prospectId, attempt }
+    });
+  }
+}
+
+function sentences(text: string): string[] {
+  return text
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim().toLowerCase().replace(/[^a-z0-9\s]/g, ''))
+    .filter((s) => s.split(/\s+/).length >= 5);
+}
+
+function sentenceOverlap(a: string, b: string): number {
+  const bs = new Set(sentences(b));
+  return sentences(a).filter((s) => bs.has(s)).length;
+}
+
+function wordOverlapRatio(a: string, b: string): number {
+  const words = (t: string): Set<string> => new Set(t.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter((w) => w.length > 3));
+  const wa = words(a);
+  const wb = words(b);
+  if (wa.size === 0) return 0;
+  let shared = 0;
+  for (const w of wa) if (wb.has(w)) shared++;
+  return shared / wa.size;
+}

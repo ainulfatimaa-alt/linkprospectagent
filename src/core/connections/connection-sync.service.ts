@@ -1,0 +1,496 @@
+import { createHash } from 'node:crypto';
+import type { ActivityService } from '../activity/activity.service';
+import type { SettingsService } from '../settings/settings.service';
+import type { LinkedInSessionService } from '../linkedin/linkedin-session.service';
+import type { LinkedInProvider, LinkedInThreadMessage } from '../providers';
+import type { ConnectionRepository } from '../database/repositories/connection.repository';
+import type { SyncStateRepository } from '../database/repositories/sync-state.repository';
+import type { ProspectRepository } from '../database/repositories/prospect.repository';
+import type { MessageRepository } from '../database/repositories/message.repository';
+import type { ConversationRepository } from '../database/repositories/conversation.repository';
+import type { FollowUpService } from '../followups/followup.service';
+import type { SendLock } from '../outreach/send-lock';
+import type { ConnectionRecord, ConnectionSyncStatus, ConversationSummary } from '../../shared/types/connections';
+import type { LinkedInAccountState } from '../../shared/types/linkedin';
+import type { ProspectRecord } from '../../shared/types/prospect';
+import { OUTREACH_ACTIONS } from '../../shared/constants/app';
+import { toBusinessDate } from '../../shared/utils/time';
+import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
+import { AppError, NotFoundError, describeError } from '../errors';
+import { isChallengeState } from '../linkedin/pause-policy';
+import { classifyConversation, summariseThread, type Classification } from './conversation-classifier';
+
+export interface ConnectionSyncDeps {
+  provider: LinkedInProvider;
+  session: LinkedInSessionService;
+  settings: SettingsService;
+  connections: ConnectionRepository;
+  syncState: SyncStateRepository;
+  prospects: ProspectRepository;
+  messages: MessageRepository;
+  conversations: ConversationRepository;
+  followUps: FollowUpService;
+  activity: ActivityService;
+  /** Shared browser lock (sends and sync never overlap). */
+  lock: SendLock;
+  now?: () => Date;
+  setTimeoutFn?: typeof setTimeout;
+  clearTimeoutFn?: typeof clearTimeout;
+  /** Intra-batch pacing wait; tests inject an immediate resolver. */
+  waitFn?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Conservative, resumable discovery of the client's existing 1st-degree
+ * connections and their conversation state.
+ *
+ * Phase "connections": one batch of the connections list per tick (cursor =
+ * offset, persisted after every batch). Phase "conversations": a handful of
+ * threads per tick, one at a time, each persisted immediately. The loop
+ * never opens the browser or logs in, holds the shared browser lock while a
+ * batch runs (so no send can interleave), waits between batches, and pauses
+ * itself on any non-CONNECTED state. After a restart it continues from the
+ * persisted cursor and from the first connection whose thread is unread.
+ */
+export class ConnectionSyncService {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private loopActive = false;
+  private batchInFlight: Promise<void> | null = null;
+  private nextBatchAt: string | null = null;
+  private readonly now: () => Date;
+  private readonly setTimeoutFn: typeof setTimeout;
+  private readonly clearTimeoutFn: typeof clearTimeout;
+
+  constructor(private readonly deps: ConnectionSyncDeps) {
+    this.now = deps.now ?? (() => new Date());
+    this.setTimeoutFn = deps.setTimeoutFn ?? setTimeout;
+    this.clearTimeoutFn = deps.clearTimeoutFn ?? clearTimeout;
+  }
+
+  getStatus(): ConnectionSyncStatus {
+    const st = this.deps.syncState.get();
+    const s = this.deps.settings.getAll();
+    return {
+      status: st.status,
+      phase: st.phase,
+      cursor: { offset: st.cursor_offset, lastSlug: st.cursor_last_slug },
+      connectionsDiscovered: st.connections_discovered,
+      conversationsInspected: st.conversations_inspected,
+      conversationsPending: this.deps.connections.countPendingHistory(),
+      batchesRun: st.batches_run,
+      lastBatchAt: st.last_batch_at,
+      nextBatchAt: this.loopActive ? this.nextBatchAt : null,
+      lastError: st.last_error,
+      pausedReason: st.paused_reason,
+      startedAt: st.started_at,
+      completedAt: st.completed_at,
+      batchInProgress: this.batchInFlight !== null,
+      batchSize: s.connectionSyncBatchSize,
+      batchDelaySeconds: s.connectionSyncBatchDelaySeconds
+    };
+  }
+
+  /** Start (or restart from the saved cursor if paused/idle). Never resets discovered data. */
+  start(): ConnectionSyncStatus {
+    const st = this.deps.syncState.get();
+    if (st.status === 'completed') {
+      // A new full pass: re-scan the list from the top (dedupe keeps existing rows) and re-inspect nothing already inspected.
+      this.deps.syncState.update({ status: 'running', phase: 'connections', cursor_offset: 0, cursor_last_slug: null, paused_reason: null, last_error: null, started_at: this.now().toISOString(), completed_at: null });
+    } else {
+      this.deps.syncState.update({ status: 'running', paused_reason: null, last_error: null, started_at: st.started_at ?? this.now().toISOString() });
+    }
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_STARTED, `Connection sync ${st.cursor_offset > 0 || st.phase === 'conversations' ? 'resumed' : 'started'} (phase ${this.deps.syncState.get().phase}, offset ${this.deps.syncState.get().cursor_offset}).`, {
+      metadata: { phase: st.phase, offset: st.cursor_offset }
+    });
+    this.loopActive = true;
+    this.schedule(1_000);
+    return this.getStatus();
+  }
+
+  resume(): ConnectionSyncStatus {
+    return this.start();
+  }
+
+  pause(reason = 'Paused by the operator.'): ConnectionSyncStatus {
+    this.loopActive = false;
+    if (this.timer) {
+      this.clearTimeoutFn(this.timer);
+      this.timer = null;
+    }
+    this.nextBatchAt = null;
+    const st = this.deps.syncState.get();
+    if (st.status === 'running') {
+      this.deps.syncState.update({ status: 'paused', paused_reason: reason });
+      this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PAUSED, `Connection sync paused: ${reason}`, { metadata: { phase: st.phase, offset: st.cursor_offset } });
+    }
+    return this.getStatus();
+  }
+
+  stop(): void {
+    this.loopActive = false;
+    if (this.timer) {
+      this.clearTimeoutFn(this.timer);
+      this.timer = null;
+    }
+  }
+
+  /** Run exactly one batch now (still fully guarded). Used by the UI and tests. */
+  async runBatch(): Promise<ConnectionSyncStatus> {
+    if (this.batchInFlight) await this.batchInFlight;
+    else {
+      this.batchInFlight = this.batch().finally(() => {
+        this.batchInFlight = null;
+      });
+      await this.batchInFlight;
+    }
+    return this.getStatus();
+  }
+
+  /** Operator marks a connection do-not-contact (or clears it). Propagates to the prospect and any live candidate. */
+  setDoNotContact(connectionId: number, on: boolean, reason: string | null): ConnectionRecord {
+    const c = this.deps.connections.get(connectionId);
+    if (!c) throw new NotFoundError(`Connection #${connectionId} was not found.`);
+    this.deps.connections.setDoNotContact(connectionId, on, reason);
+    if (c.prospectId) {
+      this.deps.prospects.setDoNotContact(c.prospectId, on, reason);
+      if (on) this.deps.followUps.cancelForProspect(c.prospectId, 'OPTED_OUT', reason ?? 'Marked do-not-contact.');
+    }
+    this.deps.activity.log({
+      category: 'linkedin',
+      action: on ? OUTREACH_ACTIONS.DO_NOT_CONTACT_SET : OUTREACH_ACTIONS.DO_NOT_CONTACT_CLEARED,
+      severity: on ? 'warning' : 'info',
+      summary: `${c.fullName || c.linkedinProfileUrl}: do-not-contact ${on ? 'set' : 'cleared'}${reason ? ` (${reason})` : ''}.`,
+      entityType: c.prospectId ? 'prospect' : 'connection',
+      entityId: String(c.prospectId ?? c.id),
+      metadata: { connectionId: c.id, prospectId: c.prospectId, reason }
+    });
+    const updated = this.deps.connections.get(connectionId);
+    if (!updated) throw new NotFoundError(`Connection #${connectionId} was not found.`);
+    return updated;
+  }
+
+  /** Operator reviewed an UNCLEAR / manual-review connection and confirms it may be worked automatically. */
+  markEligible(connectionId: number): ConnectionRecord {
+    const c = this.deps.connections.get(connectionId);
+    if (!c) throw new NotFoundError(`Connection #${connectionId} was not found.`);
+    if (c.doNotContact) throw new AppError('DO_NOT_CONTACT', 'Clear do-not-contact first.');
+    const prospect = c.prospectId ? this.deps.prospects.get(c.prospectId) : null;
+    const stage = prospect?.conversationStage ?? 0;
+    const state = stage > 0 ? 'OUTBOUND_NO_REPLY' : 'NEVER_CONTACTED';
+    this.deps.connections.setStateAndAction(c.id, state, stage > 0 ? 'followup_candidate' : 'first_message', 'Reviewed by the operator and marked eligible.');
+    if (prospect) {
+      this.deps.prospects.setRequiresReview(prospect.id, false, null);
+      if (stage > 0) this.deps.followUps.ensureCandidate(prospect, c.id, 'Operator marked eligible after review.');
+    }
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONVERSATION_CLASSIFIED, `${c.fullName || c.linkedinProfileUrl} marked eligible by the operator (${state}).`, {
+      entityType: c.prospectId ? 'prospect' : 'connection',
+      entityId: String(c.prospectId ?? c.id),
+      metadata: { connectionId: c.id, prospectId: c.prospectId, state }
+    });
+    const updated = this.deps.connections.get(connectionId);
+    if (!updated) throw new NotFoundError(`Connection #${connectionId} was not found.`);
+    return updated;
+  }
+
+  conversationSummary(connectionId: number): ConversationSummary {
+    const c = this.deps.connections.get(connectionId);
+    if (!c) throw new NotFoundError(`Connection #${connectionId} was not found.`);
+    const prospect = c.prospectId ? this.deps.prospects.get(c.prospectId) : null;
+    return {
+      connection: c,
+      prospectId: c.prospectId,
+      state: c.conversationState,
+      reason: c.classificationReason,
+      stage: prospect?.conversationStage ?? 0,
+      messages: c.prospectId ? this.deps.messages.listHistory(c.prospectId) : []
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+
+  private schedule(delayMs: number): void {
+    if (!this.loopActive) return;
+    if (this.timer) this.clearTimeoutFn(this.timer);
+    this.nextBatchAt = new Date(this.now().getTime() + delayMs).toISOString();
+    this.timer = this.setTimeoutFn(() => {
+      this.timer = null;
+      void this.runBatch().finally(() => {
+        const st = this.deps.syncState.get();
+        if (st.status === 'running' && this.loopActive) this.schedule(this.deps.settings.get('connectionSyncBatchDelaySeconds') * 1000);
+      });
+    }, delayMs);
+  }
+
+  private async batch(): Promise<void> {
+    const st = this.deps.syncState.get();
+    if (st.status !== 'running') return;
+    if (this.deps.settings.get('pauseAutomation')) {
+      this.pause('Automation is paused (pauseAutomation).');
+      return;
+    }
+    // Live re-check; never opens the browser.
+    const session = await this.deps.session.verifyForAutomation();
+    if (!session.browserOpen || session.state !== 'CONNECTED' || session.sessionPaused) {
+      this.pause(`LinkedIn is not ready (${session.state}${session.sessionPaused ? ', session paused' : ''}). Open LinkedIn Login / Check Connection, then resume.`);
+      return;
+    }
+    const release = this.deps.lock.tryAcquire('sync');
+    if (!release) return; // a send is in the browser; try again next tick
+    try {
+      if (st.phase === 'connections') await this.connectionsBatch();
+      else await this.conversationsBatch();
+    } catch (err) {
+      const msg = err instanceof AppError ? err.userMessage : describeError(err);
+      this.deps.syncState.update({ last_error: msg });
+      this.deps.activity.error('linkedin', 'CONNECTION_SYNC_ERROR', `Connection sync batch failed: ${msg}`, { cause: err });
+      this.pause(`Batch failed: ${msg}`);
+    } finally {
+      release();
+    }
+  }
+
+  private async connectionsBatch(): Promise<void> {
+    const st = this.deps.syncState.get();
+    const batchSize = this.deps.settings.get('connectionSyncBatchSize');
+    const page = await this.deps.provider.getExistingConnections({ offset: st.cursor_offset, lastSlug: st.cursor_last_slug }, batchSize);
+    this.observeState(page.accountState);
+    if (!page.ok) {
+      this.pause(`Could not read the connections list (${page.code}): ${page.message}`);
+      return;
+    }
+    const nowIso = this.now().toISOString();
+    let created = 0;
+    let skipped = 0;
+    for (const raw of page.items) {
+      const normalised = normalizeLinkedInProfileUrl(raw.profileUrl);
+      if (!normalised.ok) {
+        skipped++;
+        continue;
+      }
+      const item = { ...raw, profileUrl: normalised.value.url };
+      const parts = item.fullName.split(/\s+/).filter(Boolean);
+      const { record, created: isNew } = this.deps.connections.upsert({
+        linkedinProfileUrl: item.profileUrl,
+        fullName: item.fullName,
+        firstName: parts[0] ?? '',
+        lastName: parts.slice(1).join(' '),
+        headline: item.headline ?? '',
+        companyName: companyFromHeadline(item.headline),
+        syncedAt: nowIso
+      });
+      // Never duplicate an existing prospect: link by canonical URL.
+      const existingProspect = this.deps.prospects.getByUrl(item.profileUrl);
+      if (existingProspect && record.prospectId !== existingProspect.id) {
+        this.deps.connections.linkProspect(record.id, existingProspect.id);
+        this.deps.prospects.linkConnection(existingProspect.id, record.id);
+      }
+      if (isNew) {
+        created++;
+        this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_DISCOVERED, `Connection discovered: ${item.fullName || item.profileUrl}.`, {
+          entityType: 'connection',
+          entityId: String(record.id),
+          metadata: { connectionId: record.id, url: item.profileUrl, linkedProspectId: existingProspect?.id ?? null }
+        });
+      }
+    }
+    const next = page.nextCursor;
+    const updated = this.deps.syncState.update({
+      cursor_offset: next?.offset ?? st.cursor_offset + page.items.length,
+      cursor_last_slug: next?.lastSlug ?? st.cursor_last_slug,
+      connections_discovered: st.connections_discovered + created,
+      batches_run: st.batches_run + 1,
+      last_batch_at: nowIso,
+      phase: next ? 'connections' : 'conversations'
+    });
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, `Connections batch: ${page.items.length} read, ${created} new${skipped ? `, ${skipped} skipped (not a profile URL)` : ''} (offset ${updated.cursor_offset}, ${this.deps.connections.count()} total).${next ? '' : ' List complete; inspecting conversations next.'}`, {
+      metadata: { read: page.items.length, created, skipped, offset: updated.cursor_offset, total: this.deps.connections.count(), phase: updated.phase }
+    });
+  }
+
+  private async conversationsBatch(): Promise<void> {
+    const st = this.deps.syncState.get();
+    const pending = this.deps.connections.listPendingHistory(this.deps.settings.get('conversationSyncBatchSize'));
+    if (pending.length === 0) {
+      this.deps.syncState.update({ status: 'completed', completed_at: this.now().toISOString(), batches_run: st.batches_run + 1, last_batch_at: this.now().toISOString() });
+      this.loopActive = false;
+      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_COMPLETED, `Connection sync completed: ${this.deps.connections.count()} connection(s), ${this.deps.syncState.get().conversations_inspected} conversation(s) inspected.`, {
+        metadata: { ...this.deps.connections.stats() }
+      });
+      return;
+    }
+    let inspected = 0;
+    for (const connection of pending) {
+      const history = await this.deps.provider.getConversationHistory({ profileUrl: connection.linkedinProfileUrl, expectedFullName: connection.fullName, expectedFirstName: connection.firstName });
+      this.observeState(history.accountState);
+      if (!history.ok) {
+        if (history.code === 'RECIPIENT_MISMATCH' || history.code === 'PROFILE_NOT_FOUND') {
+          // Not a security problem: classify as UNCLEAR and move on.
+          this.persistClassification(connection, [], true, `The profile could not be verified (${history.code}).`);
+          inspected++;
+          continue;
+        }
+        this.pause(`Could not read the conversation with ${connection.fullName || connection.linkedinProfileUrl} (${history.code}): ${history.message}`);
+        break;
+      }
+      this.persistClassification(connection, history.messages, false, null, history.threadUrl);
+      inspected++;
+      // Gentle pacing between threads, in addition to the per-batch delay.
+      await this.wait(1_500 + Math.floor(Math.random() * 1_500));
+      if (this.deps.syncState.get().status !== 'running') break;
+    }
+    const after = this.deps.syncState.get();
+    this.deps.syncState.update({ conversations_inspected: after.conversations_inspected + inspected, batches_run: after.batches_run + 1, last_batch_at: this.now().toISOString() });
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, `Conversations batch: ${inspected} inspected, ${this.deps.connections.countPendingHistory()} pending.`, {
+      metadata: { inspected, pending: this.deps.connections.countPendingHistory() }
+    });
+  }
+
+  /** Persist history + classification + routing for one connection. Exposed for tests via `classifyAndPersist`. */
+  private persistClassification(connection: ConnectionRecord, messages: LinkedInThreadMessage[], unavailable: boolean, unavailableReason: string | null, threadUrl: string | null = null): Classification {
+    const s = this.deps.settings.getAll();
+    const now = this.now();
+    const prospect = this.ensureProspect(connection);
+    const classification = classifyConversation({
+      messages,
+      now,
+      activeWindowHours: s.activeConversationWindowHours,
+      manualDoNotContact: connection.doNotContact || prospect.doNotContact,
+      historyUnavailable: unavailable
+    });
+    if (unavailable && unavailableReason) classification.reason = unavailableReason;
+
+    // Store the thread as ordinary message rows (idempotent via fingerprint) so stage/history read from one place.
+    const conversation = this.deps.conversations.ensureForProspect(prospect.id);
+    let outboundIndex = 0;
+    for (const m of messages) {
+      if (m.direction === 'outbound') outboundIndex++;
+      this.deps.messages.insertImportedHistory({
+        prospectId: prospect.id,
+        conversationId: conversation.id,
+        direction: m.direction ?? 'inbound',
+        messageType: m.direction === 'outbound' ? (outboundIndex === 1 ? 'first_message' : 'followup') : 'reply',
+        stage: m.direction === 'outbound' ? outboundIndex : 0,
+        text: m.text,
+        sentAt: m.sentAt,
+        sentBusinessDate: m.sentAt ? toBusinessDate(new Date(m.sentAt), s.businessTimezone) : null,
+        historyFingerprint: createHash('sha256').update(`${prospect.id}|${m.direction ?? '?'}|${m.sentAt ?? ''}|${m.text.replace(/\s+/g, ' ').trim()}`).digest('hex')
+      });
+    }
+    const stage = Math.max(prospect.conversationStage, this.deps.messages.countConfirmedOutbound(prospect.id));
+    this.deps.conversations.applyHistory(conversation.id, {
+      stage,
+      lastMessageAt: classification.lastMessageAt,
+      lastInboundAt: classification.lastInboundAt,
+      unreadReply: classification.state === 'INBOUND_REPLY' || classification.state === 'ACTIVE_CONVERSATION',
+      status: classification.state === 'OPTED_OUT' ? 'closed' : classification.state === 'OUTBOUND_NO_REPLY' ? 'awaiting_reply' : 'open',
+      threadId: threadUrl
+    });
+
+    // Prospect gates and status.
+    if (stage !== prospect.conversationStage) this.deps.prospects.setStage(prospect.id, stage);
+    switch (classification.state) {
+      case 'OPTED_OUT':
+        this.deps.prospects.setDoNotContact(prospect.id, true, classification.reason);
+        this.deps.prospects.setStatus(prospect.id, 'disqualified');
+        this.deps.followUps.cancelForProspect(prospect.id, 'OPTED_OUT', classification.reason);
+        break;
+      case 'UNCLEAR':
+        this.deps.prospects.setRequiresReview(prospect.id, true, classification.reason);
+        break;
+      case 'INBOUND_REPLY':
+      case 'ACTIVE_CONVERSATION':
+        this.deps.prospects.setRequiresReview(prospect.id, false, null);
+        this.deps.prospects.setStatus(prospect.id, 'replied');
+        break;
+      case 'OUTBOUND_NO_REPLY':
+        this.deps.prospects.setRequiresReview(prospect.id, false, null);
+        this.deps.prospects.setStatus(prospect.id, 'messaged');
+        break;
+      case 'NEVER_CONTACTED':
+      default:
+        this.deps.prospects.setRequiresReview(prospect.id, false, null);
+        if (prospect.status === 'new' || prospect.status === 'queued') {
+          // stays eligible for the Phase 3 first-message flow
+        }
+        break;
+    }
+
+    this.deps.connections.applyClassification(connection.id, {
+      prospectId: prospect.id,
+      state: classification.state,
+      reason: classification.reason,
+      messageCount: classification.messageCount,
+      lastMessageAt: classification.lastMessageAt,
+      lastInboundAt: classification.lastInboundAt,
+      lastOutboundAt: classification.lastOutboundAt,
+      nextAction: classification.nextAction,
+      historySyncedAt: now.toISOString()
+    });
+    if (classification.state === 'OPTED_OUT' && !connection.doNotContact) this.deps.connections.setDoNotContact(connection.id, true, classification.reason);
+
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONVERSATION_CLASSIFIED, `${connection.fullName || connection.linkedinProfileUrl}: ${classification.state} - ${classification.reason}`, {
+      entityType: 'prospect',
+      entityId: String(prospect.id),
+      metadata: { connectionId: connection.id, prospectId: prospect.id, state: classification.state, nextAction: classification.nextAction, stage, messageCount: classification.messageCount, timingUncertain: classification.timingUncertain }
+    });
+
+    if (classification.state === 'OUTBOUND_NO_REPLY') {
+      this.deps.followUps.createFromClassification(prospect, connection.id, conversation.id, classification, summariseThread(messages));
+    }
+    return classification;
+  }
+
+  /** Test seam: classify a thread for a connection without touching the browser. */
+  classifyAndPersist(connectionId: number, messages: LinkedInThreadMessage[], unavailable = false): Classification {
+    const c = this.deps.connections.get(connectionId);
+    if (!c) throw new NotFoundError(`Connection #${connectionId} was not found.`);
+    return this.persistClassification(c, messages, unavailable, unavailable ? 'The conversation could not be read.' : null);
+  }
+
+  private ensureProspect(connection: ConnectionRecord): ProspectRecord {
+    const byUrl = this.deps.prospects.getByUrl(connection.linkedinProfileUrl);
+    if (byUrl) {
+      if (byUrl.connectionId !== connection.id) this.deps.prospects.linkConnection(byUrl.id, connection.id);
+      if (connection.prospectId !== byUrl.id) this.deps.connections.linkProspect(connection.id, byUrl.id);
+      return byUrl;
+    }
+    const created = this.deps.prospects.insert({
+      linkedinProfileUrl: connection.linkedinProfileUrl,
+      firstName: connection.firstName,
+      lastName: connection.lastName,
+      fullName: connection.fullName,
+      companyName: connection.companyName,
+      jobTitle: connection.headline,
+      industry: '',
+      location: '',
+      notes: '',
+      source: 'connection'
+    });
+    this.deps.prospects.linkConnection(created.id, connection.id);
+    this.deps.connections.linkProspect(connection.id, created.id);
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.PROSPECT_CREATED, `Prospect created from existing connection: ${created.fullName || created.linkedinProfileUrl}.`, {
+      entityType: 'prospect',
+      entityId: String(created.id),
+      metadata: { prospectId: created.id, connectionId: connection.id, source: 'connection' }
+    });
+    return this.deps.prospects.get(created.id) ?? created;
+  }
+
+  private observeState(state: LinkedInAccountState): void {
+    if (state === 'UNKNOWN' || !this.deps.provider.isBrowserOpen()) return;
+    this.deps.session.recordObservedState({ state, isAuthenticated: state === 'CONNECTED', currentUrl: null, reason: 'Observed during connection sync.', detectedAt: this.now().toISOString() });
+    if (isChallengeState(state)) this.pause(`LinkedIn showed ${state} during the sync.`);
+  }
+
+  private wait(ms: number): Promise<void> {
+    if (this.deps.waitFn) return this.deps.waitFn(ms);
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+}
+
+/** "Head of Growth at Acme" -> "Acme"; anything else -> ''. Never invents. */
+export function companyFromHeadline(headline: string | null | undefined): string {
+  if (!headline) return '';
+  const m = headline.match(/(?:\bat\b|@)\s+([^|,•·]+)/i);
+  return m ? m[1].trim().slice(0, 120) : '';
+}

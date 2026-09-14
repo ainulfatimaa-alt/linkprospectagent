@@ -11,7 +11,7 @@ function detail(ctx: AppContext, prospectId: number): ProspectDetail {
   const versions = ctx.messageRepo.listVersions(prospectId);
   const canRegenerate = ctx.firstMessages.canDraft(prospectId).ok;
   const canSend = currentMessage !== null && (currentMessage.status === 'draft' || currentMessage.status === 'failed') && canRegenerate;
-  return { prospect, currentMessage, versions, activity: ctx.activity.forEntity('prospect', prospectId, 50), canRegenerate, canSend };
+  return { prospect, currentMessage, versions, history: ctx.messageRepo.listHistory(prospectId), activity: ctx.activity.forEntity('prospect', prospectId, 50), canRegenerate, canSend };
 }
 
 /**

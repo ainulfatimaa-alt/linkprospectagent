@@ -12,7 +12,10 @@ export interface DailyRampStatus {
   dailyMessageLimit: number;
   hardDailyCeiling: number;
   messagesEligibleToday: number;
+  /** ALL confirmed outbound messages today (first messages + follow-ups + replies). The ramp cap applies to this total. */
   messagesSentToday: number;
+  firstMessagesSentToday: number;
+  followUpsSentToday: number;
   messagesUncertainToday: number;
   remainingMessagesToday: number;
   nextEligibleSendAt: string | null;

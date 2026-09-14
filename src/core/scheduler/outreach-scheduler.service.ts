@@ -5,7 +5,8 @@ import type { DailyCounterService } from '../linkedin/daily-counter.service';
 import type { GroqService } from '../groq/groq.service';
 import type { ProspectRepository } from '../database/repositories/prospect.repository';
 import type { FirstMessageService } from '../outreach/first-message.service';
-import type { FirstMessageSendService } from '../outreach/first-message-send.service';
+import type { OutboundSendService } from '../outreach/first-message-send.service';
+import type { FollowUpService } from '../followups/followup.service';
 import type { SchedulerService } from '../providers';
 import type { SchedulerStatus, SendOutcome } from '../../shared/types/outreach';
 import { OUTREACH_ACTIONS } from '../../shared/constants/app';
@@ -18,7 +19,8 @@ export interface OutreachSchedulerDeps {
   groq: GroqService;
   prospects: ProspectRepository;
   drafting: FirstMessageService;
-  sending: FirstMessageSendService;
+  sending: OutboundSendService;
+  followUps: FollowUpService;
   activity: ActivityService;
   now?: () => Date;
   setTimeoutFn?: typeof setTimeout;
@@ -37,7 +39,11 @@ const MAX_CONSECUTIVE_FAILURES = 2;
  * "Send Now" uses. It never opens the browser, never logs in, never
  * retries an UNCERTAIN send, and never bursts to catch up: pacing comes
  * from DailyCounterService.nextEligibleSendAt (>= minimum delay, spread
- * over the remaining active window).
+ * over the remaining active window). The daily cap it respects is the
+ * GLOBAL outbound count (first messages + follow-ups + replies).
+ *
+ * Phase 3.5: it also refreshes follow-up candidate eligibility, but it
+ * never sends a follow-up - those are operator actions only.
  */
 export class OutreachSchedulerService implements SchedulerService {
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -142,6 +148,7 @@ export class OutreachSchedulerService implements SchedulerService {
       if (s.pauseAutomation) return this.summarise('Automation is paused.');
 
       const drafted = await this.draftMissing(s.autoDraftFirstMessages);
+      this.deps.followUps.refreshEligibility();
 
       if (!s.autoSendFirstMessage) return this.summarise(`${drafted} drafted. autoSendFirstMessage is off: drafts wait for manual Send Now.`);
       if (this.haltedReason) return this.summarise(`${drafted} drafted. Auto-sending halted: ${this.haltedReason}`);

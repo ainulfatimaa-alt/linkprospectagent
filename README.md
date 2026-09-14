@@ -17,6 +17,8 @@ Everything runs locally on the user's PC. There is no SaaS backend, no n8n, no R
 - **Phase 2 - LinkedIn browser/session foundation**: complete (see "Phase 2" section).
 - **Phase 3 - guarded first-message outreach**: complete (see "Phase 3" section). Live send not yet
   exercised against a real LinkedIn account (client credentials pending).
+- **Phase 3.5 - existing connections, conversation routing, follow-ups, global daily cap**: complete
+  (see "Phase 3.5" section). Sync and follow-up send not yet exercised live.
 - Phase 4+ (reply detection, WhatsApp approvals, intelligence): not started.
 
 ## Phase 1 scope
@@ -193,6 +195,83 @@ Generate / Regenerate / Send now / resolve-uncertain actions.
 `error_code` and the statuses `draft | superseded | sending | sent | failed | uncertain`.
 `linkedin_daily_counters` + `last_send_attempt_at`.
 
+## Phase 3.5 - existing connections, conversation routing, follow-ups
+
+Adapts the pipeline to a client with ~4,000 existing 1st-degree connections, some never contacted,
+some with history. No connection requests are sent; nothing is scraped in bulk.
+
+### Existing-connection sync (`ConnectionSyncService`, read-only)
+- **Phase "connections"**: one batch of the "My connections" list per tick (`connectionSyncBatchSize`,
+  default 25; `connectionSyncBatchDelaySeconds`, default 30). The cursor (offset + last slug) is
+  persisted in `linkedin_sync_state` after every batch; rows are deduped by canonical URL and linked
+  to an existing prospect with the same URL - never duplicated.
+- **Phase "conversations"**: a few connections per tick (`conversationSyncBatchSize`, default 8); each
+  thread is opened the same way a send would be (profile -> verified name -> Message -> verified
+  header), read, and closed. History is stored as ordinary `linkedin_messages` rows (`imported = 1`,
+  deduped by fingerprint) so stage, counters and the UI thread read from one place.
+- Holds the shared browser lock (a send can never interleave with a batch), never opens the browser
+  or logs in, pauses itself on any non-CONNECTED state / `pauseAutomation` / challenge observed
+  mid-batch, and a sync that was running when the app stopped comes back **paused** - the operator
+  resumes it from the saved position.
+
+### Conversation classification (`conversation-classifier.ts`, pure)
+Precedence: manual DNC > opt-out text from the contact ("not interested", "stop", "do not contact",
+"unsubscribe", "no thanks", ...) > empty thread (`NEVER_CONTACTED`) > unattributable messages or
+unreadable thread (`UNCLEAR`) > a reply inside `activeConversationWindowHours` (default 72h,
+`ACTIVE_CONVERSATION`) > last message inbound (`INBOUND_REPLY`) > last message ours
+(`OUTBOUND_NO_REPLY`, stage = outbound count). Unknown timestamps are flagged, never guessed.
+Routing: NEVER_CONTACTED -> Phase 3 first-message flow; OUTBOUND_NO_REPLY -> follow-up candidate;
+INBOUND_REPLY / ACTIVE_CONVERSATION -> Phase 4 (never cold-messaged); OPTED_OUT -> do-not-contact
+on the connection and the prospect; UNCLEAR -> `requires_review` (blocks every automatic action
+until the operator marks it eligible).
+
+### Follow-ups (`FollowUpService`, `followup-policy.ts`)
+Candidates (`linkedin_followup_candidates`, one live candidate per prospect + stage) are created only
+from OUTBOUND_NO_REPLY. Policy: never DNC / UNCLEAR / active / unanswered inbound; `followUpEnabled`;
+`followUpMaximumAttempts` (default 2); `followUpMinimumHoursAfterOutbound` (default 72); UNCERTAIN
+never retried; **the scheduler is refused as a trigger - follow-ups are sent only by an explicit
+operator action** (`followUpRequireApproval` defaults to true and Phase 3.5 does not implement
+automatic follow-up sending even when it is off). Drafting: Groq structured JSON
+(`message`, `followupStyle` gentle|value-add|direct|close, `reasoningSummary`) from persona +
+prospect facts + the recorded thread + last outbound, validated with the first-message rules plus
+follow-up rules (no "just following up again", no repetition of the previous message, no statements
+attributed to a silent contact), versioned like first messages.
+
+### One guarded send path, explicit mode
+`OutboundSendService` (formerly `FirstMessageSendService`) runs both `sendFirstMessage` and
+`sendFollowUp` through the same sequence with an explicit `mode`: `FIRST_MESSAGE` still refuses a
+thread with messages (`EXISTING_CONVERSATION`); `FOLLOW_UP` requires a non-empty thread
+(`NO_EXISTING_CONVERSATION`) that contains the previous outbound text (`CONVERSATION_MISMATCH`), plus
+no unanswered inbound. The mode is passed to `LinkedInBrowserProvider.sendMessage(..., { mode })` and
+never inferred from the DOM. Both modes share recipient verification, single submit, exact-evidence
+confirmation and the CONFIRMED / FAILED / UNCERTAIN / BLOCKED outcomes.
+
+### Global daily cap
+`messagesSentToday` = **all** confirmed outbound messages on the business day (first messages +
+follow-ups + future replies; `DashboardRepository.outboundSentOn`). The ramp 50/60/70/80/90/100 and
+the hard ceiling of 100 apply to that total; `firstMessagesSentToday` / `followUpsSentToday` are
+exposed for display only. Stage = number of confirmed outbound messages (0 -> 1 -> 2 ...); never
+advanced by FAILED / UNCERTAIN / BLOCKED; historical rows are never rewritten.
+
+### UI
+LinkedIn -> **Existing Connections**: sync panel (Sync / Resume / Pause / Run one batch, totals per
+state), connections table with filters, detail panel (classification reason, routing, conversation
+summary, Mark do not contact / Clear, Mark eligible), and the follow-up candidates panel (Generate /
+Regenerate draft, Skip, Send follow-up now). Conversations -> prospect detail now shows the full
+conversation history and DNC / review flags. No force-send exists.
+
+### Activity events
+`CONNECTION_SYNC_STARTED/PROGRESS/PAUSED/COMPLETED`, `CONNECTION_DISCOVERED`,
+`CONVERSATION_CLASSIFIED`, `FOLLOWUP_CANDIDATE_CREATED`, `FOLLOWUP_DRAFTED`,
+`FOLLOWUP_DRAFT_REJECTED`, `FOLLOWUP_SKIPPED`, `FOLLOWUP_BLOCKED`, `FOLLOWUP_SEND_STARTED`,
+`FOLLOWUP_SENT/FAILED/UNCERTAIN`, `DO_NOT_CONTACT_SET/CLEARED`.
+
+### Database (migration `003_existing_connections`)
+`linkedin_connections`, `linkedin_sync_state` (single row), `linkedin_followup_candidates`;
+`linkedin_prospects` + `do_not_contact(_reason)`, `requires_review`, `review_reason`,
+`connection_id`; `linkedin_messages` + `followup_style`, `candidate_id`, `imported`,
+`history_fingerprint`.
+
 ## Prerequisites
 
 - Windows 10/11 (x64)
@@ -351,7 +430,8 @@ manual review. The `LinkedInProvider` interface reports account states such as
 **Phase 4: reply detection + reply drafting + approvals**
 
 1. `LinkedInBrowserProvider.getNewReplies()` / `getConversation()` (read-only inbox polling on
-   `linkedinReplyPollMinutes`) feeding `linkedin_conversations.unread_reply`
+   `linkedinReplyPollMinutes`) feeding `linkedin_conversations.unread_reply`; the Phase 3.5
+   INBOUND_REPLY / ACTIVE_CONVERSATION routing already lands contacts here
 2. Reply drafting with the persona (`followupStyle`) and the approvals queue gated by
    `approvalTriggerStage`
 3. Desktop approvals UI, then the WhatsApp approval channel

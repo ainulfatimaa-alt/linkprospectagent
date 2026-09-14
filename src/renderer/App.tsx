@@ -2,6 +2,7 @@ import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppLayout } from './components/layout/AppLayout';
 import { Dashboard } from './pages/Dashboard';
 import { Conversations } from './pages/linkedin/Conversations';
+import { ExistingConnections } from './pages/linkedin/ExistingConnections';
 import { Content } from './pages/linkedin/Content';
 import { PostingCalendar } from './pages/linkedin/PostingCalendar';
 import { NewCompanies } from './pages/intelligence/NewCompanies';
@@ -19,6 +20,7 @@ export function App(): JSX.Element {
         <Route element={<AppLayout />}>
           <Route path="/" element={<Dashboard />} />
           <Route path="/linkedin/conversations" element={<Conversations />} />
+          <Route path="/linkedin/connections" element={<ExistingConnections />} />
           <Route path="/linkedin/content" element={<Content />} />
           <Route path="/linkedin/posting-calendar" element={<PostingCalendar />} />
           <Route path="/intelligence/new-companies" element={<NewCompanies />} />

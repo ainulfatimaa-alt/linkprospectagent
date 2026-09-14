@@ -41,7 +41,8 @@ export class DailyCounterService {
 
     const counter = this.counters.ensure(businessDate, currentRampDay, dailyMessageLimit);
     // Confirmed sends are derived from the messages table (source of truth), the counter row caches pacing state.
-    const messagesSentToday = Math.max(counter.messages_sent, this.dashboard.firstMessagesSentOn(businessDate));
+    // GLOBAL cap: every confirmed outbound message (first messages + follow-ups + future replies) counts.
+    const messagesSentToday = Math.max(counter.messages_sent, this.dashboard.outboundSentOn(businessDate));
     const messagesUncertainToday = Math.max(counter.messages_uncertain, this.dashboard.uncertainSendsOn(businessDate));
     const messagesEligibleToday = this.countEligible();
     if (messagesEligibleToday !== counter.messages_eligible) this.counters.setEligible(businessDate, messagesEligibleToday);
@@ -70,6 +71,8 @@ export class DailyCounterService {
       hardDailyCeiling: LINKEDIN_HARD_DAILY_CEILING,
       messagesEligibleToday,
       messagesSentToday,
+      firstMessagesSentToday: this.dashboard.firstMessagesSentOn(businessDate),
+      followUpsSentToday: this.dashboard.followUpsSentOn(businessDate),
       messagesUncertainToday,
       remainingMessagesToday: pacing.remainingMessages,
       nextEligibleSendAt: pacing.nextEligibleSendAt ? pacing.nextEligibleSendAt.toISOString() : null,

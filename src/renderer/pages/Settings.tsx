@@ -288,7 +288,34 @@ export function SettingsPage(): JSX.Element {
                 </div>
               </Panel>
 
-              <Panel title="Daily message ramp" hint={`Hard ceiling for this client: ${LINKEDIN_HARD_DAILY_CEILING} first messages per day.`}>
+              <Panel title="Follow-ups and existing connections" hint="Follow-ups are never sent automatically in this phase; these rules decide which candidates may be drafted and sent by you. The daily ramp below counts first messages AND follow-ups together.">
+                <div className="form-grid">
+                  <div className="span-2">
+                    <Toggle id="followUpEnabled" label="Enable follow-up candidates" checked={form.followUpEnabled} onChange={(v) => set('followUpEnabled', v)} help="Off = no follow-up candidate is ever eligible." />
+                    <Toggle id="followUpRequireApproval" label="Follow-ups require operator approval" checked={form.followUpRequireApproval} onChange={(v) => set('followUpRequireApproval', v)} help="Kept on. Automatic follow-up sending is not implemented in this phase either way." />
+                  </div>
+                  <Field label="Minimum hours after last outbound" htmlFor="followUpMinimumHoursAfterOutbound">
+                    <NumberInput id="followUpMinimumHoursAfterOutbound" value={form.followUpMinimumHoursAfterOutbound} min={1} max={2160} onChange={(v) => set('followUpMinimumHoursAfterOutbound', v)} />
+                  </Field>
+                  <Field label="Maximum follow-ups per contact" htmlFor="followUpMaximumAttempts">
+                    <NumberInput id="followUpMaximumAttempts" value={form.followUpMaximumAttempts} min={0} max={10} onChange={(v) => set('followUpMaximumAttempts', v)} />
+                  </Field>
+                  <Field label="Active conversation window (hours)" htmlFor="activeConversationWindowHours" help="A reply inside this window means the conversation is active: no cold follow-up.">
+                    <NumberInput id="activeConversationWindowHours" value={form.activeConversationWindowHours} min={1} max={720} onChange={(v) => set('activeConversationWindowHours', v)} />
+                  </Field>
+                  <Field label="Connections per sync batch" htmlFor="connectionSyncBatchSize">
+                    <NumberInput id="connectionSyncBatchSize" value={form.connectionSyncBatchSize} min={5} max={100} onChange={(v) => set('connectionSyncBatchSize', v)} />
+                  </Field>
+                  <Field label="Conversations per sync batch" htmlFor="conversationSyncBatchSize">
+                    <NumberInput id="conversationSyncBatchSize" value={form.conversationSyncBatchSize} min={1} max={25} onChange={(v) => set('conversationSyncBatchSize', v)} />
+                  </Field>
+                  <Field label="Delay between sync batches (seconds)" htmlFor="connectionSyncBatchDelaySeconds">
+                    <NumberInput id="connectionSyncBatchDelaySeconds" value={form.connectionSyncBatchDelaySeconds} min={10} max={3600} onChange={(v) => set('connectionSyncBatchDelaySeconds', v)} />
+                  </Field>
+                </div>
+              </Panel>
+
+              <Panel title="Daily message ramp" hint={`Hard ceiling for this client: ${LINKEDIN_HARD_DAILY_CEILING} outbound messages per day (first messages + follow-ups combined).`}>
                 <div className="form-grid">
                   <div className="span-2">
                     <Toggle id="messageRampEnabled" label="Enable ramp-up" checked={form.messageRampEnabled} onChange={(v) => set('messageRampEnabled', v)} help="Day 1 starts at the start limit and increases daily until the maximum." />

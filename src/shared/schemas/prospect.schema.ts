@@ -8,7 +8,7 @@ const notesText = z.string().trim().max(5000).default('');
 export const ProspectStatusSchema = z.enum(['new', 'queued', 'messaged', 'replied', 'qualified', 'disqualified', 'archived']);
 export type ProspectStatus = z.infer<typeof ProspectStatusSchema>;
 
-export const ProspectSourceSchema = z.enum(['manual', 'csv', 'intelligence']);
+export const ProspectSourceSchema = z.enum(['manual', 'csv', 'intelligence', 'connection']);
 export type ProspectSource = z.infer<typeof ProspectSourceSchema>;
 
 /** Validates and normalises a LinkedIn profile URL as part of the schema. */

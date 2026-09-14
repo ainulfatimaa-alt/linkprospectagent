@@ -54,6 +54,18 @@ export const AppSettingsSchema = z.object({
   /** Let the scheduler create missing drafts for new prospects while the app runs. */
   autoDraftFirstMessages: z.boolean().default(true),
 
+  // Follow-ups + existing connections (Phase 3.5)
+  followUpEnabled: z.boolean().default(true),
+  followUpMinimumHoursAfterOutbound: z.number().int().min(1).max(24 * 90).default(72),
+  followUpMaximumAttempts: z.number().int().min(0).max(10).default(2),
+  /** True = follow-ups are only ever sent by an explicit operator action. (Phase 3.5 never auto-sends follow-ups regardless.) */
+  followUpRequireApproval: z.boolean().default(true),
+  /** A reply inside this window counts as an active conversation (no cold follow-up). */
+  activeConversationWindowHours: z.number().int().min(1).max(24 * 30).default(72),
+  connectionSyncBatchSize: z.number().int().min(5).max(100).default(25),
+  conversationSyncBatchSize: z.number().int().min(1).max(25).default(8),
+  connectionSyncBatchDelaySeconds: z.number().int().min(10).max(3600).default(30),
+
   // Outreach scheduler (Phase 3)
   schedulerEnabled: z.boolean().default(true),
   /** Non-aggressive polling; one cycle evaluates at most one send. */

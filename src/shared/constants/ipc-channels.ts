@@ -53,6 +53,25 @@ export const IPC = {
     stop: 'scheduler:stop',
     runNow: 'scheduler:runNow',
     clearHalt: 'scheduler:clearHalt'
+  },
+  connections: {
+    getSyncStatus: 'connections:getSyncStatus',
+    startSync: 'connections:startSync',
+    resumeSync: 'connections:resumeSync',
+    pauseSync: 'connections:pauseSync',
+    runBatchNow: 'connections:runBatchNow',
+    getStats: 'connections:getStats',
+    list: 'connections:list',
+    setDoNotContact: 'connections:setDoNotContact',
+    markEligible: 'connections:markEligible',
+    getConversationSummary: 'connections:getConversationSummary'
+  },
+  followups: {
+    list: 'followups:list',
+    getDetail: 'followups:getDetail',
+    draft: 'followups:draft',
+    skip: 'followups:skip',
+    sendNow: 'followups:sendNow'
   }
 } as const;
 

@@ -28,6 +28,24 @@ export class DashboardRepository {
     );
   }
 
+  /** ALL confirmed outbound LinkedIn messages (first messages + follow-ups + future replies) on the business day. This is the global daily cap basis. */
+  outboundSentOn(businessDate: string): number {
+    return this.count(
+      `SELECT COUNT(*) AS c FROM linkedin_messages
+       WHERE direction = 'outbound' AND send_status = 'sent' AND sent_business_date = @businessDate`,
+      { businessDate }
+    );
+  }
+
+  followUpsSentOn(businessDate: string): number {
+    return this.count(
+      `SELECT COUNT(*) AS c FROM linkedin_messages
+       WHERE direction = 'outbound' AND send_status = 'sent'
+         AND message_type = 'followup' AND sent_business_date = @businessDate`,
+      { businessDate }
+    );
+  }
+
   firstMessagesSentOn(businessDate: string): number {
     return this.count(
       `SELECT COUNT(*) AS c FROM linkedin_messages

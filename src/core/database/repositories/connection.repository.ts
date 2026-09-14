@@ -1,0 +1,253 @@
+import type { AppDatabase } from '../database';
+import type {
+  ConnectionListResult,
+  ConnectionNextAction,
+  ConnectionRecord,
+  ConnectionStats,
+  ConversationState
+} from '../../../shared/types/connections';
+
+interface ConnectionRow {
+  id: number;
+  linkedin_url: string;
+  full_name: string;
+  first_name: string;
+  last_name: string;
+  headline: string;
+  company: string;
+  connection_status: string;
+  prospect_id: number | null;
+  conversation_discovered: number;
+  conversation_state: string;
+  classification_reason: string | null;
+  message_count: number;
+  last_message_at: string | null;
+  last_inbound_at: string | null;
+  last_outbound_at: string | null;
+  next_action: string;
+  do_not_contact: number;
+  do_not_contact_reason: string | null;
+  last_synced_at: string | null;
+  history_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function rowToRecord(row: ConnectionRow): ConnectionRecord {
+  return {
+    id: row.id,
+    linkedinProfileUrl: row.linkedin_url,
+    fullName: row.full_name,
+    firstName: row.first_name,
+    lastName: row.last_name,
+    headline: row.headline,
+    companyName: row.company,
+    connectionStatus: 'connected',
+    prospectId: row.prospect_id,
+    conversationDiscovered: row.conversation_discovered === 1,
+    conversationState: row.conversation_state as ConversationState,
+    classificationReason: row.classification_reason,
+    messageCount: row.message_count,
+    lastMessageAt: row.last_message_at,
+    lastInboundAt: row.last_inbound_at,
+    lastOutboundAt: row.last_outbound_at,
+    nextAction: row.next_action as ConnectionNextAction,
+    doNotContact: row.do_not_contact === 1,
+    doNotContactReason: row.do_not_contact_reason,
+    lastSyncedAt: row.last_synced_at,
+    historySyncedAt: row.history_synced_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+const TOUCH = `updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
+
+export interface ConnectionUpsert {
+  linkedinProfileUrl: string;
+  fullName: string;
+  firstName: string;
+  lastName: string;
+  headline: string;
+  companyName: string;
+  syncedAt: string;
+}
+
+export interface ConnectionClassification {
+  prospectId: number | null;
+  state: ConversationState;
+  reason: string;
+  messageCount: number;
+  lastMessageAt: string | null;
+  lastInboundAt: string | null;
+  lastOutboundAt: string | null;
+  nextAction: ConnectionNextAction;
+  historySyncedAt: string;
+}
+
+export interface ConnectionListQuery {
+  limit: number;
+  offset: number;
+  state?: ConversationState;
+  nextAction?: ConnectionNextAction;
+  search?: string;
+}
+
+export class ConnectionRepository {
+  constructor(private readonly db: AppDatabase) {}
+
+  get(id: number): ConnectionRecord | null {
+    const row = this.db.prepare('SELECT * FROM linkedin_connections WHERE id = ?').get(id) as ConnectionRow | undefined;
+    return row ? rowToRecord(row) : null;
+  }
+
+  getByUrl(url: string): ConnectionRecord | null {
+    const row = this.db.prepare('SELECT * FROM linkedin_connections WHERE linkedin_url = ?').get(url) as ConnectionRow | undefined;
+    return row ? rowToRecord(row) : null;
+  }
+
+  getByProspect(prospectId: number): ConnectionRecord | null {
+    const row = this.db.prepare('SELECT * FROM linkedin_connections WHERE prospect_id = ? LIMIT 1').get(prospectId) as ConnectionRow | undefined;
+    return row ? rowToRecord(row) : null;
+  }
+
+  /** Insert or refresh a discovered connection. Returns the record and whether it was new. */
+  upsert(input: ConnectionUpsert): { record: ConnectionRecord; created: boolean } {
+    const existing = this.getByUrl(input.linkedinProfileUrl);
+    const params = {
+      url: input.linkedinProfileUrl,
+      full_name: input.fullName,
+      first_name: input.firstName,
+      last_name: input.lastName,
+      headline: input.headline,
+      company: input.companyName,
+      synced_at: input.syncedAt
+    };
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE linkedin_connections
+           SET full_name = CASE WHEN @full_name <> '' THEN @full_name ELSE full_name END,
+               first_name = CASE WHEN @first_name <> '' THEN @first_name ELSE first_name END,
+               last_name = CASE WHEN @last_name <> '' THEN @last_name ELSE last_name END,
+               headline = CASE WHEN @headline <> '' THEN @headline ELSE headline END,
+               company = CASE WHEN @company <> '' THEN @company ELSE company END,
+               last_synced_at = @synced_at, ${TOUCH}
+           WHERE id = @id`
+        )
+        .run({ ...params, id: existing.id });
+      const record = this.get(existing.id);
+      if (!record) throw new Error('Connection row missing after update');
+      return { record, created: false };
+    }
+    const result = this.db
+      .prepare(
+        `INSERT INTO linkedin_connections (linkedin_url, full_name, first_name, last_name, headline, company, last_synced_at)
+         VALUES (@url, @full_name, @first_name, @last_name, @headline, @company, @synced_at)`
+      )
+      .run(params);
+    const record = this.get(Number(result.lastInsertRowid));
+    if (!record) throw new Error('Connection row missing after insert');
+    return { record, created: true };
+  }
+
+  linkProspect(id: number, prospectId: number): void {
+    this.db.prepare(`UPDATE linkedin_connections SET prospect_id = @prospectId, ${TOUCH} WHERE id = @id`).run({ id, prospectId });
+  }
+
+  applyClassification(id: number, c: ConnectionClassification): void {
+    this.db
+      .prepare(
+        `UPDATE linkedin_connections
+         SET prospect_id = COALESCE(@prospect_id, prospect_id), conversation_discovered = 1, conversation_state = @state,
+             classification_reason = @reason, message_count = @message_count, last_message_at = @last_message_at,
+             last_inbound_at = @last_inbound_at, last_outbound_at = @last_outbound_at, next_action = @next_action,
+             history_synced_at = @history_synced_at, ${TOUCH}
+         WHERE id = @id`
+      )
+      .run({
+        id,
+        prospect_id: c.prospectId,
+        state: c.state,
+        reason: c.reason,
+        message_count: c.messageCount,
+        last_message_at: c.lastMessageAt,
+        last_inbound_at: c.lastInboundAt,
+        last_outbound_at: c.lastOutboundAt,
+        next_action: c.nextAction,
+        history_synced_at: c.historySyncedAt
+      });
+  }
+
+  setDoNotContact(id: number, on: boolean, reason: string | null): void {
+    this.db
+      .prepare(
+        `UPDATE linkedin_connections
+         SET do_not_contact = @on, do_not_contact_reason = @reason,
+             conversation_state = CASE WHEN @on = 1 THEN 'OPTED_OUT' ELSE conversation_state END,
+             next_action = CASE WHEN @on = 1 THEN 'do_not_contact' ELSE next_action END, ${TOUCH}
+         WHERE id = @id`
+      )
+      .run({ id, on: on ? 1 : 0, reason });
+  }
+
+  setStateAndAction(id: number, state: ConversationState, nextAction: ConnectionNextAction, reason: string): void {
+    this.db
+      .prepare(`UPDATE linkedin_connections SET conversation_state = @state, next_action = @nextAction, classification_reason = @reason, ${TOUCH} WHERE id = @id`)
+      .run({ id, state, nextAction, reason });
+  }
+
+  /** Connections whose conversation has not been inspected yet, oldest discovery first (stable order for resuming). */
+  listPendingHistory(limit: number): ConnectionRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM linkedin_connections WHERE conversation_discovered = 0 AND do_not_contact = 0 ORDER BY id ASC LIMIT ?`)
+      .all(limit) as ConnectionRow[];
+    return rows.map(rowToRecord);
+  }
+
+  countPendingHistory(): number {
+    return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections WHERE conversation_discovered = 0 AND do_not_contact = 0`).get() as { c: number }).c;
+  }
+
+  list(query: ConnectionListQuery): ConnectionListResult {
+    const where: string[] = [];
+    const params: Record<string, unknown> = {};
+    if (query.state) {
+      where.push('conversation_state = @state');
+      params.state = query.state;
+    }
+    if (query.nextAction) {
+      where.push('next_action = @nextAction');
+      params.nextAction = query.nextAction;
+    }
+    if (query.search) {
+      where.push('(full_name LIKE @search OR company LIKE @search OR headline LIKE @search OR linkedin_url LIKE @search)');
+      params.search = `%${query.search.replace(/[%_]/g, '')}%`;
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const total = (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections ${whereSql}`).get(params) as { c: number }).c;
+    const rows = this.db
+      .prepare(`SELECT * FROM linkedin_connections ${whereSql} ORDER BY id ASC LIMIT @limit OFFSET @offset`)
+      .all({ ...params, limit: query.limit, offset: query.offset }) as ConnectionRow[];
+    return { items: rows.map(rowToRecord), total };
+  }
+
+  stats(): ConnectionStats {
+    const count = (sql: string): number => (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections ${sql}`).get() as { c: number }).c;
+    return {
+      total: count(''),
+      pendingHistory: count(`WHERE conversation_discovered = 0`),
+      neverContacted: count(`WHERE conversation_state = 'NEVER_CONTACTED'`),
+      outboundNoReply: count(`WHERE conversation_state = 'OUTBOUND_NO_REPLY'`),
+      inboundReply: count(`WHERE conversation_state = 'INBOUND_REPLY'`),
+      activeConversation: count(`WHERE conversation_state = 'ACTIVE_CONVERSATION'`),
+      optedOut: count(`WHERE conversation_state = 'OPTED_OUT'`),
+      unclear: count(`WHERE conversation_state = 'UNCLEAR'`),
+      doNotContact: count(`WHERE do_not_contact = 1`)
+    };
+  }
+
+  count(): number {
+    return (this.db.prepare('SELECT COUNT(*) AS c FROM linkedin_connections').get() as { c: number }).c;
+  }
+}

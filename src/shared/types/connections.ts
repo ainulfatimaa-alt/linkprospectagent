@@ -1,0 +1,164 @@
+import type { MessageRecord } from './outreach';
+
+/** Result of classifying a LinkedIn conversation with an existing connection. */
+export type ConversationState =
+  | 'NEVER_CONTACTED'
+  | 'OUTBOUND_NO_REPLY'
+  | 'INBOUND_REPLY'
+  | 'OPTED_OUT'
+  | 'ACTIVE_CONVERSATION'
+  | 'UNCLEAR'
+  /** Conversation not inspected yet. */
+  | 'UNKNOWN';
+
+export const CONVERSATION_STATES: readonly ConversationState[] = [
+  'NEVER_CONTACTED',
+  'OUTBOUND_NO_REPLY',
+  'INBOUND_REPLY',
+  'OPTED_OUT',
+  'ACTIVE_CONVERSATION',
+  'UNCLEAR',
+  'UNKNOWN'
+];
+
+/** What the pipeline intends to do with a connection next. Never a send by itself. */
+export type ConnectionNextAction =
+  | 'first_message'
+  | 'followup_candidate'
+  | 'reply_candidate'
+  | 'conversation_candidate'
+  | 'manual_review'
+  | 'do_not_contact'
+  | 'pending_sync'
+  | 'none';
+
+export interface ConnectionRecord {
+  id: number;
+  linkedinProfileUrl: string;
+  fullName: string;
+  firstName: string;
+  lastName: string;
+  headline: string;
+  companyName: string;
+  connectionStatus: 'connected';
+  prospectId: number | null;
+  conversationDiscovered: boolean;
+  conversationState: ConversationState;
+  classificationReason: string | null;
+  messageCount: number;
+  lastMessageAt: string | null;
+  lastInboundAt: string | null;
+  lastOutboundAt: string | null;
+  nextAction: ConnectionNextAction;
+  doNotContact: boolean;
+  doNotContactReason: string | null;
+  lastSyncedAt: string | null;
+  historySyncedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ConnectionListResult {
+  items: ConnectionRecord[];
+  total: number;
+}
+
+export interface ConnectionStats {
+  total: number;
+  pendingHistory: number;
+  neverContacted: number;
+  outboundNoReply: number;
+  inboundReply: number;
+  activeConversation: number;
+  optedOut: number;
+  unclear: number;
+  doNotContact: number;
+}
+
+export type SyncStatusValue = 'idle' | 'running' | 'paused' | 'completed' | 'error';
+export type SyncPhase = 'connections' | 'conversations';
+
+export interface ConnectionSyncStatus {
+  status: SyncStatusValue;
+  phase: SyncPhase;
+  /** Opaque, provider-specific position in the connections list (offset + last slug). */
+  cursor: { offset: number; lastSlug: string | null };
+  connectionsDiscovered: number;
+  conversationsInspected: number;
+  /** Connections still waiting for their conversation to be inspected. */
+  conversationsPending: number;
+  batchesRun: number;
+  lastBatchAt: string | null;
+  nextBatchAt: string | null;
+  lastError: string | null;
+  pausedReason: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  /** True while a batch is inside the browser. */
+  batchInProgress: boolean;
+  batchSize: number;
+  batchDelaySeconds: number;
+}
+
+export interface ConversationSummary {
+  connection: ConnectionRecord | null;
+  prospectId: number | null;
+  state: ConversationState;
+  reason: string | null;
+  stage: number;
+  messages: MessageRecord[];
+}
+
+// ---------------------------------------------------------------------------
+// Follow-up candidates
+// ---------------------------------------------------------------------------
+
+export type FollowUpStatus =
+  | 'CANDIDATE'
+  | 'NOT_YET_ELIGIBLE'
+  | 'DRAFTED'
+  | 'REQUIRES_REVIEW'
+  | 'OPTED_OUT'
+  | 'SKIPPED'
+  | 'SENT'
+  | 'FAILED'
+  | 'UNCERTAIN';
+
+export type FollowUpType = 'no_reply' | 'manual';
+
+export interface FollowUpCandidate {
+  id: number;
+  prospectId: number;
+  connectionId: number | null;
+  conversationId: number | null;
+  /** Outbound messages already confirmed in this conversation; the follow-up would become stage + 1. */
+  stage: number;
+  priorMessageSummary: string;
+  lastOutboundText: string | null;
+  lastOutboundAt: string | null;
+  lastInboundText: string | null;
+  lastInboundAt: string | null;
+  followupType: FollowUpType;
+  status: FollowUpStatus;
+  eligibleAt: string | null;
+  draftMessageId: number | null;
+  attempts: number;
+  statusReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FollowUpCandidateDetail {
+  candidate: FollowUpCandidate;
+  prospectName: string;
+  linkedinProfileUrl: string;
+  draft: MessageRecord | null;
+  history: MessageRecord[];
+  /** Live policy evaluation so the UI can explain what blocks sending. */
+  policy: { eligible: boolean; reason: string | null; message: string };
+}
+
+export interface FollowUpListResult {
+  items: (FollowUpCandidate & { prospectName: string; linkedinProfileUrl: string })[];
+  total: number;
+}

@@ -22,6 +22,9 @@ export type MessageApproach = 'DIRECT' | 'INDIRECT';
 /** Typed result of one guarded send attempt. */
 export type SendOutcome = 'CONFIRMED' | 'FAILED' | 'UNCERTAIN' | 'BLOCKED';
 
+/** Explicit send mode. Never inferred from the DOM. */
+export type SendMode = 'FIRST_MESSAGE' | 'FOLLOW_UP';
+
 /**
  * Every reason a send can be refused before the browser is touched (pre-send
  * policy) or stopped by the browser provider before submission.
@@ -49,9 +52,20 @@ export type SendBlockReason =
   | 'UNCERTAIN_PENDING_REVIEW'
   | 'DUPLICATE_FINGERPRINT'
   | 'SEND_IN_PROGRESS'
+  | 'BROWSER_BUSY'
   | 'SCHEDULER_HALTED'
   | 'RECIPIENT_MISMATCH'
   | 'EXISTING_CONVERSATION'
+  | 'NO_EXISTING_CONVERSATION'
+  | 'CONVERSATION_MISMATCH'
+  | 'DO_NOT_CONTACT'
+  | 'REQUIRES_REVIEW'
+  | 'UNANSWERED_INBOUND'
+  | 'ACTIVE_CONVERSATION'
+  | 'FOLLOWUP_NOT_ELIGIBLE'
+  | 'FOLLOWUP_DISABLED'
+  | 'FOLLOWUP_MAX_ATTEMPTS'
+  | 'FOLLOWUP_TOO_SOON'
   | 'INVALID_PROFILE_URL';
 
 /** Failure codes produced by the browser send path (clear, known failures). */
@@ -74,6 +88,7 @@ export type SendResultCode = SendBlockReason | SendFailureCode | SendUncertainCo
 
 export interface FirstMessageSendResult {
   outcome: SendOutcome;
+  mode: SendMode;
   code: SendResultCode;
   /** User-facing explanation (never contains secrets or raw DOM). */
   message: string;
@@ -107,6 +122,11 @@ export interface MessageRecord {
   messageText: string;
   openerStyle: string | null;
   approach: MessageApproach | null;
+  followupStyle: string | null;
+  /** Follow-up candidate this draft belongs to, if any. */
+  candidateId: number | null;
+  /** True for history discovered on LinkedIn (sent/received outside the app). */
+  imported: boolean;
   /** Short user-facing rationale from the model. Never hidden chain-of-thought. */
   reasoningSummary: string | null;
   generation: DraftGenerationMeta | null;
@@ -131,6 +151,8 @@ export interface ProspectDetail {
   currentMessage: MessageRecord | null;
   /** All first-message versions, newest first (includes superseded and the current). */
   versions: MessageRecord[];
+  /** Full conversation history (inbound + outbound, imported + app-sent), oldest first. */
+  history: MessageRecord[];
   activity: ActivityEntry[];
   /** True when the current message may still be regenerated / edited. */
   canRegenerate: boolean;

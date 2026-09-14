@@ -1,5 +1,5 @@
 import type { LinkedInAccountState } from '../../shared/types/linkedin';
-import type { MessageSendStatus, SendBlockReason } from '../../shared/types/outreach';
+import type { MessageSendStatus, SendBlockReason, SendMode } from '../../shared/types/outreach';
 import type { ProspectStatus } from '../../shared/schemas/prospect.schema';
 
 /**
@@ -8,6 +8,8 @@ import type { ProspectStatus } from '../../shared/schemas/prospect.schema';
  * database. The first failing check wins; nothing else is consulted.
  */
 export interface PreSendContext {
+  /** Explicit mode; decides which prospect/thread rules apply. */
+  mode: SendMode;
   // 1-6: automation + LinkedIn session
   automationPausedSetting: boolean;
   sessionPaused: boolean;
@@ -22,9 +24,14 @@ export interface PreSendContext {
   minimumDelaySeconds: number;
   now: Date;
   // 10-12: prospect + message
-  prospect: { status: ProspectStatus; conversationStage: number } | null;
+  prospect: { status: ProspectStatus; conversationStage: number; doNotContact: boolean; requiresReview: boolean } | null;
+  /** FOLLOW_UP only: the contact latest message is newer than our latest outbound. */
+  unansweredInbound: boolean;
+  /** FOLLOW_UP only: result of the follow-up policy layer (null when not evaluated). */
+  followUp: { eligible: boolean; reason: SendBlockReason | null; message: string } | null;
   draft: { status: MessageSendStatus; fingerprint: string | null } | null;
   hasConfirmedFirstMessage: boolean;
+  /** Any outbound row for this prospect (first message or follow-up) that is UNCERTAIN. */
   hasUncertainFirstMessage: boolean;
   duplicateFingerprintExists: boolean;
   /** Another send already holds the single-send lock. */
@@ -74,6 +81,17 @@ export const BLOCK_MESSAGE: Record<SendBlockReason, string> = {
   UNCERTAIN_PENDING_REVIEW: 'A previous send is UNCERTAIN. Review it in LinkedIn and resolve it before sending again.',
   DUPLICATE_FINGERPRINT: 'An identical message has already entered the send path for this prospect.',
   SEND_IN_PROGRESS: 'Another message is being sent right now. Only one send runs at a time.',
+  BROWSER_BUSY: 'The LinkedIn browser is busy with a connection sync. Try again when the batch finishes.',
+  NO_EXISTING_CONVERSATION: 'A follow-up requires an existing conversation, but the thread is empty.',
+  CONVERSATION_MISMATCH: 'The open LinkedIn thread does not contain the previous message this follow-up continues.',
+  DO_NOT_CONTACT: 'The contact is marked do-not-contact / opted out. Never message.',
+  REQUIRES_REVIEW: 'The conversation history is unclear and must be reviewed by an operator first.',
+  UNANSWERED_INBOUND: 'The contact has an unanswered message; a cold send is not appropriate.',
+  ACTIVE_CONVERSATION: 'The conversation is active; a cold follow-up is not appropriate.',
+  FOLLOWUP_NOT_ELIGIBLE: 'The follow-up is not eligible.',
+  FOLLOWUP_DISABLED: 'Follow-ups are disabled in Settings.',
+  FOLLOWUP_MAX_ATTEMPTS: 'The maximum number of follow-ups for this contact has been reached.',
+  FOLLOWUP_TOO_SOON: 'Not enough time has passed since the last outbound message.',
   SCHEDULER_HALTED: 'The scheduler halted auto-sending after an uncertain or failed send. Clear the halt to resume.',
   RECIPIENT_MISMATCH: 'The LinkedIn page did not match the intended prospect.',
   EXISTING_CONVERSATION: 'LinkedIn already shows a conversation with this person; a first message would not be a first message.',
@@ -123,13 +141,21 @@ export function evaluatePreSend(ctx: PreSendContext): PreSendDecision {
     }
   }
 
-  // 10. prospect eligible
+  // 10. prospect eligible (both modes: never DNC, never unreviewed)
   if (!ctx.prospect) return block('PROSPECT_NOT_FOUND');
-  if (ctx.prospect.conversationStage !== 0) return block('PROSPECT_NOT_ELIGIBLE', `Conversation stage is ${ctx.prospect.conversationStage}.`);
-  if (ctx.prospect.status !== 'new' && ctx.prospect.status !== 'queued') return block('PROSPECT_NOT_ELIGIBLE', `Prospect status is ${ctx.prospect.status}.`);
-
-  // 11. no confirmed first message; no uncertain awaiting review
-  if (ctx.hasConfirmedFirstMessage) return block('ALREADY_SENT');
+  if (ctx.prospect.doNotContact) return block('DO_NOT_CONTACT');
+  if (ctx.prospect.requiresReview) return block('REQUIRES_REVIEW');
+  if (ctx.mode === 'FIRST_MESSAGE') {
+    if (ctx.prospect.conversationStage !== 0) return block('PROSPECT_NOT_ELIGIBLE', `Conversation stage is ${ctx.prospect.conversationStage}.`);
+    if (ctx.prospect.status !== 'new' && ctx.prospect.status !== 'queued') return block('PROSPECT_NOT_ELIGIBLE', `Prospect status is ${ctx.prospect.status}.`);
+    // 11. no confirmed first message; no uncertain awaiting review
+    if (ctx.hasConfirmedFirstMessage) return block('ALREADY_SENT');
+  } else {
+    if (ctx.prospect.conversationStage < 1) return block('NO_EXISTING_CONVERSATION', 'The prospect has no confirmed outbound message yet.');
+    if (ctx.prospect.status === 'archived' || ctx.prospect.status === 'disqualified') return block('PROSPECT_NOT_ELIGIBLE', `Prospect status is ${ctx.prospect.status}.`);
+    if (ctx.unansweredInbound) return block('UNANSWERED_INBOUND');
+    if (ctx.followUp && !ctx.followUp.eligible) return block(ctx.followUp.reason ?? 'FOLLOWUP_NOT_ELIGIBLE', ctx.followUp.message);
+  }
   if (ctx.hasUncertainFirstMessage) return block('UNCERTAIN_PENDING_REVIEW');
 
   // draft present and sendable
