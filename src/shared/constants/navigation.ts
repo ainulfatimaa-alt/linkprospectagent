@@ -11,7 +11,12 @@ export interface NavSection {
 }
 
 export const NAV_SECTIONS: NavSection[] = [
-  { items: [{ label: 'Dashboard', path: '/', implemented: true }] },
+  {
+    items: [
+      { label: 'Dashboard', path: '/', implemented: true },
+      { label: 'Campaigns', path: '/campaigns', implemented: true }
+    ]
+  },
   {
     title: 'LinkedIn',
     items: [

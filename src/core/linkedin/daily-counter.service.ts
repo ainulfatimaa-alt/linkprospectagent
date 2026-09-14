@@ -6,6 +6,19 @@ import { daysBetweenDates, minutesOfDay, parseHHMM, toBusinessDate } from '../..
 import { LINKEDIN_HARD_DAILY_CEILING } from '../../shared/constants/app';
 import { computePacing, dailyLimitForRampDay, rampDayFor } from './ramp';
 
+/** Schedule supplied by the live campaign; overrides the global settings for hours + ramp (never the hard ceiling or minimum delay). */
+export interface CampaignSchedule {
+  campaignId: number;
+  businessTimezone: string;
+  activeHoursStart: string;
+  activeHoursEnd: string;
+  rampEnabled: boolean;
+  rampStartLimit: number;
+  rampDailyIncrement: number;
+  rampMaximum: number;
+  rampStartDate: string | null;
+}
+
 /**
  * Computes the daily LinkedIn ramp/counter view. It NEVER sends anything; it
  * only reads settings + persisted counters and derives today's permitted
@@ -18,24 +31,30 @@ export class DailyCounterService {
     private readonly counters: DailyCounterRepository,
     private readonly dashboard: DashboardRepository,
     /** Live count of prospects with a sendable draft (Phase 3); optional so Phase 1 callers keep working. */
-    private readonly countEligible: () => number = () => 0
+    private readonly countEligible: () => number = () => 0,
+    /** The live campaign's schedule, when one exists. Its hours/ramp replace the global settings; the hard ceiling and minimum delay still apply. */
+    private readonly campaignSchedule: () => CampaignSchedule | null = () => null
   ) {}
 
   getStatus(now: Date = new Date()): DailyRampStatus {
     const s = this.settings.getAll();
-    const tz = s.businessTimezone;
+    const campaign = this.campaignSchedule();
+    const tz = campaign?.businessTimezone ?? s.businessTimezone;
     const businessDate = toBusinessDate(now, tz);
 
-    // Persist the ramp start date on first evaluation so restarts do not reset to Day 1.
-    const rampStartDate = s.messageRampEnabled ? this.settings.ensureRampStartDate(businessDate) : s.messageRampStartDate;
+    // Campaign ramp day counts from the campaign's own start date (set when it was started). Without a campaign,
+    // persist the global ramp start date on first evaluation so restarts do not reset to Day 1.
+    const rampEnabled = campaign ? campaign.rampEnabled : s.messageRampEnabled;
+    const rampStartDate = campaign ? campaign.rampStartDate : s.messageRampEnabled ? this.settings.ensureRampStartDate(businessDate) : s.messageRampStartDate;
 
     const daysSinceStart = rampStartDate ? Math.max(0, daysBetweenDates(rampStartDate, businessDate)) : 0;
     const currentRampDay = rampDayFor(daysSinceStart);
     const dailyMessageLimit = dailyLimitForRampDay(currentRampDay, {
-      enabled: s.messageRampEnabled,
-      startLimit: s.messageRampStartLimit,
-      dailyIncrement: s.messageRampDailyIncrement,
-      maximum: s.messageRampMaximum,
+      enabled: rampEnabled,
+      startLimit: campaign ? campaign.rampStartLimit : s.messageRampStartLimit,
+      dailyIncrement: campaign ? campaign.rampDailyIncrement : s.messageRampDailyIncrement,
+      maximum: campaign ? campaign.rampMaximum : s.messageRampMaximum,
+      // Global ceiling always wins: a campaign can never exceed maxFirstMessagesPerDay or the hard 100/day.
       hardCeiling: Math.min(s.maxFirstMessagesPerDay, LINKEDIN_HARD_DAILY_CEILING)
     });
 
@@ -53,8 +72,8 @@ export class DailyCounterService {
       dailyLimit: dailyMessageLimit,
       messagesSentToday,
       nowMinutes: minutesOfDay(now, tz),
-      activeStartMinutes: parseHHMM(s.activeHoursStart),
-      activeEndMinutes: parseHHMM(s.activeHoursEnd),
+      activeStartMinutes: parseHHMM(campaign?.activeHoursStart ?? s.activeHoursStart),
+      activeEndMinutes: parseHHMM(campaign?.activeHoursEnd ?? s.activeHoursEnd),
       minimumDelaySeconds: s.minimumDelayBetweenMessages,
       paused: s.pauseAutomation,
       lastMessageSentAt: lastAttemptAt,
@@ -65,8 +84,12 @@ export class DailyCounterService {
       businessDate,
       businessTimezone: tz,
       currentRampDay,
-      rampEnabled: s.messageRampEnabled,
+      rampEnabled,
       rampStartDate,
+      scheduleSource: campaign ? 'campaign' : 'settings',
+      campaignId: campaign?.campaignId ?? null,
+      activeHoursStart: campaign?.activeHoursStart ?? s.activeHoursStart,
+      activeHoursEnd: campaign?.activeHoursEnd ?? s.activeHoursEnd,
       dailyMessageLimit,
       hardDailyCeiling: LINKEDIN_HARD_DAILY_CEILING,
       messagesEligibleToday,

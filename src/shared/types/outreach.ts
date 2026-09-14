@@ -33,6 +33,7 @@ export type SendMode = 'FIRST_MESSAGE' | 'FOLLOW_UP';
  */
 export type SendBlockReason =
   | 'AUTOMATION_PAUSED'
+  | 'CAMPAIGN_NOT_RUNNING'
   | 'SESSION_PAUSED'
   | 'BROWSER_CLOSED'
   | 'LINKEDIN_LOGIN_REQUIRED'
@@ -187,7 +188,10 @@ export interface UncertainResolutionInput {
 }
 
 export interface SchedulerStatus {
+  /** True when a campaign is RUNNING (the only thing that enables scheduled outreach). */
   enabled: boolean;
+  campaignId: number | null;
+  campaignName: string | null;
   running: boolean;
   pollSeconds: number;
   lastCycleAt: string | null;

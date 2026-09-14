@@ -13,6 +13,7 @@ export const ActivityCategorySchema = z.enum([
   'whatsapp',
   'approval',
   'scheduler',
+  'campaign',
   'intelligence'
 ]);
 export type ActivityCategory = z.infer<typeof ActivityCategorySchema>;

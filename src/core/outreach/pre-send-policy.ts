@@ -39,6 +39,8 @@ export interface PreSendContext {
   /** The scheduler halted itself after an UNCERTAIN / repeated FAILED outcome (scheduler trigger only). */
   schedulerHalted: boolean;
   trigger: 'manual' | 'scheduler';
+  /** Status of the live campaign the prospect belongs to (null = not in a live campaign). */
+  campaignStatus?: 'DRAFT' | 'RUNNING' | 'PAUSED' | 'COMPLETED' | 'STOPPED' | 'SAFETY_STOPPED' | null;
 }
 
 export interface PreSendDecision {
@@ -60,6 +62,7 @@ const STATE_REASON: Partial<Record<LinkedInAccountState, SendBlockReason>> = {
 
 export const BLOCK_MESSAGE: Record<SendBlockReason, string> = {
   AUTOMATION_PAUSED: 'Automation is paused (pauseAutomation setting).',
+  CAMPAIGN_NOT_RUNNING: 'The campaign this prospect belongs to is not running.',
   SESSION_PAUSED: 'The LinkedIn session is paused after a security challenge. Run "Check Connection" once it is resolved.',
   BROWSER_CLOSED: 'The LinkedIn browser is not open. Open LinkedIn Login and check the connection first.',
   LINKEDIN_LOGIN_REQUIRED: 'LinkedIn requires sign-in.',
@@ -115,8 +118,10 @@ export function evaluatePreSend(ctx: PreSendContext): PreSendDecision {
   // 3-6. A challenge on screen is the most specific reason; report it before the (derived) pause flags.
   if (ctx.browserOpen && CHALLENGE_STATES.includes(ctx.accountState)) return block(STATE_REASON[ctx.accountState] ?? 'LINKEDIN_NOT_CONNECTED');
 
-  // 1. automation not paused (setting or runtime session pause)
+  // 1. automation not paused (setting or runtime session pause); a paused / safety-stopped campaign blocks every send for its members
   if (ctx.automationPausedSetting) return block('AUTOMATION_PAUSED');
+  if (ctx.campaignStatus === 'PAUSED' || ctx.campaignStatus === 'SAFETY_STOPPED' || ctx.campaignStatus === 'STOPPED') return block('CAMPAIGN_NOT_RUNNING', `Campaign status is ${ctx.campaignStatus}.`);
+  if (ctx.trigger === 'scheduler' && ctx.campaignStatus !== 'RUNNING') return block('CAMPAIGN_NOT_RUNNING', 'Scheduled sends require a running campaign.');
   if (ctx.sessionPaused) return block('SESSION_PAUSED');
 
   // 2. LinkedIn: browser open and CONNECTED

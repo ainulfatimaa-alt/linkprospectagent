@@ -114,9 +114,16 @@ app.whenReady().then(() => {
   }
   registerAllIpc(context);
   mainWindow = createWindow();
-  // Phase 3: the local outreach scheduler runs only while the app is open. It never
-  // opens the browser or logs in; it only acts once the user has connected LinkedIn.
-  if (context.settings.get('schedulerEnabled')) context.scheduler.start();
+  // The scheduler loop always runs while the app is open, but it only acts for a RUNNING campaign
+  // (campaign lifecycle is the authoritative switch). A campaign restored as RUNNING waits for the
+  // LinkedIn health check below before any send can happen; PAUSED / SAFETY_STOPPED stay as they are.
+  context.scheduler.start();
+  const restored = context.campaigns.restoreAfterRestart();
+  if (restored) {
+    void context.linkedinSession.checkConnection().catch((err) => {
+      console.error('[campaign] startup LinkedIn health check failed:', describeError(err));
+    });
+  }
 
   app.on('second-instance', () => {
     if (mainWindow) {

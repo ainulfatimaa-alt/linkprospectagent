@@ -11,6 +11,7 @@ import type { CsvImportInput, ProspectCreateInput, ProspectListQuery, ProspectUp
 import type { CsvImportSummary, ProspectListResult, ProspectRecord } from './prospect';
 import type { FirstMessageSendResult, MessageRecord, ProspectDetail, SchedulerStatus, UncertainResolutionInput } from './outreach';
 import type { RejectDraftRequest } from '../schemas/outreach.schema';
+import type { CampaignActionResult, CampaignAudiencePreview, CampaignCreateInput, CampaignListItem, CampaignMetrics, CampaignProspectRecord, CampaignProspectState, CampaignRecord, CampaignScheduleUpdate } from './campaigns';
 import type {
   ConnectionListResult,
   ConnectionNextAction,
@@ -92,6 +93,21 @@ export interface LinkProspectApi {
     stop(): Promise<IpcResult<SchedulerStatus>>;
     runNow(): Promise<IpcResult<SchedulerStatus>>;
     clearHalt(): Promise<IpcResult<SchedulerStatus>>;
+  };
+  /** Campaigns: the client-facing unit of outreach. Start is the only action that enables scheduled sends. */
+  campaigns: {
+    list(): Promise<IpcResult<CampaignListItem[]>>;
+    get(campaignId: number): Promise<IpcResult<CampaignRecord>>;
+    create(input: CampaignCreateInput): Promise<IpcResult<CampaignRecord>>;
+    update(campaignId: number, update: CampaignScheduleUpdate): Promise<IpcResult<CampaignRecord>>;
+    previewAudience(): Promise<IpcResult<CampaignAudiencePreview>>;
+    refreshAudience(campaignId: number): Promise<IpcResult<{ added: number; audienceCount: number }>>;
+    start(campaignId: number): Promise<IpcResult<CampaignActionResult>>;
+    pause(campaignId: number): Promise<IpcResult<CampaignRecord>>;
+    resume(campaignId: number): Promise<IpcResult<CampaignActionResult>>;
+    stop(campaignId: number): Promise<IpcResult<CampaignRecord>>;
+    getMetrics(campaignId: number): Promise<IpcResult<CampaignMetrics>>;
+    listProspects(query: { campaignId: number; state?: CampaignProspectState; limit?: number; offset?: number }): Promise<IpcResult<(CampaignProspectRecord & { prospect: ProspectRecord | null })[]>>;
   };
   /** Phase 3.5: existing connections. Sync is read-only and resumable; the renderer only starts/pauses it. */
   connections: {

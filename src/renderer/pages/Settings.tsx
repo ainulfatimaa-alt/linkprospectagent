@@ -387,7 +387,7 @@ export function SettingsPage(): JSX.Element {
             <Panel title="Scheduler" hint="The local outreach scheduler runs only while the app is open. Pacing spreads sends across active hours; it never bursts and never catches up.">
               <div className="form-grid">
                 <div className="span-2">
-                  <Toggle id="schedulerEnabled" label="Enable scheduler" checked={form.schedulerEnabled} onChange={(v) => set('schedulerEnabled', v)} help="Starts automatically with the app when enabled. Drafting and sending still obey pauseAutomation and the LinkedIn connection state." />
+                  <Alert kind="info" message="Scheduled sending is controlled by campaigns: it runs only while a campaign is Running. Start, pause and resume campaigns from the Campaigns page." />
                 </div>
                 <Field label="Poll interval (seconds)" htmlFor="schedulerPollSeconds" help="Each cycle drafts at most 2 messages and evaluates at most 1 send.">
                   <NumberInput id="schedulerPollSeconds" value={form.schedulerPollSeconds} min={30} max={3600} onChange={(v) => set('schedulerPollSeconds', v)} />

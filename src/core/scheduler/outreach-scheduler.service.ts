@@ -8,6 +8,8 @@ import type { FirstMessageService } from '../outreach/first-message.service';
 import type { OutboundSendService } from '../outreach/first-message-send.service';
 import type { FollowUpService } from '../followups/followup.service';
 import type { SchedulerService } from '../providers';
+import type { CampaignService } from '../campaigns/campaign.service';
+import { LINKEDIN_CHALLENGE_STATES } from '../../shared/types/linkedin';
 import type { SchedulerStatus, SendOutcome } from '../../shared/types/outreach';
 import { OUTREACH_ACTIONS } from '../../shared/constants/app';
 import { AppError, describeError } from '../errors';
@@ -21,6 +23,8 @@ export interface OutreachSchedulerDeps {
   drafting: FirstMessageService;
   sending: OutboundSendService;
   followUps: FollowUpService;
+  /** Campaign lifecycle: the scheduler only ever works for the RUNNING campaign. */
+  campaigns: CampaignService;
   activity: ActivityService;
   now?: () => Date;
   setTimeoutFn?: typeof setTimeout;
@@ -33,7 +37,9 @@ const MAX_DRAFTS_PER_CYCLE = 2;
 const MAX_CONSECUTIVE_FAILURES = 2;
 
 /**
- * Local outreach scheduler. Runs only while the app is open, polls gently
+ * Local outreach scheduler. Runs only while the app is open and only works
+ * for the RUNNING campaign (campaign lifecycle is the authoritative switch;
+ * `schedulerEnabled` is no longer consulted). It polls gently
  * (default every 60 s), drafts at most two messages per cycle and hands at
  * most ONE prospect per cycle to the guarded send path - the same path
  * "Send Now" uses. It never opens the browser, never logs in, never
@@ -77,8 +83,12 @@ export class OutreachSchedulerService implements SchedulerService {
   }
 
   getStatus(): SchedulerStatus {
+    const running = this.deps.campaigns.getRunning();
     return {
-      enabled: this.deps.settings.get('schedulerEnabled'),
+      // "Enabled" now means: a campaign is RUNNING. There is no separate hidden switch.
+      enabled: running !== null,
+      campaignId: running?.id ?? null,
+      campaignName: running?.name ?? null,
       running: this.running,
       pollSeconds: this.deps.settings.get('schedulerPollSeconds'),
       lastCycleAt: this.lastCycleAt,
@@ -144,17 +154,31 @@ export class OutreachSchedulerService implements SchedulerService {
     this.lastCycleAt = this.now().toISOString();
     try {
       const s = this.deps.settings.getAll();
-      if (!s.schedulerEnabled) return this.summarise('Scheduler disabled in settings.');
+      // Campaign lifecycle is the only trigger for scheduled outreach: no RUNNING campaign, nothing happens.
+      const campaign = this.deps.campaigns.getRunning();
+      if (!campaign) return this.summarise('No running campaign.');
+
+      // Safety first: a challenge / restriction / paused session stops the campaign before anything else runs.
+      const session = this.deps.session.getStatus();
+      if (session.browserOpen && LINKEDIN_CHALLENGE_STATES.includes(session.state)) {
+        this.deps.campaigns.safetyStop(campaign.id, `LinkedIn reported ${session.state}: ${session.reason}`);
+        return this.summarise(`Campaign safety-stopped: LinkedIn ${session.state}.`);
+      }
+      if (session.sessionPaused) {
+        this.deps.campaigns.safetyStop(campaign.id, `The LinkedIn session was paused: ${session.sessionPausedReason ?? 'manual attention required'}.`);
+        return this.summarise('Campaign safety-stopped: LinkedIn session paused.');
+      }
       if (s.pauseAutomation) return this.summarise('Automation is paused.');
 
-      const drafted = await this.draftMissing(s.autoDraftFirstMessages);
+      this.deps.campaigns.refreshMemberStates(campaign.id);
+      const drafted = await this.draftMissing(campaign.id, s.autoDraftFirstMessages);
       this.deps.followUps.refreshEligibility();
+      if (drafted > 0) this.deps.campaigns.refreshMemberStates(campaign.id);
 
-      if (!s.autoSendFirstMessage) return this.summarise(`${drafted} drafted. autoSendFirstMessage is off: drafts wait for manual Send Now.`);
+      if (!campaign.autoSendFirstMessage) return this.summarise(`${drafted} drafted. Campaign "${campaign.name}" has auto-send off: drafts wait for manual Send Now.`);
       if (this.haltedReason) return this.summarise(`${drafted} drafted. Auto-sending halted: ${this.haltedReason}`);
       if (!this.deps.session.isAutomationAllowed()) {
-        const st = this.deps.session.getStatus();
-        return this.summarise(`${drafted} drafted. LinkedIn not ready for automation (${st.state}${st.sessionPaused ? ', session paused' : ''}).`);
+        return this.summarise(`${drafted} drafted. LinkedIn not ready for automation (${session.state}${session.browserOpen ? '' : ', browser closed'}); waiting for the health check.`);
       }
 
       const ramp = this.deps.dailyCounter.getStatus(this.now());
@@ -165,8 +189,8 @@ export class OutreachSchedulerService implements SchedulerService {
       }
       if (this.deps.sending.sendInProgress) return this.summarise('A send is already in progress.');
 
-      const [candidate] = this.deps.prospects.listSendable(1);
-      if (!candidate) return this.summarise(`${drafted} drafted. No sendable drafts.`);
+      const [candidate] = this.deps.campaigns.listSendable(campaign.id, 1);
+      if (!candidate) return this.summarise(`${drafted} drafted. No sendable drafts in campaign "${campaign.name}".`);
 
       const result = await this.deps.sending.sendFirstMessage(candidate.id, 'scheduler');
       this.lastSendOutcome = result.outcome;
@@ -186,6 +210,11 @@ export class OutreachSchedulerService implements SchedulerService {
           }
           break;
         case 'BLOCKED':
+          // A challenge detected inside the send path stops the campaign too.
+          if (result.accountState && LINKEDIN_CHALLENGE_STATES.includes(result.accountState)) {
+            this.deps.campaigns.safetyStop(campaign.id, `LinkedIn reported ${result.accountState} during a send (${result.code}).`);
+          }
+          break;
         default:
           break;
       }
@@ -197,10 +226,10 @@ export class OutreachSchedulerService implements SchedulerService {
     }
   }
 
-  private async draftMissing(enabled: boolean): Promise<number> {
+  private async draftMissing(campaignId: number, enabled: boolean): Promise<number> {
     if (!enabled || !this.deps.groq.isConfigured()) return 0;
     let drafted = 0;
-    for (const prospect of this.deps.prospects.listNeedingDraft(MAX_DRAFTS_PER_CYCLE)) {
+    for (const prospect of this.deps.campaigns.listNeedingDraft(campaignId, MAX_DRAFTS_PER_CYCLE)) {
       try {
         await this.deps.drafting.draft(prospect.id, { trigger: 'scheduler' });
         drafted++;

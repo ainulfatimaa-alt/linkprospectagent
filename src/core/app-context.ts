@@ -27,6 +27,8 @@ import { FollowUpService } from './followups/followup.service';
 import { ConnectionSyncService } from './connections/connection-sync.service';
 import { SendLock } from './outreach/send-lock';
 import { OutreachSchedulerService } from './scheduler/outreach-scheduler.service';
+import { CampaignRepository } from './database/repositories/campaign.repository';
+import { CampaignService } from './campaigns/campaign.service';
 import { DEFAULT_GROQ_MODEL, OUTREACH_ACTIONS } from '../shared/constants/app';
 
 export interface AppContextOptions {
@@ -76,6 +78,9 @@ export class AppContext {
   readonly followUpRepo: FollowUpRepository;
   readonly followUps: FollowUpService;
   readonly connectionSync: ConnectionSyncService;
+  // Campaigns
+  readonly campaignRepo: CampaignRepository;
+  readonly campaigns: CampaignService;
 
   private constructor(opts: AppContextOptions, db: AppDatabase) {
     const now = opts.now ?? (() => new Date());
@@ -90,7 +95,9 @@ export class AppContext {
     this.messageRepo = new MessageRepository(db);
     this.conversationRepo = new ConversationRepository(db);
     this.counterRepo = new DailyCounterRepository(db);
-    this.dailyCounter = new DailyCounterService(this.settings, this.counterRepo, dashboardRepo, () => this.prospectRepo.countSendable());
+    // The live campaign's schedule (hours + ramp) governs the daily counter; the global hard ceiling still applies on top.
+    let campaignsRef: CampaignService | null = null;
+    this.dailyCounter = new DailyCounterService(this.settings, this.counterRepo, dashboardRepo, () => this.prospectRepo.countSendable(), () => campaignsRef?.effectiveSchedule() ?? null);
     this.groq = new GroqService(
       {
         getConfig: (): GroqConfig => ({
@@ -155,6 +162,22 @@ export class AppContext {
       now
     });
     this.sendLock = new SendLock();
+    this.campaignRepo = new CampaignRepository(db);
+    this.campaigns = new CampaignService({
+      campaigns: this.campaignRepo,
+      connections: this.connectionRepo,
+      prospects: this.prospectRepo,
+      messages: this.messageRepo,
+      conversations: this.conversationRepo,
+      followUps: this.followUpRepo,
+      syncState: this.syncStateRepo,
+      settings: this.settings,
+      session: this.linkedinSession,
+      dailyCounter: this.dailyCounter,
+      activity: this.activity,
+      now
+    });
+    campaignsRef = this.campaigns;
     let schedulerRef: OutreachSchedulerService | null = null;
     this.sending = new OutboundSendService({
       provider: this.linkedinProvider,
@@ -170,7 +193,9 @@ export class AppContext {
       activity: this.activity,
       lock: this.sendLock,
       now,
-      isSchedulerHalted: () => schedulerRef?.isHalted() ?? false
+      isSchedulerHalted: () => schedulerRef?.isHalted() ?? false,
+      campaignForProspect: (prospectId) => this.campaigns.liveCampaignForProspect(prospectId),
+      assignMessageToCampaign: (messageId, campaignId) => this.campaignRepo.assignMessage(messageId, campaignId)
     });
     this.connectionSync = new ConnectionSyncService({
       provider: this.linkedinProvider,
@@ -198,6 +223,7 @@ export class AppContext {
       drafting: this.firstMessages,
       sending: this.sending,
       followUps: this.followUps,
+      campaigns: this.campaigns,
       activity: this.activity,
       now,
       setTimeoutFn: opts.timers?.setTimeoutFn,

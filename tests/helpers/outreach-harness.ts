@@ -15,6 +15,7 @@ import type {
 } from '../../src/core/providers';
 import type { LinkedInAccountState, LinkedInAccountStateResult } from '../../src/shared/types/linkedin';
 import type { FirstMessageDraft } from '../../src/shared/schemas/outreach.schema';
+import type { CampaignRecord } from '../../src/shared/types/campaigns';
 
 /**
  * Scripted LinkedIn provider for Phase 3 tests: no Playwright, no network.
@@ -244,6 +245,24 @@ export const JANE = {
 export async function connect(h: Harness): Promise<void> {
   h.provider.state = 'CONNECTED';
   await h.ctx.linkedinSession.checkConnection();
+}
+
+/**
+ * Create a campaign containing the given prospects (or every prospect when omitted) and START it through the
+ * real lifecycle (LinkedIn health check included; call connect(h) first). Auto-send defaults to the global setting.
+ */
+export async function startCampaign(h: Harness, opts: { prospectIds?: number[]; autoSend?: boolean; name?: string; activeHoursStart?: string; activeHoursEnd?: string } = {}): Promise<CampaignRecord> {
+  const campaign = h.ctx.campaigns.create({
+    name: opts.name ?? 'Test campaign',
+    autoSendFirstMessage: opts.autoSend ?? h.ctx.settings.get('autoSendFirstMessage'),
+    activeHoursStart: opts.activeHoursStart,
+    activeHoursEnd: opts.activeHoursEnd
+  });
+  const ids = opts.prospectIds ?? h.ctx.prospects.list({ limit: 500, offset: 0 }).items.map((p) => p.id);
+  h.ctx.campaigns.addProspects(campaign.id, ids);
+  const result = await h.ctx.campaigns.start(campaign.id);
+  if (!result.ok) throw new Error(`campaign did not start: ${result.problems.join(' ')}`);
+  return result.campaign;
 }
 
 /** Create Jane and draft her first message with the default good draft. */

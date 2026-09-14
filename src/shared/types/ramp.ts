@@ -9,6 +9,11 @@ export interface DailyRampStatus {
   currentRampDay: number;
   rampEnabled: boolean;
   rampStartDate: string | null;
+  /** Where hours/ramp came from: the live campaign or the global settings. */
+  scheduleSource: 'campaign' | 'settings';
+  campaignId: number | null;
+  activeHoursStart: string;
+  activeHoursEnd: string;
   dailyMessageLimit: number;
   hardDailyCeiling: number;
   messagesEligibleToday: number;

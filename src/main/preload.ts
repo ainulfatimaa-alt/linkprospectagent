@@ -61,6 +61,20 @@ const api: LinkProspectApi = {
     runNow: () => ipcRenderer.invoke(IPC.scheduler.runNow),
     clearHalt: () => ipcRenderer.invoke(IPC.scheduler.clearHalt)
   },
+  campaigns: {
+    list: () => ipcRenderer.invoke(IPC.campaigns.list),
+    get: (campaignId) => ipcRenderer.invoke(IPC.campaigns.get, { campaignId }),
+    create: (input) => ipcRenderer.invoke(IPC.campaigns.create, input),
+    update: (campaignId, update) => ipcRenderer.invoke(IPC.campaigns.update, { campaignId, update }),
+    previewAudience: () => ipcRenderer.invoke(IPC.campaigns.previewAudience),
+    refreshAudience: (campaignId) => ipcRenderer.invoke(IPC.campaigns.refreshAudience, { campaignId }),
+    start: (campaignId) => ipcRenderer.invoke(IPC.campaigns.start, { campaignId }),
+    pause: (campaignId) => ipcRenderer.invoke(IPC.campaigns.pause, { campaignId }),
+    resume: (campaignId) => ipcRenderer.invoke(IPC.campaigns.resume, { campaignId }),
+    stop: (campaignId) => ipcRenderer.invoke(IPC.campaigns.stop, { campaignId }),
+    getMetrics: (campaignId) => ipcRenderer.invoke(IPC.campaigns.getMetrics, { campaignId }),
+    listProspects: (query) => ipcRenderer.invoke(IPC.campaigns.listProspects, query)
+  },
   connections: {
     getSyncStatus: () => ipcRenderer.invoke(IPC.connections.getSyncStatus),
     startSync: () => ipcRenderer.invoke(IPC.connections.startSync),

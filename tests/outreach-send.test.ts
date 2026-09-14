@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { connect, createHarness, FakeGroq, JANE, NOON_DUBAI, prospectWithDraft, type Harness } from './helpers/outreach-harness';
+import { connect, createHarness, FakeGroq, JANE, NOON_DUBAI, prospectWithDraft, startCampaign, type Harness } from './helpers/outreach-harness';
 import type { LinkedInAccountState } from '../src/shared/types/linkedin';
 
 let h: Harness;
@@ -88,6 +88,9 @@ describe('guarded send path - outcomes', () => {
     h.provider.sendScript = () => h.provider.confirmed();
     h.clock.advance(3_600_000);
     expect((await h.ctx.sending.sendFirstMessage(id, 'manual')).code).toBe('UNCERTAIN_PENDING_REVIEW');
+    expect((await h.ctx.sending.sendFirstMessage(id, 'scheduler')).code).toBe('CAMPAIGN_NOT_RUNNING'); // no campaign: scheduler trigger refused first
+    const eligible = h.ctx.prospects.create({ ...JANE, linkedinProfileUrl: 'linkedin.com/in/eligible-e', firstName: 'Eli', lastName: 'E', fullName: 'Eli E' }).id;
+    await startCampaign(h, { prospectIds: [id, eligible], autoSend: true });
     expect((await h.ctx.sending.sendFirstMessage(id, 'scheduler')).code).toBe('UNCERTAIN_PENDING_REVIEW');
     await h.ctx.scheduler.runCycle();
     expect(h.provider.sendCalls).toHaveLength(1);

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { Badge } from '../feedback/Badge';
 import { Alert } from '../feedback/Alert';
 import { getApi, unwrap, errorMessage } from '../../api/client';
@@ -43,11 +44,11 @@ export function OutreachStatusBar({ refreshKey }: OutreachStatusBarProps): JSX.E
     return () => window.clearInterval(id);
   }, [refresh]);
 
-  const control = async (action: 'start' | 'stop' | 'runNow' | 'clearHalt'): Promise<void> => {
+  const control = async (action: 'runNow' | 'clearHalt'): Promise<void> => {
     setBusy(true);
     try {
       const api = getApi().scheduler;
-      const next = action === 'start' ? await unwrap(api.start()) : action === 'stop' ? await unwrap(api.stop()) : action === 'runNow' ? await unwrap(api.runNow()) : await unwrap(api.clearHalt());
+      const next = action === 'runNow' ? await unwrap(api.runNow()) : await unwrap(api.clearHalt());
       setScheduler(next);
       await refresh();
     } catch (err) {
@@ -86,11 +87,11 @@ export function OutreachStatusBar({ refreshKey }: OutreachStatusBarProps): JSX.E
           <div className="hint">Manage in Settings → LinkedIn Automation</div>
         </div>
         <div className="stat-card">
-          <div className="label">Scheduler</div>
+          <div className="label">Campaign sending</div>
           <div className="value small">
             {scheduler ? (
-              <Badge kind={scheduler.haltedReason ? 'warning' : scheduler.running ? 'success' : 'neutral'}>
-                {scheduler.haltedReason ? 'Halted' : scheduler.running ? 'Running' : 'Stopped'}
+              <Badge kind={scheduler.haltedReason ? 'warning' : scheduler.enabled ? 'success' : 'neutral'}>
+                {scheduler.haltedReason ? 'Halted' : scheduler.enabled ? `Running: ${scheduler.campaignName ?? 'campaign'}` : 'No running campaign'}
               </Badge>
             ) : (
               '-'
@@ -102,15 +103,9 @@ export function OutreachStatusBar({ refreshKey }: OutreachStatusBarProps): JSX.E
       </div>
       {scheduler?.haltedReason && <Alert kind="warning" message={`Auto-sending halted: ${scheduler.haltedReason}`} />}
       <div className="btn-row">
-        {scheduler?.running ? (
-          <button className="btn small" onClick={() => void control('stop')} disabled={busy}>
-            Stop scheduler
-          </button>
-        ) : (
-          <button className="btn small" onClick={() => void control('start')} disabled={busy}>
-            Start scheduler
-          </button>
-        )}
+        <Link to="/campaigns" className="btn small">
+          Manage campaigns
+        </Link>
         <button className="btn small" onClick={() => void control('runNow')} disabled={busy}>
           Run cycle now
         </button>

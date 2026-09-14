@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { connect, createHarness, FakeGroq, JANE, NOON_DUBAI, prospectWithDraft, type Harness } from './helpers/outreach-harness';
+import { connect, createHarness, FakeGroq, JANE, NOON_DUBAI, prospectWithDraft, startCampaign, type Harness } from './helpers/outreach-harness';
 import type { LinkedInThreadMessage } from '../src/core/providers';
 import { FollowUpDraftSchema } from '../src/core/followups/followup.service';
 
@@ -149,14 +149,22 @@ describe('follow-up sending through the guarded path (FOLLOW_UP mode)', () => {
   });
 
   it('the scheduler never sends follow-ups (SCHEDULER trigger is refused by policy)', async () => {
-    const { candidateId } = await draftedCandidate();
+    const { candidateId, prospectId } = await draftedCandidate();
+    // Without a running campaign the scheduler trigger is refused outright ...
+    const none = await h.ctx.sending.sendFollowUp(candidateId, 'scheduler');
+    expect(none.outcome).toBe('BLOCKED');
+    expect(none.code).toBe('CAMPAIGN_NOT_RUNNING');
+    // ... and with one it is still refused by the follow-up policy (follow-ups are operator actions only).
+    const eligible = await prospectWithDraft(h, { linkedinProfileUrl: 'linkedin.com/in/eligible-e', firstName: 'Eli', lastName: 'E', fullName: 'Eli E' });
+    await startCampaign(h, { prospectIds: [prospectId, eligible], autoSend: true });
     const r = await h.ctx.sending.sendFollowUp(candidateId, 'scheduler');
     expect(r.outcome).toBe('BLOCKED');
     expect(r.code).toBe('FOLLOWUP_NOT_ELIGIBLE');
     h.ctx.settings.update({ followUpRequireApproval: false });
     expect((await h.ctx.sending.sendFollowUp(candidateId, 'scheduler')).outcome).toBe('BLOCKED');
+    h.provider.sendScript = () => h.provider.failed('MESSAGE_CONTROL_UNAVAILABLE'); // guard: if the cycle ever tried Eli, it would show up as a call
     await h.ctx.scheduler.runCycle();
-    expect(h.provider.sendCalls).toHaveLength(0);
+    expect(h.provider.sendCalls.map((c) => c.target.expectedFirstName)).not.toContain('Jane');
     expect(h.ctx.followUpRepo.get(candidateId)?.status).toBe('DRAFTED');
   });
 
@@ -306,8 +314,10 @@ describe('global daily cap shared by first messages and follow-ups', () => {
     expect(ramp.remainingMessagesToday).toBe(5);
 
     // 5 more first messages fit, the 6th is blocked; the scheduler cannot exceed it either
+    let lastId = 0;
     for (let i = 30; i < 36; i++) {
       const p = h.ctx.prospects.create({ linkedinProfileUrl: `linkedin.com/in/fm-${i}`, firstName: 'Jane', lastName: `M${i}`, fullName: `Jane M${i}` });
+      lastId = p.id;
       h.groq.queue.push(FakeGroq.goodDraft({ message: `Hi Jane, note ${i}: I work with growth teams in Dubai on outbound systems. Would you be open to comparing notes on how you approach lead qualification at Acme?` }));
       await h.ctx.firstMessages.draft(p.id);
       h.clock.advance(31_000);
@@ -318,6 +328,8 @@ describe('global daily cap shared by first messages and follow-ups', () => {
     expect(ramp.messagesSentToday).toBe(50);
     expect(ramp.remainingMessagesToday).toBe(0);
     h.clock.advance(3_600_000);
+    // A running campaign (its own Day 1 = 50) cannot push the GLOBAL confirmed count past the ceiling either.
+    await startCampaign(h, { prospectIds: [lastId], autoSend: true, activeHoursStart: '00:00', activeHoursEnd: '23:59' });
     await h.ctx.scheduler.runCycle();
     expect(h.ctx.dailyCounter.getStatus(h.clock.now).messagesSentToday).toBe(50);
     expect(h.ctx.scheduler.getStatus().lastCycleSummary).toMatch(/Daily limit reached/);

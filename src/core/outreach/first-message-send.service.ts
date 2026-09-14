@@ -38,6 +38,10 @@ export interface OutboundSendDeps {
   now?: () => Date;
   /** Scheduler self-halt flag (read only here; the scheduler owns it). */
   isSchedulerHalted?: () => boolean;
+  /** Live campaign (RUNNING / PAUSED / SAFETY_STOPPED) the prospect belongs to, if any. Paused campaigns block their members' sends. */
+  campaignForProspect?: (prospectId: number) => { id: number; status: 'DRAFT' | 'RUNNING' | 'PAUSED' | 'COMPLETED' | 'STOPPED' | 'SAFETY_STOPPED' } | null;
+  /** Attribute a confirmed send to the campaign it was made for. */
+  assignMessageToCampaign?: (messageId: number, campaignId: number) => void;
 }
 
 interface SendJob {
@@ -267,7 +271,8 @@ export class OutboundSendService {
       duplicateFingerprintExists: draft?.sendFingerprint ? this.deps.messages.findSentWithFingerprint(draft.sendFingerprint, draft.id) !== null : false,
       sendInProgress: lockHeldByUs ? false : this.deps.lock.isLocked,
       schedulerHalted: this.deps.isSchedulerHalted?.() ?? false,
-      trigger
+      trigger,
+      campaignStatus: prospect ? (this.deps.campaignForProspect?.(prospect.id)?.status ?? null) : null
     });
   }
 
@@ -338,6 +343,8 @@ export class OutboundSendService {
     const ramp = this.deps.dailyCounter.getStatus(this.now());
     const businessDate = toBusinessDate(new Date(sentAt), ramp.businessTimezone);
     this.deps.messages.markSent(draft.id, { sentAt, confirmedAt, businessDate });
+    const campaign = this.deps.campaignForProspect?.(prospect.id);
+    if (campaign) this.deps.assignMessageToCampaign?.(draft.id, campaign.id);
     this.deps.counters.ensure(businessDate, ramp.currentRampDay, ramp.dailyMessageLimit);
     this.deps.counters.recordConfirmedSend(businessDate, sentAt);
     const conversation = this.deps.conversations.ensureForProspect(prospect.id);

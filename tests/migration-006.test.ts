@@ -28,8 +28,8 @@ describe('migration 006 - linkedin_messages rebuild with the rejected status', (
   it('keeps rows, ids, columns and the follow-up candidate reference; the new status is accepted and unknown ones still refused', () => {
     const db = seededAtVersion5();
     const result = runMigrations(db, migrations);
-    expect(result.currentVersion).toBe(6);
-    expect(result.applied.map((m) => m.version)).toEqual([6]);
+    expect(result.currentVersion).toBe(7);
+    expect(result.applied.map((m) => m.version)).toEqual([6, 7]);
     expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
     expect(db.pragma('foreign_key_check')).toEqual([]);
 
@@ -48,7 +48,7 @@ describe('migration 006 - linkedin_messages rebuild with the rejected status', (
     db.prepare(`INSERT INTO linkedin_messages (prospect_id, direction, message_type, body, send_fingerprint, send_status) VALUES (7, 'outbound', 'first_message', 'x', 'fp-41', 'sent')`).run();
     expect(() => db.prepare(`INSERT INTO linkedin_messages (prospect_id, direction, message_type, body, send_fingerprint, send_status) VALUES (7, 'outbound', 'first_message', 'y', 'fp-41', 'sent')`).run()).toThrow(/UNIQUE constraint failed/);
     const indexes = (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'linkedin_messages' AND name LIKE 'idx_%' ORDER BY name`).all() as { name: string }[]).map((i) => i.name);
-    expect(indexes).toEqual(['idx_linkedin_messages_business_date', 'idx_linkedin_messages_conversation', 'idx_linkedin_messages_fingerprint_sent', 'idx_linkedin_messages_history', 'idx_linkedin_messages_prospect', 'idx_linkedin_messages_status']);
+    expect(indexes).toEqual(['idx_linkedin_messages_business_date', 'idx_linkedin_messages_campaign', 'idx_linkedin_messages_conversation', 'idx_linkedin_messages_fingerprint_sent', 'idx_linkedin_messages_history', 'idx_linkedin_messages_prospect', 'idx_linkedin_messages_status']);
 
     // Deleting the prospect still cascades to its messages (FK definitions survived the rebuild).
     db.prepare('DELETE FROM linkedin_prospects WHERE id = 7').run();

@@ -1,0 +1,312 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Link, useParams } from 'react-router-dom';
+import { PageHeader } from '../../components/layout/PageHeader';
+import { Panel } from '../../components/layout/Panel';
+import { Alert } from '../../components/feedback/Alert';
+import { Badge } from '../../components/feedback/Badge';
+import { ConfirmDialog } from '../../components/feedback/ConfirmDialog';
+import { StatCard } from '../../components/cards/StatCard';
+import { Field } from '../../components/forms/Field';
+import { TextInput } from '../../components/forms/TextInput';
+import { NumberInput } from '../../components/forms/NumberInput';
+import { Toggle } from '../../components/forms/Toggle';
+import { getApi, unwrap, errorMessage } from '../../api/client';
+import type { CampaignMetrics, CampaignProspectRecord, CampaignProspectState, CampaignRecord, CampaignScheduleUpdate } from '../../../shared/types/campaigns';
+import type { ProspectRecord } from '../../../shared/types/prospect';
+import { LINKEDIN_HARD_DAILY_CEILING } from '../../../shared/constants/app';
+import { CAMPAIGN_STATUS_LABEL, campaignStatusKind, fmtTime, linkedinKind, PROSPECT_STATE_LABEL, prospectStateKind, TIMEZONE_OPTIONS } from '../../components/campaigns/campaign-labels';
+
+type Action = 'start' | 'pause' | 'resume' | 'schedule' | null;
+type Notice = { kind: 'success' | 'error' | 'warning' | 'info'; message: string } | null;
+type Member = CampaignProspectRecord & { prospect: ProspectRecord | null };
+
+const STATE_FILTERS: CampaignProspectState[] = ['QUEUED', 'ELIGIBLE', 'WAITING_FOR_APPROVAL', 'WAITING_FOR_REPLY', 'NEEDS_REVIEW', 'OPTED_OUT', 'COMPLETED', 'SKIPPED'];
+
+/**
+ * Campaign dashboard: status, safety, today's allowance, queue and controls.
+ * Start / Pause / Resume and schedule edits are confirmed in-app; none of
+ * them sends a message directly.
+ */
+export function CampaignDetail(): JSX.Element {
+  const { id } = useParams();
+  const campaignId = Number(id);
+  const [campaign, setCampaign] = useState<CampaignRecord | null>(null);
+  const [metrics, setMetrics] = useState<CampaignMetrics | null>(null);
+  const [members, setMembers] = useState<Member[]>([]);
+  const [filter, setFilter] = useState<CampaignProspectState | ''>('');
+  const [notice, setNotice] = useState<Notice>(null);
+  const [action, setAction] = useState<Action>(null);
+  const [busy, setBusy] = useState(false);
+  const [schedule, setSchedule] = useState<Required<Omit<CampaignScheduleUpdate, 'name'>> | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const api = getApi().campaigns;
+      const [c, m, list] = await Promise.all([unwrap(api.get(campaignId)), unwrap(api.getMetrics(campaignId)), unwrap(api.listProspects({ campaignId, state: filter || undefined, limit: 200, offset: 0 }))]);
+      setCampaign(c);
+      setMetrics(m);
+      setMembers(list);
+    } catch (err) {
+      setNotice({ kind: 'error', message: errorMessage(err) });
+    }
+  }, [campaignId, filter]);
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => void load(), 30_000);
+    return () => window.clearInterval(timer);
+  }, [load]);
+
+  const openSchedule = (): void => {
+    if (!campaign) return;
+    setSchedule({
+      businessTimezone: campaign.businessTimezone,
+      activeHoursStart: campaign.activeHoursStart,
+      activeHoursEnd: campaign.activeHoursEnd,
+      rampEnabled: campaign.rampEnabled,
+      rampStartLimit: campaign.rampStartLimit,
+      rampDailyIncrement: campaign.rampDailyIncrement,
+      rampMaximum: campaign.rampMaximum,
+      autoSendFirstMessage: campaign.autoSendFirstMessage
+    });
+    setAction('schedule');
+  };
+
+  const run = async (): Promise<void> => {
+    if (!campaign || !action) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const api = getApi().campaigns;
+      if (action === 'start' || action === 'resume') {
+        const r = await unwrap(action === 'start' ? api.start(campaign.id) : api.resume(campaign.id));
+        if (r.ok) setNotice({ kind: 'success', message: `${campaign.name} is running. Messages go out gradually within ${campaign.activeHoursStart}–${campaign.activeHoursEnd} (${campaign.businessTimezone}).` });
+        else setNotice({ kind: 'warning', message: `Not ${action === 'start' ? 'started' : 'resumed'}: ${r.problems.join(' ')}` });
+      } else if (action === 'pause') {
+        await unwrap(api.pause(campaign.id));
+        setNotice({ kind: 'success', message: 'Campaign paused. Nothing will be sent until you resume it; the queue is kept.' });
+      } else if (action === 'schedule' && schedule) {
+        await unwrap(api.update(campaign.id, schedule));
+        setNotice({ kind: 'success', message: campaign.status === 'RUNNING' ? 'Schedule saved. These changes affect future sends only.' : 'Schedule saved.' });
+      }
+    } catch (err) {
+      setNotice({ kind: 'error', message: errorMessage(err) });
+    } finally {
+      setBusy(false);
+      setAction(null);
+      void load();
+    }
+  };
+
+  const refreshAudience = async (): Promise<void> => {
+    if (!campaign) return;
+    setBusy(true);
+    try {
+      const r = await unwrap(getApi().campaigns.refreshAudience(campaign.id));
+      setNotice({ kind: 'info', message: `Audience refreshed: ${r.added} new prospect(s), ${r.audienceCount} in total.` });
+    } catch (err) {
+      setNotice({ kind: 'error', message: errorMessage(err) });
+    } finally {
+      setBusy(false);
+      void load();
+    }
+  };
+
+  if (!campaign || !metrics) {
+    return (
+      <>
+        <PageHeader title="Campaign" />
+        {notice && <Alert kind={notice.kind} message={notice.message} />}
+        <p className="muted">Loading…</p>
+      </>
+    );
+  }
+
+  const safetyOk = metrics.linkedinState === 'CONNECTED' && !metrics.linkedinSessionPaused && !metrics.automationPaused;
+  const scheduleProblems: string[] = [];
+  if (schedule) {
+    if (schedule.activeHoursStart >= schedule.activeHoursEnd) scheduleProblems.push('The active window must start before it ends.');
+    if (schedule.rampStartLimit > schedule.rampMaximum) scheduleProblems.push('The Day 1 limit cannot exceed the maximum.');
+    if (schedule.rampMaximum < 1 || schedule.rampMaximum > LINKEDIN_HARD_DAILY_CEILING) scheduleProblems.push(`The maximum must be between 1 and ${LINKEDIN_HARD_DAILY_CEILING}.`);
+  }
+
+  return (
+    <>
+      <PageHeader
+        title={campaign.name}
+        description={`Existing LinkedIn connections · conversation-first · ${campaign.activeHoursStart}–${campaign.activeHoursEnd} ${campaign.businessTimezone}`}
+        actions={
+          <div className="btn-row">
+            <Link to="/campaigns" className="btn small">
+              All campaigns
+            </Link>
+            {campaign.status === 'DRAFT' && (
+              <button className="btn primary" onClick={() => setAction('start')} disabled={busy}>
+                Start Campaign
+              </button>
+            )}
+            {campaign.status === 'RUNNING' && (
+              <button className="btn" onClick={() => setAction('pause')} disabled={busy}>
+                Pause Campaign
+              </button>
+            )}
+            {(campaign.status === 'PAUSED' || campaign.status === 'SAFETY_STOPPED') && (
+              <button className="btn primary" onClick={() => setAction('resume')} disabled={busy}>
+                Resume Campaign
+              </button>
+            )}
+            {campaign.status !== 'COMPLETED' && campaign.status !== 'STOPPED' && (
+              <button className="btn" onClick={openSchedule} disabled={busy}>
+                Edit Schedule
+              </button>
+            )}
+          </div>
+        }
+      />
+
+      <div className={`campaign-banner ${campaignStatusKind(campaign.status)}`}>
+        <div className="campaign-banner-status">
+          <Badge kind={campaignStatusKind(campaign.status)}>{CAMPAIGN_STATUS_LABEL[campaign.status].toUpperCase()}</Badge>
+          <span className="muted">
+            {campaign.status === 'RUNNING' && (metrics.withinActiveHours ? 'Inside active hours - sending at a natural pace.' : 'Outside active hours - waiting for the next window.')}
+            {campaign.status === 'PAUSED' && `Paused ${fmtTime(campaign.pausedAt)}. Nothing is sent while paused.`}
+            {campaign.status === 'DRAFT' && 'Not started yet. Nothing is sent until you press Start.'}
+            {campaign.status === 'SAFETY_STOPPED' && 'Stopped automatically to protect the LinkedIn account.'}
+            {(campaign.status === 'COMPLETED' || campaign.status === 'STOPPED') && `Ended ${fmtTime(campaign.completedAt)}.`}
+          </span>
+        </div>
+        <div className="campaign-banner-health">
+          <span>
+            LinkedIn <Badge kind={linkedinKind(metrics.linkedinState)}>{metrics.linkedinState}</Badge>
+          </span>
+          <span>
+            Safety <Badge kind={safetyOk ? 'success' : 'warning'}>{safetyOk ? 'OK' : metrics.automationPaused ? 'Automation paused' : metrics.linkedinSessionPaused ? 'Session paused' : 'Attention needed'}</Badge>
+          </span>
+        </div>
+      </div>
+      {campaign.status === 'SAFETY_STOPPED' && campaign.safetyStopReason && <Alert kind="error" message={`Safety stop: ${campaign.safetyStopReason} Resolve it in the LinkedIn browser, check the connection from the Dashboard, then resume.`} />}
+      {notice && <Alert kind={notice.kind} message={notice.message} />}
+
+      <div className="stat-grid">
+        <StatCard label="Sent today" value={`${metrics.sentToday} / ${metrics.dailyLimit}`} hint={`${metrics.remainingToday} remaining · ramp day ${metrics.currentRampDay}`} />
+        <StatCard label="First messages today" value={metrics.firstMessagesSentToday} hint={`${metrics.followUpsSentToday} follow-ups today`} />
+        <StatCard label="Replies" value={metrics.replies} hint={`${metrics.pendingApprovals} waiting for you`} />
+        <StatCard label="Queued" value={metrics.queued} hint={`${metrics.states.ELIGIBLE} eligible, not drafted yet`} />
+        <StatCard label="Opted out" value={metrics.optedOut} hint="Never contacted again" />
+        <StatCard label="Needs review" value={metrics.needsReview} />
+        <StatCard label="Last sent" value={fmtTime(metrics.lastSentAt)} />
+        <StatCard label="Next eligible send" value={campaign.status === 'RUNNING' ? fmtTime(metrics.nextEligibleSendAt) : '—'} hint={`${campaign.activeHoursStart}–${campaign.activeHoursEnd} ${campaign.businessTimezone}`} />
+      </div>
+
+      <Panel
+        title="Prospects"
+        hint={`${metrics.audienceCount} in this campaign · ${metrics.campaignConfirmedSends} message(s) sent by it so far`}
+        actions={
+          <div className="btn-row">
+            <select className="select" value={filter} onChange={(e) => setFilter(e.target.value as CampaignProspectState | '')}>
+              <option value="">All states</option>
+              {STATE_FILTERS.map((s) => (
+                <option key={s} value={s}>
+                  {PROSPECT_STATE_LABEL[s]} ({metrics.states[s]})
+                </option>
+              ))}
+            </select>
+            <button className="btn small" onClick={() => void refreshAudience()} disabled={busy}>
+              Refresh audience
+            </button>
+          </div>
+        }
+      >
+        {members.length === 0 && <p className="muted">No prospects in this view.</p>}
+        {members.length > 0 && (
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Title</th>
+                  <th>State</th>
+                  <th>Why</th>
+                </tr>
+              </thead>
+              <tbody>
+                {members.map((m) => (
+                  <tr key={m.prospectId}>
+                    <td>
+                      {m.prospect ? (
+                        <Link className="table-link" to={`/linkedin/conversations?prospect=${m.prospectId}`}>
+                          {m.prospect.fullName}
+                        </Link>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                    <td className="muted">{m.prospect?.jobTitle || '—'}</td>
+                    <td>
+                      <Badge kind={prospectStateKind(m.state)}>{PROSPECT_STATE_LABEL[m.state]}</Badge>
+                    </td>
+                    <td className="muted small-text">{m.stateReason ?? ''}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+
+      <ConfirmDialog open={action === 'start'} title="Start campaign?" confirmLabel="Start campaign" busy={busy} onConfirm={() => void run()} onCancel={() => setAction(null)}>
+        <p>
+          LinkedIn is checked first. If it is connected and healthy, <strong>{campaign.name}</strong> begins at Day 1 of its ramp ({campaign.rampEnabled ? campaign.rampStartLimit : campaign.rampMaximum} per day) and sends gradually within {campaign.activeHoursStart}–{campaign.activeHoursEnd} {campaign.businessTimezone}.
+          {campaign.autoSendFirstMessage ? ' First messages are sent automatically.' : ' Auto-send is off: drafts wait for you to press Send Now.'}
+        </p>
+      </ConfirmDialog>
+      <ConfirmDialog open={action === 'pause'} title="Pause campaign?" confirmLabel="Pause" busy={busy} onConfirm={() => void run()} onCancel={() => setAction(null)}>
+        <p>Sending stops immediately. Queued prospects and progress are kept, and replies you still need to approve stay where they are.</p>
+      </ConfirmDialog>
+      <ConfirmDialog open={action === 'resume'} title="Resume campaign?" confirmLabel="Resume" busy={busy} onConfirm={() => void run()} onCancel={() => setAction(null)}>
+        <p>LinkedIn is checked first. The campaign then continues at its normal pace - there is no catch-up burst for the time it was {campaign.status === 'SAFETY_STOPPED' ? 'stopped' : 'paused'}.</p>
+      </ConfirmDialog>
+      <ConfirmDialog open={action === 'schedule' && schedule !== null} title="Edit schedule" confirmLabel="Save schedule" busy={busy} onConfirm={() => void run()} onCancel={() => setAction(null)}>
+        {schedule && (
+          <>
+            {campaign.status === 'RUNNING' && <Alert kind="warning" message="These changes affect future sends." />}
+            <div className="form-grid">
+              <Field label="Business timezone" htmlFor="s-tz">
+                <input id="s-tz" className="input" list="s-tz-options" value={schedule.businessTimezone} onChange={(e) => setSchedule({ ...schedule, businessTimezone: e.target.value })} />
+                <datalist id="s-tz-options">
+                  {TIMEZONE_OPTIONS.map((tz) => (
+                    <option key={tz} value={tz} />
+                  ))}
+                </datalist>
+              </Field>
+              <div />
+              <Field label="Active hours start" htmlFor="s-start">
+                <TextInput id="s-start" type="time" value={schedule.activeHoursStart} onChange={(v) => setSchedule({ ...schedule, activeHoursStart: v })} />
+              </Field>
+              <Field label="Active hours end" htmlFor="s-end">
+                <TextInput id="s-end" type="time" value={schedule.activeHoursEnd} onChange={(v) => setSchedule({ ...schedule, activeHoursEnd: v })} />
+              </Field>
+              <Field label="Daily ramp" span2>
+                <Toggle id="s-ramp" label="Ramp up gradually" checked={schedule.rampEnabled} onChange={(v) => setSchedule({ ...schedule, rampEnabled: v })} />
+              </Field>
+              <Field label="Day 1 limit" htmlFor="s-d1">
+                <NumberInput id="s-d1" value={schedule.rampStartLimit} onChange={(v) => setSchedule({ ...schedule, rampStartLimit: v })} min={0} max={LINKEDIN_HARD_DAILY_CEILING} disabled={!schedule.rampEnabled} />
+              </Field>
+              <Field label="Daily increase" htmlFor="s-inc">
+                <NumberInput id="s-inc" value={schedule.rampDailyIncrement} onChange={(v) => setSchedule({ ...schedule, rampDailyIncrement: v })} min={0} max={LINKEDIN_HARD_DAILY_CEILING} disabled={!schedule.rampEnabled} />
+              </Field>
+              <Field label="Maximum per day" htmlFor="s-max">
+                <NumberInput id="s-max" value={schedule.rampMaximum} onChange={(v) => setSchedule({ ...schedule, rampMaximum: v })} min={1} max={LINKEDIN_HARD_DAILY_CEILING} />
+              </Field>
+              <Field label="Sending" span2>
+                <Toggle id="s-auto" label="Send first messages automatically" checked={schedule.autoSendFirstMessage} onChange={(v) => setSchedule({ ...schedule, autoSendFirstMessage: v })} />
+              </Field>
+            </div>
+            {scheduleProblems.length > 0 && <Alert kind="warning" message={scheduleProblems.join(' ')} />}
+            <p className="muted small-text">If the new hours put the campaign outside its window, it stays running and simply waits for the next eligible time. Nothing is ever changed automatically to get around the window.</p>
+          </>
+        )}
+      </ConfirmDialog>
+    </>
+  );
+}

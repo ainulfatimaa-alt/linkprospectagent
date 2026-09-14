@@ -55,6 +55,20 @@ export const IPC = {
     runNow: 'scheduler:runNow',
     clearHalt: 'scheduler:clearHalt'
   },
+  campaigns: {
+    list: 'campaigns:list',
+    get: 'campaigns:get',
+    create: 'campaigns:create',
+    update: 'campaigns:update',
+    previewAudience: 'campaigns:previewAudience',
+    refreshAudience: 'campaigns:refreshAudience',
+    start: 'campaigns:start',
+    pause: 'campaigns:pause',
+    resume: 'campaigns:resume',
+    stop: 'campaigns:stop',
+    getMetrics: 'campaigns:getMetrics',
+    listProspects: 'campaigns:listProspects'
+  },
   connections: {
     getSyncStatus: 'connections:getSyncStatus',
     startSync: 'connections:startSync',

@@ -3,7 +3,7 @@ import type { ProspectListItem, ProspectListResult, ProspectRecord } from '../..
 import type { MessageSendStatus } from '../../../shared/types/outreach';
 import type { ProspectCreate, ProspectListQuery, ProspectSource, ProspectStatus, ProspectUpdate } from '../../../shared/schemas/prospect.schema';
 
-interface ProspectRow {
+export interface ProspectRow {
   id: number;
   linkedin_url: string;
   full_name: string;
@@ -29,7 +29,7 @@ interface ProspectRow {
   updated_at: string;
 }
 
-function rowToRecord(row: ProspectRow): ProspectRecord {
+export function rowToRecord(row: ProspectRow): ProspectRecord {
   return {
     id: row.id,
     linkedinProfileUrl: row.linkedin_url,
@@ -242,6 +242,10 @@ export class ProspectRepository {
 
   count(): number {
     return (this.db.prepare('SELECT COUNT(*) AS c FROM linkedin_prospects').get() as { c: number }).c;
+  }
+
+  listIdsBySource(source: ProspectSource): number[] {
+    return (this.db.prepare('SELECT id FROM linkedin_prospects WHERE source = ? ORDER BY id ASC').all(source) as { id: number }[]).map((r) => r.id);
   }
 }
 

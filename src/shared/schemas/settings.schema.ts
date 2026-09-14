@@ -67,6 +67,7 @@ export const AppSettingsSchema = z.object({
   connectionSyncBatchDelaySeconds: z.number().int().min(10).max(3600).default(30),
 
   // Outreach scheduler (Phase 3)
+  /** @deprecated No longer consulted: the campaign lifecycle (RUNNING) is the only switch for scheduled outreach. Kept for settings-file compatibility. */
   schedulerEnabled: z.boolean().default(true),
   /** Non-aggressive polling; one cycle evaluates at most one send. */
   schedulerPollSeconds: z.number().int().min(30).max(3600).default(60),

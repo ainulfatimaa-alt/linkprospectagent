@@ -11,6 +11,9 @@ import { Approvals } from './pages/Approvals';
 import { PersonaPage } from './pages/Persona';
 import { Activity } from './pages/Activity';
 import { SettingsPage } from './pages/Settings';
+import { Campaigns } from './pages/campaigns/Campaigns';
+import { NewCampaign } from './pages/campaigns/NewCampaign';
+import { CampaignDetail } from './pages/campaigns/CampaignDetail';
 
 /** HashRouter works from file:// in packaged builds without server rewrites. */
 export function App(): JSX.Element {
@@ -19,6 +22,9 @@ export function App(): JSX.Element {
       <Routes>
         <Route element={<AppLayout />}>
           <Route path="/" element={<Dashboard />} />
+          <Route path="/campaigns" element={<Campaigns />} />
+          <Route path="/campaigns/new" element={<NewCampaign />} />
+          <Route path="/campaigns/:id" element={<CampaignDetail />} />
           <Route path="/linkedin/conversations" element={<Conversations />} />
           <Route path="/linkedin/connections" element={<ExistingConnections />} />
           <Route path="/linkedin/content" element={<Content />} />
