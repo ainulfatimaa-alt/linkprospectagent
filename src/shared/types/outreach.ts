@@ -5,6 +5,8 @@ import type { ProspectRecord } from './prospect';
 /** Persisted send state of an outbound message row. `sent` == CONFIRMED. */
 export type MessageSendStatus =
   | 'draft'
+  /** Withdrawn by validation or an operator before ever entering the send path. Kept for audit; never sendable. */
+  | 'rejected'
   | 'superseded'
   | 'sending'
   | 'sent'
@@ -106,6 +108,11 @@ export type SendTrigger = 'manual' | 'scheduler';
 
 /** Metadata about how a draft was generated (never includes the prompt's secrets). */
 export interface DraftGenerationMeta {
+  /** Stage-0 grounding recorded with the draft (model-reported facts/inferences, verified connection date). */
+  prospectFactsUsed?: string[];
+  inferredClaims?: string[];
+  connectedOn?: string | null;
+  durationClaimAllowed?: boolean;
   model: string | null;
   latencyMs: number | null;
   promptTokens: number | null;

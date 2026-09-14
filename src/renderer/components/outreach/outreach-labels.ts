@@ -16,6 +16,7 @@ export const PROSPECT_STATUS_LABEL: Record<ProspectStatus, string> = {
 
 export const SEND_STATUS_LABEL: Record<MessageSendStatus, string> = {
   draft: 'Draft',
+  rejected: 'Rejected',
   superseded: 'Superseded',
   sending: 'Sending…',
   sent: 'Sent (confirmed)',

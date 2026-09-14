@@ -136,13 +136,15 @@ export class FakeGroq {
   queue: (string | FirstMessageDraft | Record<string, unknown> | { status: number; body: string })[] = [];
   calls: { body: unknown }[] = [];
 
-  /** A sensible default draft for the prospect used in most tests. */
+  /** A sensible default stage-0 (conversation-first) draft for the prospect used in most tests. */
   static goodDraft(overrides: Partial<FirstMessageDraft> = {}): FirstMessageDraft {
     return {
-      message: 'Hi Jane, I work with founders in Dubai on outbound systems. Your role at Acme Fintech caught my eye - would you be open to comparing notes on how you approach lead qualification?',
+      message: 'Hi Jane, we are connected here but never really had a chance to chat. How are things going on your side these days?',
       openerStyle: 'question',
       approach: 'INDIRECT',
-      reasoningSummary: 'Led with the prospect role and company because those are the only known facts.',
+      reasoningSummary: 'Neutral connection acknowledgement (no verified duration) and one open question; no facts beyond the first name were needed.',
+      prospectFactsUsed: ['firstName'],
+      inferredClaims: [],
       ...overrides
     };
   }

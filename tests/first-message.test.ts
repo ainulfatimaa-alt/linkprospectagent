@@ -27,25 +27,29 @@ const prospect: ProspectRecord = {
 
 describe('FirstMessageDraftSchema (Groq contract)', () => {
   it('accepts the documented shape and normalises enums', () => {
-    const d = FirstMessageDraftSchema.parse({ message: 'x', openerStyle: ' Direct Value ', approach: 'indirect', reasoningSummary: 'why' });
+    const d = FirstMessageDraftSchema.parse({ message: 'x', openerStyle: ' Direct Value ', approach: 'indirect', reasoningSummary: 'why', prospectFactsUsed: ['firstName'], inferredClaims: [] });
     expect(d.openerStyle).toBe('direct-value');
     expect(d.approach).toBe('INDIRECT');
+    expect(d.prospectFactsUsed).toEqual(['firstName']);
+    expect(d.inferredClaims).toEqual([]);
   });
 
-  it('rejects missing keys, unknown keys, bad enums and hidden reasoning fields', () => {
+  it('rejects missing keys (including the grounding arrays), unknown keys, bad enums and hidden reasoning fields', () => {
+    const base = { openerStyle: 'question', approach: 'DIRECT', reasoningSummary: 'y', prospectFactsUsed: [], inferredClaims: [] };
     expect(FirstMessageDraftSchema.safeParse({ message: 'x' }).success).toBe(false);
-    expect(FirstMessageDraftSchema.safeParse({ message: 'x', openerStyle: 'question', approach: 'MAYBE', reasoningSummary: 'y' }).success).toBe(false);
-    expect(FirstMessageDraftSchema.safeParse({ message: 'x', openerStyle: 'question', approach: 'DIRECT', reasoningSummary: 'y', chainOfThought: '...' }).success).toBe(false);
-    expect(FirstMessageDraftSchema.safeParse({ message: '', openerStyle: 'question', approach: 'DIRECT', reasoningSummary: 'y' }).success).toBe(false);
+    expect(FirstMessageDraftSchema.safeParse({ message: 'x', openerStyle: 'question', approach: 'DIRECT', reasoningSummary: 'y' }).success).toBe(false); // no grounding arrays
+    expect(FirstMessageDraftSchema.safeParse({ message: 'x', ...base, approach: 'MAYBE' }).success).toBe(false);
+    expect(FirstMessageDraftSchema.safeParse({ message: 'x', ...base, chainOfThought: '...' }).success).toBe(false);
+    expect(FirstMessageDraftSchema.safeParse({ message: '', ...base }).success).toBe(false);
   });
 });
 
 describe('validateFirstMessage rules', () => {
   const persona = { ...DEFAULT_PERSONA, senderName: 'Sam Seller' };
-  const good = 'Hi Jane, I work with growth teams at fintechs in Dubai on outbound systems. Given your role at Acme Fintech, would you be open to a short exchange on lead qualification?';
+  const good = 'Hi Jane, we are connected here but never really had a chance to chat. How are things going on your side these days?';
 
   it('accepts a conservative, fact-based message', () => {
-    expect(validateFirstMessage(good, prospect, persona, RULES)).toEqual({ ok: true, problems: [] });
+    expect(validateFirstMessage(good, prospect, persona, RULES)).toEqual({ ok: true, problems: [], codes: [] });
   });
 
   const cases: [string, string, RegExp][] = [
@@ -109,7 +113,10 @@ describe('FirstMessageService (Groq drafting, persistence, versioning)', () => {
     expect(m.messageText).toBe(FakeGroq.goodDraft().message);
     expect(m.openerStyle).toBe('question');
     expect(m.approach).toBe('INDIRECT');
-    expect(m.reasoningSummary).toMatch(/only known facts/);
+    expect(m.reasoningSummary).toMatch(/first name/);
+    expect(m.generation?.prospectFactsUsed).toEqual(['firstName']);
+    expect(m.generation?.inferredClaims).toEqual([]);
+    expect(m.generation?.connectedOn).toBeNull(); // CSV prospect: no connection record
     expect(m.sendFingerprint).toBe(computeSendFingerprint({ prospectId: p.id, normalizedProfileUrl: p.linkedinProfileUrl, stage: 0, messageText: m.messageText }));
     expect(m.generation?.model).toBe('fake-model');
     expect(m.generation?.attempts).toBe(1);
@@ -124,12 +131,15 @@ describe('FirstMessageService (Groq drafting, persistence, versioning)', () => {
     expect(sent).toContain('Sam Seller');
     expect(sent).not.toContain('gsk_test_key');
     expect(sent).toMatch(/never invent/i);
+    // Stage 0 is conversation-first: the company/offer/CTA side of the persona is withheld from the prompt.
+    expect(sent).not.toContain('Outbound Co');
+    expect(sent).toMatch(/NOT to sell anything/);
   });
 
   it('regeneration supersedes the previous draft and keeps the full history', async () => {
     const p = h.ctx.prospects.create(JANE);
     const v1 = await h.ctx.firstMessages.draft(p.id);
-    h.groq.queue.push(FakeGroq.goodDraft({ message: 'Hi Jane, different angle here: I help fintech growth teams in Dubai tighten outbound qualification. Open to comparing notes on what has worked at Acme Fintech?', openerStyle: 'insight', approach: 'DIRECT' }));
+    h.groq.queue.push(FakeGroq.goodDraft({ message: 'Hi Jane, we are connected on here but have not properly spoken before. Hope things are going well with you?', openerStyle: 'compliment', approach: 'DIRECT' }));
     const v2 = await h.ctx.firstMessages.draft(p.id);
     expect(v2.version).toBe(2);
     expect(v2.sendFingerprint).not.toBe(v1.sendFingerprint);
@@ -206,7 +216,7 @@ describe('FirstMessageService (Groq drafting, persistence, versioning)', () => {
   });
 
   it('honours configurable length and paragraph limits from settings', async () => {
-    h.ctx.settings.update({ firstMessageMaxChars: 120, firstMessageMinChars: 20 });
+    h.ctx.settings.update({ firstMessageMaxChars: 100, firstMessageMinChars: 20 });
     const p = h.ctx.prospects.create(JANE);
     const long = FakeGroq.goodDraft();
     h.groq.queue.push(long, long);

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { IPC } from '../../shared/constants/ipc-channels';
-import { DraftRequestSchema, SendNowRequestSchema, UncertainResolutionSchema } from '../../shared/schemas/outreach.schema';
+import { DraftRequestSchema, RejectDraftRequestSchema, SendNowRequestSchema, UncertainResolutionSchema } from '../../shared/schemas/outreach.schema';
 import type { AppContext } from '../../core/app-context';
 import type { ProspectDetail } from '../../shared/types/outreach';
 import { handleIpc } from './ipc-handler';
@@ -25,6 +25,7 @@ export function registerOutreachIpc(ctx: AppContext): void {
   handleIpc(ctx, IPC.outreach.regenerate, DraftRequestSchema, ({ prospectId }) => ctx.firstMessages.draft(prospectId, { trigger: 'manual' }));
   handleIpc(ctx, IPC.outreach.sendNow, SendNowRequestSchema, ({ prospectId }) => ctx.sending.sendFirstMessage(prospectId, 'manual'));
   handleIpc(ctx, IPC.outreach.resolveUncertain, UncertainResolutionSchema, ({ messageId, resolution }) => ctx.sending.resolveUncertain(messageId, resolution));
+  handleIpc(ctx, IPC.outreach.rejectDraft, RejectDraftRequestSchema, ({ prospectId, reasonCode, note }) => ctx.firstMessages.rejectCurrentDraft(prospectId, reasonCode, note));
 }
 
 export function registerSchedulerIpc(ctx: AppContext): void {

@@ -5,6 +5,13 @@ export interface Migration {
   version: number;
   name: string;
   up: (db: BetterSqlite3.Database) => void;
+  /**
+   * Run with foreign_keys=OFF (the documented SQLite procedure for
+   * rebuilding a table): DROP TABLE then performs no implicit FK actions on
+   * referencing rows. A foreign_key_check runs afterwards and the migration
+   * fails if anything dangles.
+   */
+  rebuildsTable?: boolean;
 }
 
 export interface MigrationResult {
@@ -45,7 +52,19 @@ export function runMigrations(db: BetterSqlite3.Database, migrations: Migration[
       migration.up(db);
       insert.run(migration.version, migration.name);
     });
-    tx();
+    if (migration.rebuildsTable) {
+      // PRAGMA foreign_keys is a no-op inside a transaction, so toggle it around the whole migration.
+      db.pragma('foreign_keys = OFF');
+      try {
+        tx();
+        const dangling = db.pragma('foreign_key_check') as unknown[];
+        if (dangling.length > 0) throw new Error(`Migration ${migration.version} left ${dangling.length} dangling foreign key reference(s).`);
+      } finally {
+        db.pragma('foreign_keys = ON');
+      }
+    } else {
+      tx();
+    }
     applied.push(migration);
   }
 

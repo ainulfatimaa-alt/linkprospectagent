@@ -51,7 +51,8 @@ const api: LinkProspectApi = {
     draft: (prospectId) => ipcRenderer.invoke(IPC.outreach.draft, { prospectId }),
     regenerate: (prospectId) => ipcRenderer.invoke(IPC.outreach.regenerate, { prospectId }),
     sendNow: (prospectId) => ipcRenderer.invoke(IPC.outreach.sendNow, { prospectId }),
-    resolveUncertain: (input) => ipcRenderer.invoke(IPC.outreach.resolveUncertain, input)
+    resolveUncertain: (input) => ipcRenderer.invoke(IPC.outreach.resolveUncertain, input),
+    rejectDraft: (input) => ipcRenderer.invoke(IPC.outreach.rejectDraft, input)
   },
   scheduler: {
     getStatus: () => ipcRenderer.invoke(IPC.scheduler.getStatus),

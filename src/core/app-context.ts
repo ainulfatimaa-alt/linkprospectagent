@@ -127,9 +127,11 @@ export class AppContext {
 
     // Phase 3: prospects -> drafting -> guarded send -> scheduler. One lock, one send path.
     this.prospects = new ProspectService(this.prospectRepo, this.activity);
+    this.connectionRepo = new ConnectionRepository(db);
     this.firstMessages = new FirstMessageService({
       prospects: this.prospects,
       prospectRepo: this.prospectRepo,
+      connections: this.connectionRepo,
       messages: this.messageRepo,
       conversations: this.conversationRepo,
       persona: this.persona,
@@ -139,7 +141,6 @@ export class AppContext {
       now
     });
     // Phase 3.5: existing connections, follow-ups. One browser lock is shared by sends and sync batches.
-    this.connectionRepo = new ConnectionRepository(db);
     this.syncStateRepo = new SyncStateRepository(db);
     this.followUpRepo = new FollowUpRepository(db);
     this.followUps = new FollowUpService({

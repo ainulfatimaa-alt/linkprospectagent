@@ -370,6 +370,18 @@ export class MessageRepository {
       .run({ id, ...input });
   }
 
+  /**
+   * Withdraw a draft that never entered the send path. The row is kept
+   * (audit) with the reason in error_code/error_summary; a rejected row is
+   * never sendable and is never superseded back into a draft.
+   */
+  rejectDraft(id: number, code: string, summary: string): boolean {
+    const result = this.db
+      .prepare(`UPDATE linkedin_messages SET send_status = 'rejected', error_code = @code, error_summary = @summary, ${TOUCH} WHERE id = @id AND send_status IN ('draft','failed')`)
+      .run({ id, code, summary: summary.slice(0, 500) });
+    return result.changes === 1;
+  }
+
   markFailed(id: number, code: string, summary: string): void {
     this.db
       .prepare(`UPDATE linkedin_messages SET send_status = 'failed', error_code = @code, error_summary = @summary, ${TOUCH} WHERE id = @id`)

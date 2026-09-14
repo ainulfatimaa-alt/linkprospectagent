@@ -10,6 +10,7 @@ import type { LinkedInSessionStatus } from './linkedin';
 import type { CsvImportInput, ProspectCreateInput, ProspectListQuery, ProspectUpdate } from '../schemas/prospect.schema';
 import type { CsvImportSummary, ProspectListResult, ProspectRecord } from './prospect';
 import type { FirstMessageSendResult, MessageRecord, ProspectDetail, SchedulerStatus, UncertainResolutionInput } from './outreach';
+import type { RejectDraftRequest } from '../schemas/outreach.schema';
 import type {
   ConnectionListResult,
   ConnectionNextAction,
@@ -82,6 +83,8 @@ export interface LinkProspectApi {
     regenerate(prospectId: number): Promise<IpcResult<MessageRecord>>;
     sendNow(prospectId: number): Promise<IpcResult<FirstMessageSendResult>>;
     resolveUncertain(input: UncertainResolutionInput): Promise<IpcResult<MessageRecord>>;
+    /** Withdraw the current draft (kept for audit, never sendable). */
+    rejectDraft(input: RejectDraftRequest): Promise<IpcResult<MessageRecord>>;
   };
   scheduler: {
     getStatus(): Promise<IpcResult<SchedulerStatus>>;

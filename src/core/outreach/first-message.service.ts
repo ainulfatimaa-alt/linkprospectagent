@@ -6,6 +6,7 @@ import type { ProspectService } from '../prospects/prospect.service';
 import type { MessageRepository } from '../database/repositories/message.repository';
 import type { ConversationRepository } from '../database/repositories/conversation.repository';
 import type { ProspectRepository } from '../database/repositories/prospect.repository';
+import type { ConnectionRepository } from '../database/repositories/connection.repository';
 import { FirstMessageDraftSchema, type FirstMessageDraft } from '../../shared/schemas/outreach.schema';
 import type { MessageRecord } from '../../shared/types/outreach';
 import type { ProspectRecord } from '../../shared/types/prospect';
@@ -13,10 +14,11 @@ import { AppError, ConfigurationError, GroqError, describeError } from '../error
 import { OUTREACH_ACTIONS } from '../../shared/constants/app';
 import { FIRST_MESSAGE_SYSTEM, buildFirstMessagePrompt } from '../groq/prompts/first-message';
 import { validateFirstMessage, type FirstMessageRules } from './first-message.validation';
+import { buildFirstMessageGrounding, type FirstMessageGrounding } from './first-message.grounding';
 import { computeSendFingerprint } from './send-fingerprint';
 
 export class DraftRejectedError extends AppError {
-  constructor(problems: string[]) {
+  constructor(problems: string[], public readonly codes: string[] = []) {
     super('DRAFT_REJECTED', 'The generated message did not pass validation and was not saved.', { details: problems });
     this.name = 'DraftRejectedError';
   }
@@ -35,6 +37,8 @@ const MAX_ATTEMPTS = 2;
 export interface FirstMessageServiceDeps {
   prospects: ProspectService;
   prospectRepo: ProspectRepository;
+  /** Source of the verified "Connected on" date used to ground stage-0 wording. */
+  connections: ConnectionRepository;
   messages: MessageRepository;
   conversations: ConversationRepository;
   persona: PersonaService;
@@ -68,6 +72,34 @@ export class FirstMessageService {
     };
   }
 
+  /** Verified stage-0 grounding for a prospect: facts on record plus the connection date and whether duration wording is supportable. */
+  grounding(prospect: ProspectRecord): FirstMessageGrounding {
+    const connection = prospect.connectionId ? this.deps.connections.get(prospect.connectionId) : this.deps.connections.getByProspect(prospect.id);
+    return buildFirstMessageGrounding(prospect, connection?.connectedOn ?? null, this.now());
+  }
+
+  /**
+   * Withdraw the current draft (status draft/failed) without deleting it.
+   * Goes through the repository state machine: a rejected row can never be
+   * sent, superseded or resent. The prospect returns to "new" so a fresh
+   * draft can be generated deliberately.
+   */
+  rejectCurrentDraft(prospectId: number, reasonCode: string, note: string): MessageRecord {
+    const prospect = this.deps.prospects.get(prospectId);
+    const current = this.deps.messages.currentFirstMessage(prospectId);
+    if (!current) throw new DraftNotAllowedError('There is no current draft to reject.');
+    if (current.status !== 'draft' && current.status !== 'failed') throw new DraftNotAllowedError(`Only draft/failed messages can be rejected; the current message is ${current.status}.`);
+    if (!this.deps.messages.rejectDraft(current.id, reasonCode, note)) throw new DraftNotAllowedError('The draft changed state before it could be rejected.');
+    if (prospect.status === 'queued') this.deps.prospectRepo.setStatus(prospect.id, 'new');
+    this.deps.prospectRepo.recordAction(prospect.id, OUTREACH_ACTIONS.FIRST_MESSAGE_DRAFT_REJECTED, this.now().toISOString());
+    this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.FIRST_MESSAGE_DRAFT_REJECTED, `Draft v${current.version} for ${prospect.fullName || prospect.linkedinProfileUrl} rejected (${reasonCode}): ${note}`, {
+      entityType: 'prospect',
+      entityId: String(prospect.id),
+      metadata: { prospectId: prospect.id, messageId: current.id, version: current.version, reasonCode, previousStatus: current.status }
+    });
+    return this.deps.messages.get(current.id) as MessageRecord;
+  }
+
   /** True when a (re)generation is allowed: nothing for this prospect has entered the send path. */
   canDraft(prospectId: number): { ok: boolean; reason: string | null } {
     const m = this.deps.messages;
@@ -96,16 +128,18 @@ export class FirstMessageService {
 
     const persona = this.deps.persona.getPersona();
     const rules = this.rules();
+    const grounding = this.grounding(prospect);
     const previous = this.deps.messages.currentFirstMessage(prospectId);
     const isRegeneration = previous !== null;
 
     let problems: string[] = [];
+    let rejectionCodes: string[] = [];
     let attempts = 0;
     let generated: { draft: FirstMessageDraft; model: string; latencyMs: number; promptTokens: number | null; completionTokens: number | null } | null = null;
 
     while (attempts < MAX_ATTEMPTS && !generated) {
       attempts++;
-      const prompt = buildFirstMessagePrompt({ prospect, persona, rules, previousProblems: attempts > 1 ? problems : undefined });
+      const prompt = buildFirstMessagePrompt({ prospect, persona, rules, grounding, previousProblems: attempts > 1 ? problems : undefined });
       let result: Awaited<ReturnType<GroqService['generateStructured']>>;
       try {
         result = await this.deps.groq.generateStructured(FirstMessageDraftSchema, prompt, {
@@ -119,7 +153,11 @@ export class FirstMessageService {
         throw err instanceof AppError ? err : new GroqError('The AI request failed.', { cause: err });
       }
       const draftData = result.data as FirstMessageDraft;
-      const validation = validateFirstMessage(draftData.message, prospect, persona, rules);
+      // Stage 0: conversation-first rules + cross-check of the model's own fact/inference report against the grounding.
+      const validation = validateFirstMessage(draftData.message, prospect, persona, rules, {
+        grounding,
+        claims: { prospectFactsUsed: draftData.prospectFactsUsed, inferredClaims: draftData.inferredClaims }
+      });
       if (validation.ok) {
         generated = {
           draft: draftData,
@@ -130,10 +168,11 @@ export class FirstMessageService {
         };
       } else {
         problems = validation.problems;
-        this.logRejected(prospect, validation.problems.join(' '), attempts);
+        rejectionCodes = validation.codes;
+        this.logRejected(prospect, validation.problems.join(' '), attempts, validation.codes);
       }
     }
-    if (!generated) throw new DraftRejectedError(problems);
+    if (!generated) throw new DraftRejectedError(problems, rejectionCodes);
 
     const conversation = this.deps.conversations.ensureForProspect(prospect.id);
     const messageText = generated.draft.message.replace(/\r\n?/g, '\n').trim();
@@ -151,7 +190,11 @@ export class FirstMessageService {
         promptTokens: generated.promptTokens,
         completionTokens: generated.completionTokens,
         attempts,
-        generatedAt: this.now().toISOString()
+        generatedAt: this.now().toISOString(),
+        prospectFactsUsed: generated.draft.prospectFactsUsed,
+        inferredClaims: generated.draft.inferredClaims,
+        connectedOn: grounding.connectedOn,
+        durationClaimAllowed: grounding.durationClaimAllowed
       },
       sendFingerprint: computeSendFingerprint({ prospectId: prospect.id, normalizedProfileUrl: prospect.linkedinProfileUrl, stage: 0, messageText }),
       generatedByAi: true
@@ -177,11 +220,11 @@ export class FirstMessageService {
     return record;
   }
 
-  private logRejected(prospect: ProspectRecord, reason: string, attempt: number): void {
+  private logRejected(prospect: ProspectRecord, reason: string, attempt: number, codes: string[] = []): void {
     this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.FIRST_MESSAGE_DRAFT_REJECTED, `Draft attempt ${attempt} for ${prospect.fullName || prospect.linkedinProfileUrl} rejected: ${reason}`, {
       entityType: 'prospect',
       entityId: String(prospect.id),
-      metadata: { prospectId: prospect.id, attempt }
+      metadata: { prospectId: prospect.id, attempt, codes }
     });
   }
 }

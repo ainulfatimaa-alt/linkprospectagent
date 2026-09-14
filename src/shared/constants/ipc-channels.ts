@@ -45,7 +45,8 @@ export const IPC = {
     draft: 'outreach:draft',
     regenerate: 'outreach:regenerate',
     sendNow: 'outreach:sendNow',
-    resolveUncertain: 'outreach:resolveUncertain'
+    resolveUncertain: 'outreach:resolveUncertain',
+    rejectDraft: 'outreach:rejectDraft'
   },
   scheduler: {
     getStatus: 'scheduler:getStatus',

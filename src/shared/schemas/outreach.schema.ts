@@ -15,13 +15,19 @@ export const FirstMessageDraftSchema = z
       OpenerStyleSchema
     ),
     approach: z.preprocess((v) => (typeof v === 'string' ? v.trim().toUpperCase() : v), z.enum(['DIRECT', 'INDIRECT'])),
-    reasoningSummary: z.string().trim().min(1).max(600)
+    reasoningSummary: z.string().trim().min(1).max(600),
+    /** Fact keys the model says it relied on; cross-checked against the supplied grounding. */
+    prospectFactsUsed: z.array(z.string().trim().max(60)).max(20),
+    /** Statements the model admits are not directly supported. Must be empty for a valid stage-0 draft. */
+    inferredClaims: z.array(z.string().trim().max(300)).max(20)
   })
   .strict();
 export type FirstMessageDraft = z.infer<typeof FirstMessageDraftSchema>;
 
 export const DraftRequestSchema = z.object({ prospectId: z.number().int().positive() }).strict();
 export const SendNowRequestSchema = z.object({ prospectId: z.number().int().positive() }).strict();
+export const RejectDraftRequestSchema = z.object({ prospectId: z.number().int().positive(), reasonCode: z.string().trim().min(1).max(60).regex(/^[A-Z0-9_]+$/), note: z.string().trim().min(1).max(500) }).strict();
+export type RejectDraftRequest = z.infer<typeof RejectDraftRequestSchema>;
 export const ConnectionListQuerySchema = z
   .object({
     limit: z.number().int().min(1).max(1000).default(200),
