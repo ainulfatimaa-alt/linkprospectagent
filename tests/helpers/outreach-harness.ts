@@ -112,7 +112,7 @@ export class FakeLinkedInProvider implements LinkedInProvider {
     const failure = this.historyFailures[slug];
     if (failure) return { ok: false, code: failure, accountState: this.state, message: `fake ${failure}` };
     const messages = this.histories[slug] ?? [];
-    return { ok: true, found: messages.length > 0, threadUrl: messages.length ? `https://www.linkedin.com/messaging/thread/${slug}/` : null, participantName: target.expectedFullName, messages, accountState: this.state };
+    return { ok: true, found: messages.length > 0, threadUrl: messages.length ? `https://www.linkedin.com/messaging/thread/${slug}/` : null, participantName: target.expectedFullName, messages, displayTimeZone: 'Asia/Dubai', accountState: this.state };
   }
   async getNewReplies(): Promise<never> {
     throw new PhaseNotAvailableError('x', 'Phase 4');

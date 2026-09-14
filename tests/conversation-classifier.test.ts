@@ -92,21 +92,69 @@ describe('conversation classifier', () => {
   });
 });
 
-describe('LinkedIn thread date parsing (never guesses)', () => {
-  const now = new Date('2026-09-14T10:00:00.000Z');
-  it('parses today / yesterday / month-day / month-day-year with times', () => {
-    expect(parseLinkedInThreadDate('Today', '10:32 AM', now)).toBe('2026-09-14T10:32:00.000Z');
-    expect(parseLinkedInThreadDate('Yesterday', '3:05 PM', now)).toBe('2026-09-13T15:05:00.000Z');
-    expect(parseLinkedInThreadDate('Jul 12', '9:00 AM', now)).toBe('2026-07-12T09:00:00.000Z');
-    expect(parseLinkedInThreadDate('Mar 3, 2025', null, now)).toBe('2025-03-03T12:00:00.000Z');
-    expect(parseLinkedInThreadDate('Dec 20', null, now)).toBe('2025-12-20T12:00:00.000Z'); // future month/day -> last year
+describe('LinkedIn thread date parsing (displayed wall-clock text interpreted in the browser timezone; never guesses)', () => {
+  const now = new Date('2026-09-14T10:00:00.000Z'); // 14:00 in Dubai, 15:00 in Karachi
+  const DUBAI = 'Asia/Dubai';
+  const KARACHI = 'Asia/Karachi';
+
+  it('converts Asia/Dubai (UTC+4) wall-clock readings to UTC', () => {
+    expect(parseLinkedInThreadDate('Today', '10:32 AM', now, DUBAI)).toBe('2026-09-14T06:32:00.000Z');
+    expect(parseLinkedInThreadDate('Yesterday', '3:05 PM', now, DUBAI)).toBe('2026-09-13T11:05:00.000Z');
+    expect(parseLinkedInThreadDate('Jul 12', '9:00 AM', now, DUBAI)).toBe('2026-07-12T05:00:00.000Z');
+    expect(parseLinkedInThreadDate('Mar 3, 2025', null, now, DUBAI)).toBe('2025-03-03T08:00:00.000Z'); // no time -> local noon
   });
-  it('returns null for anything it does not understand', () => {
-    expect(parseLinkedInThreadDate('Monday', '10:00 AM', now)).toBeNull();
-    expect(parseLinkedInThreadDate('last week', null, now)).toBeNull();
-    expect(parseLinkedInThreadDate(null, null, now)).toBeNull();
-    expect(parseLinkedInThreadDate('Today', 'noon-ish', now)).toBeNull();
+
+  it('converts Asia/Karachi (UTC+5) wall-clock readings to UTC', () => {
+    expect(parseLinkedInThreadDate('Today', '10:32 AM', now, KARACHI)).toBe('2026-09-14T05:32:00.000Z');
+    expect(parseLinkedInThreadDate('AUG 11', '1:46 AM', now, KARACHI)).toBe('2026-08-10T20:46:00.000Z');
   });
+
+  it('converts live-style uppercase headings (no year, no datetime) in Asia/Dubai', () => {
+    expect(parseLinkedInThreadDate('AUG 11', '1:46 AM', now, DUBAI)).toBe('2026-08-10T21:46:00.000Z');
+    expect(parseLinkedInThreadDate('SEP 6', '10:45 PM', now, DUBAI)).toBe('2026-09-06T18:45:00.000Z');
+  });
+
+  it('handles AM/PM edge cases (12 AM = midnight, 12 PM = noon, 24h text)', () => {
+    expect(parseLinkedInThreadDate('Today', '12:00 AM', now, DUBAI)).toBe('2026-09-13T20:00:00.000Z');
+    expect(parseLinkedInThreadDate('Today', '12:30 PM', now, DUBAI)).toBe('2026-09-14T08:30:00.000Z');
+    expect(parseLinkedInThreadDate('Today', '11:59 PM', now, DUBAI)).toBe('2026-09-14T19:59:00.000Z');
+    expect(parseLinkedInThreadDate('Today', '23:15', now, DUBAI)).toBe('2026-09-14T19:15:00.000Z');
+    expect(parseLinkedInThreadDate('Today', '25:00', now, DUBAI)).toBeNull();
+  });
+
+  it('rolls a month/day without a year to the previous year when it lies in the future, judged in the display timezone', () => {
+    // 2027-01-01T01:00Z is still 31 Dec 2026 in America/Los_Angeles but already 1 Jan 2027 in Dubai.
+    const newYear = new Date('2027-01-01T01:00:00.000Z');
+    expect(parseLinkedInThreadDate('Dec 31', '11:30 PM', newYear, DUBAI)).toBe('2026-12-31T19:30:00.000Z'); // last year
+    expect(parseLinkedInThreadDate('Jan 1', '12:10 AM', newYear, DUBAI)).toBe('2026-12-31T20:10:00.000Z'); // today (2027) in Dubai
+    expect(parseLinkedInThreadDate('Jan 1', '12:10 AM', newYear, 'America/Los_Angeles')).toBe('2026-01-01T08:10:00.000Z'); // still 2026 there -> Jan 1 2026
+    expect(parseLinkedInThreadDate('Dec 20', null, now, DUBAI)).toBe('2025-12-20T08:00:00.000Z');
+    expect(parseLinkedInThreadDate('Sep 14', '9:00 AM', now, DUBAI)).toBe('2026-09-14T05:00:00.000Z'); // today itself is not "future"
+    // Date-boundary case: 20:30Z on 13 Sep is already 14 Sep in Dubai, so "Sep 14" is today there, not next year.
+    expect(parseLinkedInThreadDate('Sep 14', '12:15 AM', new Date('2026-09-13T20:30:00.000Z'), DUBAI)).toBe('2026-09-13T20:15:00.000Z');
+  });
+
+  it('never assumes UTC: without a confidently known display timezone the instant is null (timing uncertain)', () => {
+    expect(parseLinkedInThreadDate('AUG 11', '1:46 AM', now, null)).toBeNull();
+    expect(parseLinkedInThreadDate('AUG 11', '1:46 AM', now, '')).toBeNull();
+    expect(parseLinkedInThreadDate('AUG 11', '1:46 AM', now, 'Mars/Olympus_Mons')).toBeNull();
+  });
+
+  it('returns null for malformed or ambiguous text', () => {
+    expect(parseLinkedInThreadDate('Monday', '10:00 AM', now, DUBAI)).toBeNull();
+    expect(parseLinkedInThreadDate('last week', null, now, DUBAI)).toBeNull();
+    expect(parseLinkedInThreadDate(null, null, now, DUBAI)).toBeNull();
+    expect(parseLinkedInThreadDate('Today', 'noon-ish', now, DUBAI)).toBeNull();
+    expect(parseLinkedInThreadDate('Feb 30', '9:00 AM', now, DUBAI)).toBeNull();
+    expect(parseLinkedInThreadDate('Feb 29', '9:00 AM', now, DUBAI)).toBeNull(); // 2026 is not a leap year
+    expect(parseLinkedInThreadDate('13/09/2026', '9:00 AM', now, DUBAI)).toBeNull();
+  });
+
+  it('a zone with DST (Europe/London) converts with the offset in force on that date', () => {
+    expect(parseLinkedInThreadDate('Jul 12', '9:00 AM', now, 'Europe/London')).toBe('2026-07-12T08:00:00.000Z'); // BST
+    expect(parseLinkedInThreadDate('Jan 12', '9:00 AM', now, 'Europe/London')).toBe('2026-01-12T09:00:00.000Z'); // GMT
+  });
+
   it('companyFromHeadline extracts only an explicit "at X"', () => {
     expect(companyFromHeadline('Head of Growth at Acme Fintech | Speaker')).toBe('Acme Fintech');
     expect(companyFromHeadline('Founder @ BuildCo')).toBe('BuildCo');

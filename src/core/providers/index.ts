@@ -60,6 +60,8 @@ export interface LinkedInConnectionRecord {
   profileUrl: string;
   fullName: string;
   headline: string | null;
+  /** YYYY-MM-DD from "Connected on ...", when LinkedIn shows it and it parses; metadata only. */
+  connectedOn?: string | null;
 }
 
 export interface LinkedInConnectionsCursor {
@@ -74,16 +76,31 @@ export type LinkedInConnectionsPage =
   | { ok: true; items: LinkedInConnectionRecord[]; nextCursor: LinkedInConnectionsCursor | null; accountState: LinkedInAccountState }
   | { ok: false; code: SendBlockReason | SendFailureCode; accountState: LinkedInAccountState; message: string };
 
-/** One message as read from a LinkedIn thread. */
+/**
+ * Where a thread message's `sentAt` came from. LinkedIn shows wall-clock text
+ * in the browser's timezone; the raw text, that timezone and the derived UTC
+ * instant are kept apart so a timing question can always be traced back.
+ */
+export interface LinkedInThreadTiming {
+  rawDateText: string | null;
+  rawTimeText: string | null;
+  rawDatetime: string | null;
+  /** IANA timezone the browser rendered the thread in; null when unknown (then sentAt is null too unless a datetime attribute existed). */
+  displayTimeZone: string | null;
+  source: 'datetime' | 'display' | 'none';
+}
+
+/** One message as read from a LinkedIn thread. `sentAt` is always a UTC instant (ISO) or null = timing uncertain. */
 export interface LinkedInThreadMessage {
   direction: 'inbound' | 'outbound' | null;
   text: string;
   sentAt: string | null;
+  timing?: LinkedInThreadTiming;
 }
 
 /** Result of reading the thread with one connection. `found=false` with ok=true means an empty/no thread. Never throws. */
 export type LinkedInConversationHistory =
-  | { ok: true; found: boolean; threadUrl: string | null; participantName: string | null; messages: LinkedInThreadMessage[]; accountState: LinkedInAccountState }
+  | { ok: true; found: boolean; threadUrl: string | null; participantName: string | null; messages: LinkedInThreadMessage[]; displayTimeZone: string | null; accountState: LinkedInAccountState }
   | { ok: false; code: SendBlockReason | SendFailureCode; accountState: LinkedInAccountState; message: string };
 
 export interface LinkedInInboundMessage {

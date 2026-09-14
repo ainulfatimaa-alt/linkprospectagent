@@ -27,6 +27,7 @@ interface ConnectionRow {
   next_action: string;
   do_not_contact: number;
   do_not_contact_reason: string | null;
+  connected_on: string | null;
   last_synced_at: string | null;
   history_synced_at: string | null;
   created_at: string;
@@ -54,6 +55,7 @@ function rowToRecord(row: ConnectionRow): ConnectionRecord {
     nextAction: row.next_action as ConnectionNextAction,
     doNotContact: row.do_not_contact === 1,
     doNotContactReason: row.do_not_contact_reason,
+    connectedOn: row.connected_on,
     lastSyncedAt: row.last_synced_at,
     historySyncedAt: row.history_synced_at,
     createdAt: row.created_at,
@@ -70,6 +72,7 @@ export interface ConnectionUpsert {
   lastName: string;
   headline: string;
   companyName: string;
+  connectedOn?: string | null;
   syncedAt: string;
 }
 
@@ -121,6 +124,7 @@ export class ConnectionRepository {
       last_name: input.lastName,
       headline: input.headline,
       company: input.companyName,
+      connected_on: input.connectedOn ?? null,
       synced_at: input.syncedAt
     };
     if (existing) {
@@ -132,6 +136,7 @@ export class ConnectionRepository {
                last_name = CASE WHEN @last_name <> '' THEN @last_name ELSE last_name END,
                headline = CASE WHEN @headline <> '' THEN @headline ELSE headline END,
                company = CASE WHEN @company <> '' THEN @company ELSE company END,
+               connected_on = COALESCE(@connected_on, connected_on),
                last_synced_at = @synced_at, ${TOUCH}
            WHERE id = @id`
         )
@@ -142,8 +147,8 @@ export class ConnectionRepository {
     }
     const result = this.db
       .prepare(
-        `INSERT INTO linkedin_connections (linkedin_url, full_name, first_name, last_name, headline, company, last_synced_at)
-         VALUES (@url, @full_name, @first_name, @last_name, @headline, @company, @synced_at)`
+        `INSERT INTO linkedin_connections (linkedin_url, full_name, first_name, last_name, headline, company, connected_on, last_synced_at)
+         VALUES (@url, @full_name, @first_name, @last_name, @headline, @company, @connected_on, @synced_at)`
       )
       .run(params);
     const record = this.get(Number(result.lastInsertRowid));

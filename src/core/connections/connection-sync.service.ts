@@ -276,6 +276,7 @@ export class ConnectionSyncService {
         lastName: parts.slice(1).join(' '),
         headline: item.headline ?? '',
         companyName: companyFromHeadline(item.headline),
+        connectedOn: item.connectedOn ?? null,
         syncedAt: nowIso
       });
       // Never duplicate an existing prospect: link by canonical URL.
@@ -373,6 +374,7 @@ export class ConnectionSyncService {
         text: m.text,
         sentAt: m.sentAt,
         sentBusinessDate: m.sentAt ? toBusinessDate(new Date(m.sentAt), s.businessTimezone) : null,
+        timing: m.timing ?? null,
         historyFingerprint: createHash('sha256').update(`${prospect.id}|${m.direction ?? '?'}|${m.sentAt ?? ''}|${m.text.replace(/\s+/g, ' ').trim()}`).digest('hex')
       });
     }
@@ -431,7 +433,7 @@ export class ConnectionSyncService {
     this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONVERSATION_CLASSIFIED, `${connection.fullName || connection.linkedinProfileUrl}: ${classification.state} - ${classification.reason}`, {
       entityType: 'prospect',
       entityId: String(prospect.id),
-      metadata: { connectionId: connection.id, prospectId: prospect.id, state: classification.state, nextAction: classification.nextAction, stage, messageCount: classification.messageCount, timingUncertain: classification.timingUncertain }
+      metadata: { connectionId: connection.id, prospectId: prospect.id, state: classification.state, nextAction: classification.nextAction, stage, messageCount: classification.messageCount, timingUncertain: classification.timingUncertain, displayTimeZone: messages.find((m) => m.timing?.displayTimeZone)?.timing?.displayTimeZone ?? null }
     });
 
     if (classification.state === 'OUTBOUND_NO_REPLY') {

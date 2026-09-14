@@ -163,6 +163,8 @@ export function ExistingConnections(): JSX.Element {
                 <dd>{NEXT_ACTION_LABEL[c.nextAction]}</dd>
                 <dt>Messages</dt>
                 <dd>{c.messageCount} · last inbound {fmtDate(c.lastInboundAt)} · last outbound {fmtDate(c.lastOutboundAt)}</dd>
+                <dt>Connected on</dt>
+                <dd>{c.connectedOn ?? 'unknown'}</dd>
                 <dt>Do not contact</dt>
                 <dd>{c.doNotContact ? `yes${c.doNotContactReason ? ` - ${c.doNotContactReason}` : ''}` : 'no'}</dd>
                 <dt>Prospect</dt>

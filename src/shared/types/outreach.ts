@@ -79,6 +79,8 @@ export type SendFailureCode =
   | 'SEND_CONTROL_UNAVAILABLE'
   | 'SEND_REJECTED'
   | 'MANUAL_NOT_SENT'
+  /** The expected page structure (e.g. the connections list) could not be recognised; markup may have changed. */
+  | 'LIST_UNRECOGNISED'
   | 'INTERNAL_ERROR';
 
 /** Codes for UNCERTAIN outcomes (submission may have happened). */
@@ -137,11 +139,22 @@ export interface MessageRecord {
   sentBusinessDate: string | null;
   submittedAt: string | null;
   sentAt: string | null;
+  /** For imported LinkedIn history: raw LinkedIn date/time text, display timezone and how sentAt was derived. */
+  timing: MessageTiming | null;
   confirmedAt: string | null;
   errorCode: string | null;
   errorMessage: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Provenance of an imported message's `sentAt` (see LinkedInThreadTiming in the provider layer). */
+export interface MessageTiming {
+  rawDateText: string | null;
+  rawTimeText: string | null;
+  rawDatetime: string | null;
+  displayTimeZone: string | null;
+  source: 'datetime' | 'display' | 'none';
 }
 
 /** Everything the prospect detail panel shows. */

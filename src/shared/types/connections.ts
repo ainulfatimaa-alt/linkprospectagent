@@ -52,6 +52,8 @@ export interface ConnectionRecord {
   nextAction: ConnectionNextAction;
   doNotContact: boolean;
   doNotContactReason: string | null;
+  /** YYYY-MM-DD from LinkedIn's "Connected on" label when it could be parsed; metadata only. */
+  connectedOn: string | null;
   lastSyncedAt: string | null;
   historySyncedAt: string | null;
   createdAt: string;

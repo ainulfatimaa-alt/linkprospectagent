@@ -238,6 +238,38 @@ describe('connection sync - conversation classification and routing', () => {
     expect(h.ctx.followUpRepo.list({ limit: 10, offset: 0 }).items.filter((c) => c.prospectId === conn.prospectId)).toHaveLength(1);
   });
 
+  it('persists thread timing provenance (raw LinkedIn text, display timezone, source) next to the corrected UTC instant, and the follow-up window uses that instant', async () => {
+    await syncAll();
+    const conn = h.ctx.connectionRepo.getByUrl('https://www.linkedin.com/in/never')!;
+    // Displayed in Dubai as "Sep 13, 3:00 PM" = 11:00Z; harness NOW is 2026-09-14T08:00Z -> 21 h ago.
+    const msg: LinkedInThreadMessage = {
+      direction: 'outbound',
+      text: 'Hi Nora, quick hello.',
+      sentAt: '2026-09-13T11:00:00.000Z',
+      timing: { rawDateText: 'Sep 13', rawTimeText: '3:00 PM', rawDatetime: null, displayTimeZone: 'Asia/Dubai', source: 'display' }
+    };
+    const c = h.ctx.connectionSync.classifyAndPersist(conn.id, [msg]);
+    expect(c.state).toBe('OUTBOUND_NO_REPLY');
+    expect(c.lastOutboundAt).toBe('2026-09-13T11:00:00.000Z');
+    const stored = h.ctx.messageRepo.listHistory(conn.prospectId!);
+    expect(stored).toHaveLength(1);
+    expect(stored[0].sentAt).toBe('2026-09-13T11:00:00.000Z');
+    expect(stored[0].sentBusinessDate).toBe('2026-09-13'); // business day in Asia/Dubai
+    expect(stored[0].timing).toEqual(msg.timing);
+    // Follow-up eligibility counts from the corrected instant: 21 h < the 72 h minimum -> not yet eligible.
+    const cand = h.ctx.followUpRepo.liveForProspect(conn.prospectId!)!;
+    expect(cand.lastOutboundAt).toBe('2026-09-13T11:00:00.000Z');
+    expect(cand.eligibleAt).toBe('2026-09-16T11:00:00.000Z');
+    // Untimed history rows (unknown display timezone) keep their raw text and carry no instant.
+    const untimed: LinkedInThreadMessage = { direction: 'outbound', text: 'Hi Nora, again.', sentAt: null, timing: { rawDateText: 'Sep 13', rawTimeText: '4:00 PM', rawDatetime: null, displayTimeZone: null, source: 'none' } };
+    const c2 = h.ctx.connectionSync.classifyAndPersist(conn.id, [msg, untimed]);
+    expect(c2.timingUncertain).toBe(true);
+    const rows = h.ctx.messageRepo.listHistory(conn.prospectId!);
+    expect(rows).toHaveLength(2);
+    expect(rows.find((r) => r.messageText === untimed.text)!.timing).toEqual(untimed.timing);
+    expect(rows.find((r) => r.messageText === untimed.text)!.sentAt).toBeNull();
+  });
+
   it('DNC enforcement: marking do-not-contact blocks drafting, sending and cancels the candidate; clearing restores nothing automatically', async () => {
     await syncAll();
     const conn = h.ctx.connectionRepo.getByUrl('https://www.linkedin.com/in/noreply')!;

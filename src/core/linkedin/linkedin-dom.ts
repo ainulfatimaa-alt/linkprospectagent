@@ -1,3 +1,6 @@
+import { linkedInProfileSlug, normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
+import { getZonedParts, isValidTimeZone, zonedWallClockToUtc } from '../../shared/utils/time';
+
 /**
  * Semantic locators and pure helpers for the LinkedIn messaging surface.
  * Kept in one place so a LinkedIn markup change is a one-file fix. Nothing
@@ -105,7 +108,11 @@ export function profileUrlMatches(currentUrl: string, expectedSlug: string): boo
 export const CONNECTIONS_URL = 'https://www.linkedin.com/mynetwork/invite-connect/connections/';
 
 export const CONNECTION_SELECTORS = {
-  /** One card per connection in the "My connections" infinite list. */
+  /** 2026 markup: every card holds anchors to the member's profile; identity comes from the href. */
+  profileAnchor: 'main a[href*="/in/"]',
+  /** Explicit end-of-list wording LinkedIn may render. */
+  endText: /(?:^|\s)(no more (results|connections)|you.ve reached the end|that.s all|end of (the )?list)(?:\s|$)/i,
+  /** Legacy (pre-2026) card markup, fallback only. */
   card: ['li.mn-connection-card', '[data-view-name="connections-list"] li', 'section.mn-connections ul > li'],
   /** Profile link inside a card. */
   link: ['a.mn-connection-card__link[href*="/in/"]', 'a[href*="/in/"]'],
@@ -129,50 +136,341 @@ export const THREAD_SELECTORS = {
 const MONTHS: Record<string, number> = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, sept: 8, oct: 9, nov: 10, dec: 11 };
 
 /**
- * Best-effort conversion of LinkedIn's relative date headings ("Today",
- * "Yesterday", "Jul 12", "Mar 3, 2025") plus a group time ("10:32 AM") into
- * an ISO instant. Returns null whenever the text is not understood - the
- * classifier treats null as "timing uncertain" rather than guessing.
+ * Convert LinkedIn's date heading ("Today", "Yesterday", "AUG 11", "Mar 3,
+ * 2025") plus a group time ("1:46 AM") into a UTC instant. LinkedIn renders
+ * these as wall-clock readings in the browser's own timezone, so the caller
+ * must pass the timezone the page reported (`displayTimeZone`); without a
+ * usable one nothing is guessed and null is returned. A month/day without a
+ * year is the most recent such date not after today *in the display
+ * timezone* (a future month/day rolls to last year). Missing time text means
+ * "some time that day" and resolves to local noon; any text that is not
+ * understood yields null, which the classifier treats as "timing uncertain".
  */
-export function parseLinkedInThreadDate(dateText: string | null, timeText: string | null, now: Date): string | null {
+export function parseLinkedInThreadDate(dateText: string | null, timeText: string | null, now: Date, displayTimeZone: string | null): string | null {
+  if (!displayTimeZone || !isValidTimeZone(displayTimeZone)) return null;
   const d = (dateText ?? '').trim().toLowerCase();
   const t = (timeText ?? '').trim().toLowerCase();
-  let year = now.getUTCFullYear();
-  let month = now.getUTCMonth();
-  let day = now.getUTCDate();
   if (!d && !t) return null;
+  const today = getZonedParts(now, displayTimeZone);
+  let year = today.year;
+  let month = today.month; // 1-based
+  let day = today.day;
   if (d === 'today' || d === '') {
     // keep today
   } else if (d === 'yesterday') {
-    const y = new Date(Date.UTC(year, month, day) - 86_400_000);
+    const y = new Date(Date.UTC(year, month - 1, day) - 86_400_000);
     year = y.getUTCFullYear();
-    month = y.getUTCMonth();
+    month = y.getUTCMonth() + 1;
     day = y.getUTCDate();
   } else {
     const m = d.match(/^([a-z]{3,4})\s+(\d{1,2})(?:,\s*(\d{4}))?$/);
-    const weekday = d.match(/^(mon|tue|wed|thu|fri|sat|sun)[a-z]*$/);
-    if (m && MONTHS[m[1]] !== undefined) {
-      month = MONTHS[m[1]];
-      day = Number(m[2]);
-      year = m[3] ? Number(m[3]) : year;
-      // A month/day without a year that lies in the future must be last year.
-      if (!m[3] && Date.UTC(year, month, day) > now.getTime() + 86_400_000) year -= 1;
-    } else if (weekday) {
-      return null; // "Monday" within the last week - ambiguous enough to leave uncertain
-    } else {
-      return null;
-    }
+    if (!m || MONTHS[m[1]] === undefined) return null; // weekday names ("Monday"), "last week", ... stay uncertain
+    month = MONTHS[m[1]] + 1;
+    day = Number(m[2]);
+    year = m[3] ? Number(m[3]) : year;
+    // No year shown and the month/day is after today's display-timezone date -> it was last year.
+    if (!m[3] && Date.UTC(year, month - 1, day) > Date.UTC(today.year, today.month - 1, today.day)) year -= 1;
+    if (new Date(Date.UTC(year, month - 1, day)).getUTCDate() !== day) return null; // e.g. Feb 29 in a non-leap year
   }
-  let hours = 12;
-  let minutes = 0;
+  let hour = 12;
+  let minute = 0;
   const tm = t.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/);
   if (tm) {
-    hours = Number(tm[1]) % 12;
-    minutes = Number(tm[2] ?? '0');
-    if (tm[3] === 'pm') hours += 12;
+    hour = Number(tm[1]);
+    minute = Number(tm[2] ?? '0');
+    if (tm[3]) hour = (hour % 12) + (tm[3] === 'pm' ? 12 : 0);
+    if (hour > 23 || minute > 59) return null;
   } else if (t) {
     return null;
   }
-  const instant = Date.UTC(year, month, day, hours, minutes);
-  return Number.isNaN(instant) ? null : new Date(instant).toISOString();
+  const instant = zonedWallClockToUtc({ year, month, day, hour, minute }, displayTimeZone);
+  return Number.isNaN(instant.getTime()) ? null : instant.toISOString();
+}
+
+// ---------------------------------------------------------------------------
+// 2026 connections list: semantic card parsing (no class names)
+// ---------------------------------------------------------------------------
+
+/** One profile anchor as read from the connections page (plain data only). */
+export interface RawConnectionAnchor {
+  href: string;
+  /** innerText of the anchor, may be empty for photo-only anchors. */
+  text: string;
+  hasImg: boolean;
+  imgAlt: string | null;
+  /** innerText of the enclosing card (the nearest ancestor mentioning "Connected on"), if found. */
+  cardText: string | null;
+}
+
+export interface ParsedConnectionCard {
+  profileUrl: string;
+  slug: string;
+  fullName: string;
+  headline: string | null;
+  /** YYYY-MM-DD parsed from "Connected on <Month D, YYYY>", or null when absent/unparseable. */
+  connectedOn: string | null;
+}
+
+const NOISE_LINE = /^(message|connect|follow|pending|more actions.*|connected on .*|\d+\s+mutual.*|·|•)$/i;
+
+function meaningfulLines(text: string): string[] {
+  return text
+    .replace(/\r/g, '')
+    .split('\n')
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter((l) => l.length > 0 && !NOISE_LINE.test(l));
+}
+
+/** "Connected on August 31, 2026" -> "2026-08-31"; null when absent or not understood. Never throws. */
+export function parseConnectedOn(text: string | null | undefined): string | null {
+  if (!text) return null;
+  const m = text.match(/connected on\s+([a-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})/i);
+  if (!m) return null;
+  const month = MONTHS[m[1].toLowerCase().slice(0, 3)];
+  if (month === undefined) return null;
+  const day = Number(m[2]);
+  const year = Number(m[3]);
+  if (day < 1 || day > 31) return null;
+  return `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * Turn the anchors of the connections page into distinct connection cards.
+ * - identity = canonical profile URL (dedupes the photo anchor + text anchor of one card)
+ * - name = first meaningful text line of an anchor with visible text; falls back to the
+ *   photo alt "<Name>'s profile picture" when only a photo anchor exists
+ * - headline = the next meaningful line, if any
+ * - order = first appearance (LinkedIn lists newest connections first)
+ */
+export function parseConnectionCards(anchors: RawConnectionAnchor[]): ParsedConnectionCard[] {
+  const byUrl = new Map<string, ParsedConnectionCard>();
+  /** URLs whose name so far came only from a photo alt (visible text wins when it appears later). */
+  const nameFromAlt = new Set<string>();
+  for (const a of anchors) {
+    const normalised = normalizeLinkedInProfileUrl(a.href);
+    if (!normalised.ok) continue;
+    const { url, slug } = normalised.value;
+    const lines = meaningfulLines(a.text);
+    const altName = a.imgAlt?.match(/^(.+?)['’]s profile (picture|photo)/i)?.[1]?.trim() ?? null;
+    const existing = byUrl.get(url);
+    const card: ParsedConnectionCard = existing ?? { profileUrl: url, slug, fullName: '', headline: null, connectedOn: null };
+    if (lines.length > 0 && (!card.fullName || nameFromAlt.has(url))) {
+      card.fullName = lines[0];
+      card.headline = lines[1] ?? card.headline;
+      nameFromAlt.delete(url);
+    } else if (!card.fullName && altName) {
+      card.fullName = altName;
+      nameFromAlt.add(url);
+    }
+    if (!card.connectedOn) card.connectedOn = parseConnectedOn(a.cardText) ?? parseConnectedOn(a.text);
+    if (!existing) byUrl.set(url, card);
+  }
+  return Array.from(byUrl.values()).filter((c) => c.fullName.length > 0);
+}
+
+export interface EndOfListInput {
+  /** Distinct cards currently rendered. */
+  cardsRendered: number;
+  /** Cards consumed after this batch (offset + items returned). */
+  consumed: number;
+  /** The list stopped growing across the configured number of gentle scroll attempts. */
+  stalled: boolean;
+  /** LinkedIn rendered an explicit "no more results" style message. */
+  endTextSeen: boolean;
+  /** A "show more results" control is still present. */
+  moreControlPresent: boolean;
+}
+
+/**
+ * End of list needs POSITIVE evidence: cards were rendered, everything rendered has
+ * been consumed, no "more" control remains, and either LinkedIn said so or the list
+ * stopped growing after repeated waits. Zero rendered cards is never "the end".
+ */
+export function decideEndOfList(i: EndOfListInput): boolean {
+  if (i.cardsRendered === 0) return false;
+  if (i.consumed < i.cardsRendered) return false;
+  if (i.moreControlPresent) return false;
+  return i.endTextSeen || i.stalled;
+}
+
+// ---------------------------------------------------------------------------
+// 2026 profile page + messaging overlay: pure verification helpers
+// ---------------------------------------------------------------------------
+
+export const PROFILE_2026 = {
+  /** The member name is the first visible h2 inside main (there is no h1); legacy h1 selectors remain as fallback. */
+  nameHeading: ['main h2', 'main h1', 'main .pv-top-card h1', 'h1.text-heading-xlarge'],
+  /** The messaging overlay is served inside an iframe whose URL contains this path. */
+  overlayFramePath: '/preload/',
+  /** Overlay close controls (legacy class + accessible names). */
+  closeOverlay: ['.msg-overlay-bubble-header__control--close', 'button[aria-label^="Close your conversation" i]', 'button[aria-label^="Close" i]', 'button[aria-label*="Dismiss" i]']
+} as const;
+
+/** Name segment of a LinkedIn document title ("Alex Morgan | LinkedIn" -> "Alex Morgan"). */
+export function nameFromTitle(title: string | null | undefined): string | null {
+  const t = (title ?? '').trim();
+  if (!t) return null;
+  const m = t.match(/^(.*?)\s*[|\-–]\s*linkedin\b/i);
+  // "(3) Alex Morgan | LinkedIn": the leading "(n)" is the unread badge, not part of the name.
+  const name = (m ? m[1] : t).replace(/^\(\d+\)\s*/, '').trim();
+  return name.length > 0 && !/^linkedin$/i.test(name) ? name : null;
+}
+
+export interface ProfileIdentityInput {
+  /** Text of the name heading (first visible h2/h1 in main). */
+  headingName: string | null;
+  /** document.title */
+  title: string | null;
+  currentUrl: string;
+  expectedSlug: string;
+  expectedFullName: string;
+  expectedFirstName: string;
+}
+
+/**
+ * Strong agreement required before a profile counts as verified:
+ *  - the URL slug must match,
+ *  - the heading must match the expected full name (first + last; never first name only),
+ *  - when the title carries a name, it must match too (cross-check).
+ */
+export function verifyProfileIdentity(i: ProfileIdentityInput): { ok: boolean; reason: string } {
+  if (!profileUrlMatches(i.currentUrl, i.expectedSlug)) return { ok: false, reason: 'The browser is on a different profile URL than requested.' };
+  const heading = (i.headingName ?? '').trim();
+  if (!heading) return { ok: false, reason: 'The profile page did not show a member name.' };
+  if (!pageNameMatches(heading, i.expectedFullName, i.expectedFirstName)) {
+    return { ok: false, reason: `The profile page shows "${heading.slice(0, 60)}", not ${i.expectedFullName}.` };
+  }
+  const titleName = nameFromTitle(i.title);
+  if (titleName && !pageNameMatches(titleName, i.expectedFullName, i.expectedFirstName)) {
+    return { ok: false, reason: `The page title ("${titleName.slice(0, 60)}") does not agree with the expected member ${i.expectedFullName}.` };
+  }
+  return { ok: true, reason: titleName ? 'Heading, title and URL slug agree.' : 'Heading and URL slug agree (title carried no name).' };
+}
+
+export interface MessageControlCandidate {
+  /** Visible text, whitespace-collapsed. */
+  text: string;
+  ariaLabel: string | null;
+  href: string | null;
+  /** Vertical position relative to the name heading (positive = below it). */
+  offsetFromHeading: number | null;
+}
+
+/**
+ * Pick the profile's own "Message" action among candidates found in main:
+ * exact text "Message"; an aria-label, if present, must name the expected
+ * member (the "More profiles for you" rail has "Message <someone else>");
+ * an href, if present, must be a messaging compose/thread link; prefer the
+ * control closest below the name heading. Returns the index or null.
+ */
+export function selectMessageControl(candidates: MessageControlCandidate[], expectedFullName: string, expectedFirstName: string): number | null {
+  let bestIndex = -1;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  candidates.forEach((c, index) => {
+    if (c.text.trim().toLowerCase() !== 'message') return;
+    const aria = (c.ariaLabel ?? '').trim();
+    if (aria) {
+      const named = aria.replace(/^message\s*/i, '').trim();
+      if (named && !pageNameMatches(named, expectedFullName, expectedFirstName)) return;
+    }
+    if (c.href && !/\/messaging\//i.test(c.href)) return;
+    const distance = c.offsetFromHeading === null ? Number.MAX_SAFE_INTEGER / 2 : c.offsetFromHeading;
+    if (distance < -20) return; // above the name heading = some other module
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestIndex = index;
+    }
+  });
+  return bestIndex >= 0 ? bestIndex : null;
+}
+
+/** One thread event as read from the overlay (plain data). */
+export interface RawThreadEvent {
+  senderName: string | null;
+  /** Link to the sender's profile, when the event carries one. */
+  senderHref: string | null;
+  dateText: string | null;
+  timeText: string | null;
+  /** <time datetime="..."> when present - preferred over text. */
+  datetime: string | null;
+  text: string;
+}
+
+/**
+ * How a thread message's instant was obtained, kept alongside `sentAt` so
+ * the raw LinkedIn text, the timezone it was displayed in and the parsed UTC
+ * instant can be told apart when debugging.
+ */
+export interface ThreadTiming {
+  rawDateText: string | null;
+  rawTimeText: string | null;
+  rawDatetime: string | null;
+  /** IANA timezone the browser rendered the thread in, or null when it could not be determined. */
+  displayTimeZone: string | null;
+  /** 'datetime' = ISO attribute; 'display' = text converted in displayTimeZone; 'none' = no instant (timing uncertain). */
+  source: 'datetime' | 'display' | 'none';
+}
+
+/** LinkedIn sometimes links members by their URN id ("/in/ACoAAB...") instead of the vanity slug. */
+export function isUrnSlug(slug: string | null): boolean {
+  return !!slug && /^acoa[a-z0-9_-]{10,}$/i.test(slug);
+}
+
+/**
+ * Attribute thread events to the contact (inbound) or us (outbound).
+ * Sender identity = the sender profile href (vanity slug OR urn id), else the
+ * sender name; consecutive events without a sender inherit the previous one.
+ * The contact is recognised by the target slug, by any href LinkedIn used
+ * for the contact in the thread header (`contactHrefs`), or - for URN-style
+ * links - by name. Two or more different non-contact identities mean a group
+ * thread: those events get direction null (-> UNCLEAR upstream). Timestamps:
+ * ISO datetime attribute first, then LinkedIn's displayed text interpreted
+ * in `displayTimeZone` (the browser's zone); anything ambiguous, or any text
+ * without a known display timezone, stays null.
+ */
+export function attributeThreadMessages(
+  raw: RawThreadEvent[],
+  target: { expectedFullName: string; expectedFirstName: string; slug: string; contactHrefs?: string[] },
+  now: Date,
+  displayTimeZone: string | null
+): { direction: 'inbound' | 'outbound' | null; text: string; sentAt: string | null; timing: ThreadTiming }[] {
+  const contactSlugs = new Set<string>([target.slug.toLowerCase(), ...(target.contactHrefs ?? []).map((h) => linkedInProfileSlug(h) ?? '').filter(Boolean)]);
+  // First pass: resolve each event's sender identity, inheriting from the previous event.
+  const resolved: { identity: string | null; isContact: boolean; ev: RawThreadEvent }[] = [];
+  let last: { identity: string | null; isContact: boolean } = { identity: null, isContact: false };
+  for (const ev of raw) {
+    const name = ev.senderName?.trim() || null;
+    const href = ev.senderHref?.trim() || null;
+    const slug = href ? linkedInProfileSlug(href) : null;
+    if (slug) {
+      const byName = name ? pageNameMatches(name, target.expectedFullName, target.expectedFirstName) : false;
+      last = { identity: `slug:${slug}`, isContact: contactSlugs.has(slug) || (isUrnSlug(slug) && byName) };
+    } else if (name) {
+      last = { identity: `name:${normalizeName(name)}`, isContact: pageNameMatches(name, target.expectedFullName, target.expectedFirstName) };
+    }
+    resolved.push({ ...last, ev });
+  }
+  // A 1:1 thread has exactly one non-contact identity (us). Two or more = group chat = ambiguous.
+  const others = new Set(resolved.filter((r) => r.identity && !r.isContact).map((r) => r.identity as string));
+  const ambiguous = others.size > 1;
+  return resolved.map(({ identity, isContact, ev }) => {
+    let direction: 'inbound' | 'outbound' | null = null;
+    if (identity) direction = isContact ? 'inbound' : ambiguous ? null : 'outbound';
+    // An ISO datetime attribute is authoritative; otherwise the displayed text is converted in the display timezone.
+    let sentAt: string | null = null;
+    let source: ThreadTiming['source'] = 'none';
+    if (ev.datetime) {
+      const parsed = Date.parse(ev.datetime);
+      if (!Number.isNaN(parsed)) {
+        sentAt = new Date(parsed).toISOString();
+        source = 'datetime';
+      }
+    }
+    if (!sentAt) {
+      sentAt = parseLinkedInThreadDate(ev.dateText, ev.timeText, now, displayTimeZone);
+      if (sentAt) source = 'display';
+    }
+    const timing: ThreadTiming = { rawDateText: ev.dateText?.trim() || null, rawTimeText: ev.timeText?.trim() || null, rawDatetime: ev.datetime?.trim() || null, displayTimeZone, source };
+    return { direction, text: ev.text.trim(), sentAt, timing };
+  });
 }

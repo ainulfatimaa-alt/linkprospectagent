@@ -5,6 +5,7 @@ import type {
   MessageDirection,
   MessageRecord,
   MessageSendStatus,
+  MessageTiming,
   MessageType
 } from '../../../shared/types/outreach';
 
@@ -30,6 +31,7 @@ interface MessageRow {
   sent_business_date: string | null;
   submitted_at: string | null;
   sent_at: string | null;
+  timing_json: string | null;
   confirmed_at: string | null;
   generated_by_ai: number;
   error_code: string | null;
@@ -43,6 +45,16 @@ function parseGeneration(json: string | null): DraftGenerationMeta | null {
   try {
     const parsed: unknown = JSON.parse(json);
     return parsed && typeof parsed === 'object' ? (parsed as DraftGenerationMeta) : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseTiming(json: string | null): MessageTiming | null {
+  if (!json) return null;
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return parsed && typeof parsed === 'object' ? (parsed as MessageTiming) : null;
   } catch {
     return null;
   }
@@ -71,6 +83,7 @@ function rowToRecord(row: MessageRow): MessageRecord {
     sentBusinessDate: row.sent_business_date,
     submittedAt: row.submitted_at,
     sentAt: row.sent_at,
+    timing: parseTiming(row.timing_json),
     confirmedAt: row.confirmed_at,
     errorCode: row.error_code,
     errorMessage: row.error_summary,
@@ -118,6 +131,8 @@ export interface ImportedHistoryMessage {
   text: string;
   sentAt: string | null;
   sentBusinessDate: string | null;
+  /** Raw LinkedIn date/time text + display timezone behind `sentAt`, for traceability. */
+  timing?: MessageTiming | null;
   historyFingerprint: string;
 }
 
@@ -268,10 +283,10 @@ export class MessageRepository {
       .prepare(
         `INSERT INTO linkedin_messages
            (prospect_id, conversation_id, direction, message_type, stage, body, version, send_status, sent_business_date,
-            sent_at, confirmed_at, generated_by_ai, imported, history_fingerprint)
+            sent_at, timing_json, confirmed_at, generated_by_ai, imported, history_fingerprint)
          VALUES
            (@prospect_id, @conversation_id, @direction, @message_type, @stage, @body, 1, @status, @sent_business_date,
-            @sent_at, @confirmed_at, 0, 1, @history_fingerprint)`
+            @sent_at, @timing_json, @confirmed_at, 0, 1, @history_fingerprint)`
       )
       .run({
         prospect_id: m.prospectId,
@@ -283,6 +298,7 @@ export class MessageRepository {
         status,
         sent_business_date: m.sentBusinessDate,
         sent_at: m.sentAt,
+        timing_json: m.timing ? JSON.stringify(m.timing) : null,
         confirmed_at: m.direction === 'outbound' ? m.sentAt : null,
         history_fingerprint: m.historyFingerprint
       });

@@ -89,13 +89,23 @@ function tzOffsetMs(date: Date, timeZone: string): number {
   return asUtc - Math.floor(date.getTime() / 1000) * 1000;
 }
 
+/**
+ * Convert a wall-clock reading (year, 1-based month, day, hour, minute) shown
+ * in `timeZone` into the UTC instant it denotes. Two offset passes so a
+ * reading near a DST transition resolves with the offset in force at that
+ * instant rather than the offset of the naive guess.
+ */
+export function zonedWallClockToUtc(parts: { year: number; month: number; day: number; hour: number; minute: number }, timeZone: string): Date {
+  const guess = new Date(Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, 0));
+  const first = new Date(guess.getTime() - tzOffsetMs(guess, timeZone));
+  return new Date(guess.getTime() - tzOffsetMs(first, timeZone));
+}
+
 /** Build a Date for the given business date + HH:MM in the given timezone. */
 export function zonedDateTime(businessDate: string, hhmm: string, timeZone: string): Date {
   const [y, mo, d] = businessDate.split('-').map(Number);
   const [h, mi] = hhmm.split(':').map(Number);
-  const guess = new Date(Date.UTC(y, mo - 1, d, h, mi, 0));
-  const offset = tzOffsetMs(guess, timeZone);
-  return new Date(guess.getTime() - offset);
+  return zonedWallClockToUtc({ year: y, month: mo, day: d, hour: h, minute: mi }, timeZone);
 }
 
 export function nowIso(): string {
