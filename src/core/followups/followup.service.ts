@@ -253,7 +253,7 @@ export class FollowUpService {
       const prompt = buildFollowUpPrompt({ prospect, persona, candidate, rules, previousProblems: attempts > 1 ? problems : undefined });
       let result: Awaited<ReturnType<GroqService['generateStructured']>>;
       try {
-        result = await this.deps.groq.generateStructured(FollowUpDraftSchema, prompt, { system: FOLLOWUP_SYSTEM, temperature: attempts === 1 ? 0.5 : 0.35, maxTokens: 600, timeoutMs: 45_000 });
+        result = await this.deps.groq.generateStructured(FollowUpDraftSchema, prompt, { system: FOLLOWUP_SYSTEM, temperature: attempts === 1 ? 0.5 : 0.35, maxCompletionTokens: 2_000, timeoutMs: 45_000 });
       } catch (err) {
         this.logRejected(candidate, err instanceof AppError ? err.userMessage : describeError(err), attempts);
         throw err instanceof AppError ? err : new GroqError('The AI request failed.', { cause: err });

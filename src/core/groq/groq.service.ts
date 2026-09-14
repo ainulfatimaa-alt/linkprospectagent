@@ -5,11 +5,39 @@ import { maskKey } from '../../shared/utils/sanitize';
 import type { GroqStatus, GroqTestResult } from '../../shared/schemas/groq.schema';
 import type { ActivityService } from '../activity/activity.service';
 import { GroqChatCompletionSchema, GroqErrorBodySchema, PingResponseSchema } from './groq.schemas';
-import type { GroqConfig, GroqGenerateOptions, GroqMessage, GroqTextResult } from './groq.types';
+import type { GroqConfig, GroqGenerateOptions, GroqMessage, GroqReasoningEffort, GroqTextResult } from './groq.types';
 import { PING_PROMPT, SYSTEM_DATA_ONLY } from './prompts';
 
 const DEFAULT_BASE_URL = 'https://api.groq.com/openai/v1';
 const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_COMPLETION_TOKENS = 1024;
+/** Budget for the connectivity ping: a one-key JSON reply plus room for a reasoning model's hidden tokens. */
+export const PING_MAX_COMPLETION_TOKENS = 300;
+
+/** GPT-OSS models reason before answering; the reasoning consumes completion tokens and honours `reasoning_effort`. */
+export function isGptOssModel(model: string): boolean {
+  return /^openai\/gpt-oss/i.test(model.trim());
+}
+
+/**
+ * The exact JSON body sent to /chat/completions. Pure so tests can pin it.
+ * `max_completion_tokens` is the current OpenAI-compatible field (Groq
+ * accepts it for every model; `max_tokens` is the deprecated spelling).
+ * GPT-OSS models get `reasoning_effort: "low"` unless the caller chooses
+ * otherwise; other models never receive the field.
+ */
+export function buildChatRequestBody(model: string, messages: GroqMessage[], options: GroqGenerateOptions = {}): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    model,
+    messages,
+    temperature: options.temperature ?? 0.4,
+    max_completion_tokens: options.maxCompletionTokens ?? options.maxTokens ?? DEFAULT_MAX_COMPLETION_TOKENS
+  };
+  if (options.jsonMode) body.response_format = { type: 'json_object' };
+  const effort: GroqReasoningEffort | undefined = options.reasoningEffort ?? (isGptOssModel(model) ? 'low' : undefined);
+  if (effort) body.reasoning_effort = effort;
+  return body;
+}
 
 export interface GroqConfigSource {
   /** Called on every request so a changed model setting takes effect immediately. */
@@ -93,13 +121,7 @@ export class GroqService {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${cfg.apiKey}`
         },
-        body: JSON.stringify({
-          model,
-          messages,
-          temperature: options.temperature ?? 0.4,
-          max_tokens: options.maxTokens ?? 1024,
-          ...(options.jsonMode ? { response_format: { type: 'json_object' } } : {})
-        }),
+        body: JSON.stringify(buildChatRequestBody(model, messages, options)),
         signal: controller.signal
       });
     } catch (err) {
@@ -153,7 +175,7 @@ export class GroqService {
     try {
       const { raw } = await this.generateStructured(PingResponseSchema, PING_PROMPT.user, {
         system: PING_PROMPT.system,
-        maxTokens: 20,
+        maxCompletionTokens: PING_MAX_COMPLETION_TOKENS,
         temperature: 0,
         timeoutMs: 15_000
       });
@@ -169,13 +191,23 @@ export class GroqService {
 
   private describeHttpError(status: number, bodyText: string): string {
     let apiMessage = '';
+    let code = '';
+    let failedGeneration: string | null = null;
     try {
       const parsed = GroqErrorBodySchema.safeParse(JSON.parse(bodyText));
       apiMessage = parsed.success ? (parsed.data.error?.message ?? '') : '';
+      code = parsed.success ? (parsed.data.error?.code ?? '') : '';
+      failedGeneration = parsed.success ? (parsed.data.error?.failed_generation ?? null) : null;
     } catch {
       apiMessage = '';
     }
     apiMessage = redactSecrets(apiMessage).slice(0, 200);
+    if (status === 400 && code === 'json_validate_failed') {
+      // Groq validates JSON-mode output server-side. An empty generation means the model wrote nothing before
+      // its completion budget ran out (reasoning models spend it on hidden reasoning); a non-empty one is malformed.
+      const detail = failedGeneration ? 'The model returned malformed JSON.' : 'The model returned no content - its completion-token budget was probably exhausted by reasoning.';
+      return `Groq could not produce valid JSON (400 json_validate_failed). ${detail}`;
+    }
     switch (status) {
       case 401:
         return 'Groq rejected the API key (401). Check GROQ_API_KEY.';

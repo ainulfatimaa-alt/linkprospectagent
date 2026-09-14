@@ -311,7 +311,7 @@ Copy `.env.example` to `.env` and fill in:
 
 ```
 GROQ_API_KEY=gsk_...
-GROQ_MODEL=llama-3.3-70b-versatile
+GROQ_MODEL=openai/gpt-oss-120b
 # LINKPROSPECT_DB_PATH=   (optional: override the SQLite location)
 ```
 

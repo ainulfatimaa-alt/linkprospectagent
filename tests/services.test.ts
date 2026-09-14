@@ -189,6 +189,19 @@ describe('GroqService', () => {
     expect(result.ok).toBe(false);
     expect(result.message).toMatch(/GROQ_API_KEY/);
     expect(ctx.groq.getStatus()).toEqual({ configured: false, model: DEFAULT_SETTINGS.groqModel, keyHint: null });
+    expect(ctx.groq.getStatus().model).toBe('openai/gpt-oss-120b'); // fallback when neither setting nor GROQ_MODEL is set
+  });
+
+  it('an explicitly configured model is never overwritten by the fallback (setting > GROQ_MODEL > default)', () => {
+    const withEnv = AppContext.create({
+      databasePath: join(dir, 'm.sqlite'),
+      linkedinProfileDir: join(dir, 'browser', 'linkedin-profile'),
+      env: { groqApiKey: null, groqModel: 'qwen/qwen3.8-27b' }
+    });
+    expect(withEnv.groq.getStatus().model).toBe('qwen/qwen3.8-27b');
+    withEnv.settings.update({ groqModel: 'openai/gpt-oss-20b' });
+    expect(withEnv.groq.getStatus().model).toBe('openai/gpt-oss-20b');
+    withEnv.close();
   });
 
   it('never exposes the key in status', () => {

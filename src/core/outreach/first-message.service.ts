@@ -111,7 +111,7 @@ export class FirstMessageService {
         result = await this.deps.groq.generateStructured(FirstMessageDraftSchema, prompt, {
           system: FIRST_MESSAGE_SYSTEM,
           temperature: attempts === 1 ? 0.5 : 0.35,
-          maxTokens: 700,
+          maxCompletionTokens: 2_000,
           timeoutMs: 45_000
         });
       } catch (err) {

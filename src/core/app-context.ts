@@ -27,7 +27,7 @@ import { FollowUpService } from './followups/followup.service';
 import { ConnectionSyncService } from './connections/connection-sync.service';
 import { SendLock } from './outreach/send-lock';
 import { OutreachSchedulerService } from './scheduler/outreach-scheduler.service';
-import { OUTREACH_ACTIONS } from '../shared/constants/app';
+import { DEFAULT_GROQ_MODEL, OUTREACH_ACTIONS } from '../shared/constants/app';
 
 export interface AppContextOptions {
   databasePath: string;
@@ -96,7 +96,7 @@ export class AppContext {
         getConfig: (): GroqConfig => ({
           apiKey: opts.env.groqApiKey,
           // Settings override the .env default so the model can be changed in the UI.
-          model: this.settings.get('groqModel') || opts.env.groqModel || 'llama-3.3-70b-versatile',
+          model: this.settings.get('groqModel') || opts.env.groqModel || DEFAULT_GROQ_MODEL,
           baseUrl: 'https://api.groq.com/openai/v1'
         })
       },
@@ -216,9 +216,10 @@ export class AppContext {
         { metadata: { applied: opened.migrations.applied.map((m) => `${m.version}_${m.name}`) } }
       );
     }
-    ctx.settings.ensureDefaults();
-    // Seed the model setting from .env on first run only.
-    if (opts.env.groqModel && !ctx.settings.get('groqModel')) {
+    const written = ctx.settings.ensureDefaults();
+    // Seed the model setting from GROQ_MODEL the first time the setting is created (it had no stored value until
+    // now, so nothing explicit is overwritten); afterwards the in-app setting is authoritative.
+    if (opts.env.groqModel && written.includes('groqModel')) {
       ctx.settings.update({ groqModel: opts.env.groqModel });
     }
     ctx.recoverInterruptedSends();

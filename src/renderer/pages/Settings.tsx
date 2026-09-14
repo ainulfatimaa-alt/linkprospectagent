@@ -10,6 +10,7 @@ import { Toggle } from '../components/forms/Toggle';
 import { getApi, unwrap, errorMessage, ApiError } from '../api/client';
 import type { AppSettings } from '../../shared/schemas/settings.schema';
 import type { GroqStatus, GroqTestResult } from '../../shared/schemas/groq.schema';
+import { DEFAULT_GROQ_MODEL } from '../../shared/constants/app';
 import type { DailyRampStatus } from '../../shared/types/ramp';
 import type { AppInfo } from '../../shared/types/ipc';
 import { LINKEDIN_HARD_DAILY_CEILING } from '../../shared/constants/app';
@@ -201,7 +202,7 @@ export function SettingsPage(): JSX.Element {
               >
                 <div className="form-grid">
                   <Field label="Model" htmlFor="groqModel" help="Overrides GROQ_MODEL from .env.">
-                    <TextInput id="groqModel" value={form.groqModel} onChange={(v) => set('groqModel', v)} placeholder="llama-3.3-70b-versatile" />
+                    <TextInput id="groqModel" value={form.groqModel} onChange={(v) => set('groqModel', v)} placeholder={DEFAULT_GROQ_MODEL} />
                   </Field>
                 </div>
               </Panel>

@@ -29,7 +29,8 @@ export class SettingsService {
   ) {}
 
   /** Write defaults for any keys not yet stored. Called once at startup. */
-  ensureDefaults(): void {
+  /** Write any missing defaults. Returns the keys that were newly written (so callers can seed first-run values). */
+  ensureDefaults(): string[] {
     const stored = this.repo.getAll();
     const missing: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
@@ -42,6 +43,7 @@ export class SettingsService {
       });
     }
     this.cache = null;
+    return Object.keys(missing);
   }
 
   getAll(): AppSettings {

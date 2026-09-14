@@ -9,7 +9,8 @@ export const DEFAULT_BUSINESS_TIMEZONE = 'Asia/Dubai';
 /** Hard daily ceiling for LinkedIn first messages for this client. */
 export const LINKEDIN_HARD_DAILY_CEILING = 100;
 
-export const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
+/** Fallback when neither the setting nor GROQ_MODEL is set. llama-3.3-70b-versatile was retired by Groq in 2026. */
+export const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
 
 /** Activity log action names for the Phase 3 outreach pipeline. */
 export const OUTREACH_ACTIONS = {

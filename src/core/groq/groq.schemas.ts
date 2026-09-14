@@ -29,7 +29,9 @@ export const GroqErrorBodySchema = z.object({
     .object({
       message: z.string().optional(),
       type: z.string().optional(),
-      code: z.string().optional()
+      code: z.string().optional(),
+      /** Present on `json_validate_failed`: whatever the model produced (often empty when the budget ran out). */
+      failed_generation: z.string().nullable().optional()
     })
     .optional()
 });
