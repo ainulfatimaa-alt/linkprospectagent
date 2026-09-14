@@ -85,6 +85,18 @@ visible sign-in inputs, the authenticated global navigation, captcha iframes, on
 inputs, and heading/alert text. Body text is only considered off member pages so feed posts
 cannot trigger false pauses. Challenge signals always beat "looks logged in" signals.
 
+### Authenticated-state detection (updated 2026-09-14 against the live account)
+LinkedIn's current shell has hashed class names and no landmark roles, so CONNECTED is derived from
+**multiple visible member controls** inside a visible `header`/`nav`, matched by stable href patterns
+and accessible names: Messaging (`/messaging`), Notifications (`/notifications`), My Network
+(`/mynetwork`) and the "Me" account menu (a control wrapping the profile photo). Two of those are
+required (the legacy `#global-nav` shell also counts); `/jobs` and Home are supportive only because
+logged-out pages link to them; the URL alone is never enough. Captcha markup counts only when it is
+visibly rendered - hidden/dormant challenge markup on a normal page is ignored, while a visible widget
+or a `/checkpoint/challenge*` URL still classifies CAPTCHA. `scripts/inspect-linkedin-feed.ts` is a
+read-only probe that prints the signals the current markup exposes (run it while the app is closed).
+The dedicated browser launches with `chromiumSandbox: true` (Playwright otherwise adds `--no-sandbox`).
+
 ### Pause behaviour
 
 - Any challenge state pauses the runtime session; nothing may run until a user-initiated

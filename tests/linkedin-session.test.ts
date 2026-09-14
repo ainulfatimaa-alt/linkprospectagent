@@ -174,6 +174,48 @@ describe('LinkedInSessionService', () => {
     expect(ctx.linkedinSession.isAutomationAllowed()).toBe(false);
   });
 
+  it('recovers safely from the live sequence: captcha during login -> login -> feed UNKNOWN -> later check CONNECTED', async () => {
+    // What happened on the client machine: a genuine challenge during sign-in paused the session
+    // (login-flow: not persisted), then the feed was misread as UNKNOWN so the pause never lifted.
+    fake.queue = ['CAPTCHA', 'LOGIN_REQUIRED', 'UNKNOWN', 'UNKNOWN'];
+    const s1 = await ctx.linkedinSession.openLogin();
+    expect(s1.state).toBe('CAPTCHA');
+    expect(s1.sessionPaused).toBe(true);
+    expect(s1.sessionPausedReason).toMatch(/captcha/i);
+    expect(s1.automationPausedSetting).toBe(false);
+    await ctx.linkedinSession.tick(); // LOGIN_REQUIRED
+    await ctx.linkedinSession.tick(); // UNKNOWN (feed not recognised)
+    const stuck = ctx.linkedinSession.getStatus();
+    expect(stuck.state).toBe('UNKNOWN');
+    expect(stuck.sessionPaused).toBe(true); // the stale challenge pause is still shown
+    expect(ctx.settings.get('pauseAutomation')).toBe(false); // but nothing was persisted
+
+    // With detection fixed, a user-initiated Check Connection sees CONNECTED and lifts ONLY the runtime pause.
+    fake.queue = ['CONNECTED'];
+    const ok = await ctx.linkedinSession.checkConnection();
+    expect(ok.state).toBe('CONNECTED');
+    expect(ok.sessionPaused).toBe(false);
+    expect(ok.sessionPausedReason).toBeNull();
+    expect(ok.loginInProgress).toBe(false);
+    expect(ok.automationPausedSetting).toBe(false);
+    expect(ctx.linkedinSession.isAutomationAllowed()).toBe(true);
+    expect(actions()).toContain('LINKEDIN_SESSION_RESUMED');
+  });
+
+  it('a deliberate pauseAutomation = true is respected through recovery', async () => {
+    ctx.settings.update({ pauseAutomation: true });
+    fake.queue = ['CAPTCHA', 'UNKNOWN'];
+    await ctx.linkedinSession.openLogin();
+    await ctx.linkedinSession.tick();
+    fake.queue = ['CONNECTED'];
+    const s = await ctx.linkedinSession.checkConnection();
+    expect(s.state).toBe('CONNECTED');
+    expect(s.sessionPaused).toBe(false);
+    expect(s.automationPausedSetting).toBe(true);
+    expect(ctx.settings.get('pauseAutomation')).toBe(true);
+    expect(ctx.linkedinSession.isAutomationAllowed()).toBe(false);
+  });
+
   it('closeBrowser keeps the profile path and returns to DISCONNECTED', async () => {
     fake.queue = ['CONNECTED'];
     await ctx.linkedinSession.openLogin();

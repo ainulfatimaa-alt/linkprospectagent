@@ -17,10 +17,19 @@ export interface PageSignals {
   url: string;
   /** A LinkedIn sign-in form (username/password inputs) is present. */
   hasLoginForm: boolean;
-  /** The authenticated global navigation (feed / messaging / me menu) is present. */
+  /**
+   * Credible authenticated shell: either LinkedIn's legacy `#global-nav`, or at
+   * least two independent, VISIBLE member controls inside a visible header/nav
+   * (Messaging, Notifications, My Network, the "Me" account menu). Never true
+   * from the URL alone; never true from hidden markup.
+   */
   hasAuthenticatedNav: boolean;
-  /** A captcha widget/iframe is present. */
+  /** Which authenticated controls were seen (for reasons/diagnostics). */
+  authenticatedSignals?: string[];
+  /** A captcha widget/iframe is VISIBLY presented to the user (rendered with a size). */
   hasCaptchaWidget: boolean;
+  /** Captcha-related markup exists but is hidden/dormant (common on normal pages). Never a challenge by itself. */
+  hasDormantCaptchaMarkup?: boolean;
   /** An input for a one-time / verification code is present. */
   hasVerificationCodeInput: boolean;
   /** Lower-cased text of headings, alerts and error labels. Always scanned. Never logged. */
@@ -68,7 +77,7 @@ export function isLinkedInHost(url: string): boolean {
 // URL-based signals
 // ---------------------------------------------------------------------------
 
-const LOGIN_PATHS = [/^\/login/, /^\/uas\/login/, /^\/checkpoint\/lg\/login/, /^\/checkpoint\/lg\/sign-in/, /^\/authwall/, /^\/signup/, /^\/checkpoint\/rm\/sign-in/];
+const LOGIN_PATHS = [/^\/login/, /^\/uas\/login/, /^\/flagship-web\/login/, /^\/checkpoint\/lg\/login/, /^\/checkpoint\/lg\/sign-in/, /^\/authwall/, /^\/signup/, /^\/checkpoint\/rm\/sign-in/];
 const CHECKPOINT_PATHS = [/^\/checkpoint\//, /^\/uas\/consumer-email-challenge/, /^\/uas\/request-password-reset/];
 const CHALLENGE_PATHS = [/^\/checkpoint\/challenge/, /^\/checkpoint\/challengesv2/];
 const AUTHENTICATED_PATHS = [/^\/feed/, /^\/messaging/, /^\/mynetwork/, /^\/notifications/, /^\/jobs/, /^\/in\//, /^\/company\//, /^\/search\//];
@@ -158,8 +167,9 @@ export function classifyAccountState(signals: PageSignals, now: Date = new Date(
   const suspicious = matches(text, SUSPICIOUS_PATTERNS);
   if (suspicious) return result('SUSPICIOUS_ACTIVITY', `Unusual/suspicious activity warning detected (${suspicious.source}).`);
 
-  // 2. Captcha.
-  if (signals.hasCaptchaWidget) return result('CAPTCHA', 'Captcha widget detected on the page.');
+  // 2. Captcha - only a VISIBLE widget counts. Hidden/dormant captcha markup on an otherwise normal
+  //    page is ignored (LinkedIn ships such markup on ordinary pages); a challenge URL still counts.
+  if (signals.hasCaptchaWidget) return result('CAPTCHA', 'A captcha widget is visibly presented on the page.');
   const captchaText = urlSignal === 'challenge' || urlSignal === 'checkpoint' ? matches(text, CAPTCHA_PATTERNS) : null;
   if (captchaText) return result('CAPTCHA', `Captcha prompt detected (${captchaText.source}).`);
 
@@ -188,12 +198,13 @@ export function classifyAccountState(signals: PageSignals, now: Date = new Date(
     return result('LOGIN_REQUIRED', 'Sign-in prompt text without authenticated navigation.');
   }
 
-  // 6. Connected: authenticated shell visible (nav) - require the nav, not just the URL.
+  // 6. Connected: credible authenticated shell (multiple visible member controls) - never the URL alone.
+  const seen = signals.authenticatedSignals && signals.authenticatedSignals.length > 0 ? ` (${signals.authenticatedSignals.join(', ')})` : '';
   if (signals.hasAuthenticatedNav) {
-    return result('CONNECTED', urlSignal === 'authenticated-area' ? 'Authenticated navigation on a member page.' : 'Authenticated navigation present.');
+    return result('CONNECTED', urlSignal === 'authenticated-area' ? `Authenticated navigation on a member page${seen}.` : `Authenticated navigation present${seen}.`);
   }
   if (urlSignal === 'authenticated-area') {
-    return result('UNKNOWN', 'Member URL but the authenticated navigation was not found (page may still be loading).');
+    return result('UNKNOWN', `Member URL but no credible authenticated navigation was found${seen ? ` - only${seen}` : ''} (page may still be loading).`);
   }
 
   return result('UNKNOWN', 'No recognisable LinkedIn signals on this page.');

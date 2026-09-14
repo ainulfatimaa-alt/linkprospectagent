@@ -773,6 +773,9 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
           headless: false,
           viewport: null,
           timeout: 45_000,
+          // Playwright passes --no-sandbox unless told otherwise. This is a normal Windows desktop
+          // with a system Chrome/Edge: keep the sandbox on (no "unsupported command-line flag" bar).
+          chromiumSandbox: true,
           args: ['--no-first-run', '--no-default-browser-check', '--window-size=1200,900']
         });
         ctx.setDefaultNavigationTimeout(this.navigationTimeoutMs);
@@ -845,39 +848,66 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
    * Collect the minimal, non-sensitive signals the classifier needs. Runs in
    * the page but returns only booleans, the URL, the title and a short
    * lower-cased text sample (no HTML, no cookies, no storage).
+   *
+   * Authenticated shell (verified against LinkedIn's 2026 markup, which has
+   * hashed class names and no landmark roles): a VISIBLE header/nav that
+   * contains visible member controls identified by stable href patterns and
+   * accessible names - Messaging, Notifications, My Network, and the "Me"
+   * account menu (a control wrapping the profile photo). Two independent
+   * controls are required; the legacy `#global-nav` shell still counts.
+   * Captcha markup only counts when it is visibly rendered.
    */
   private async collectSignals(page: Page): Promise<PageSignals> {
     try {
       const raw = await page.evaluate(() => {
         const q = (sel: string): boolean => document.querySelector(sel) !== null;
+        const isVisible = (el: Element | null): boolean => {
+          if (!el) return false;
+          const h = el as HTMLElement;
+          const cs = getComputedStyle(h);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+          if (h.getClientRects().length === 0) return false;
+          const r = h.getBoundingClientRect();
+          return r.width > 1 && r.height > 1;
+        };
         // "Any visible match": LinkedIn renders hidden duplicates of some inputs, so the first match is not enough.
-        const visible = (sel: string): boolean =>
-          Array.from(document.querySelectorAll(sel)).some((el) => {
-            const h = el as HTMLElement;
-            if (h.offsetParent === null && getComputedStyle(h).position !== 'fixed') return false;
-            const r = h.getBoundingClientRect();
-            return r.width > 0 && r.height > 0;
-          });
+        const visible = (sel: string): boolean => Array.from(document.querySelectorAll(sel)).some(isVisible);
         const hasLoginForm =
           visible('input#username') ||
           visible('input[name="session_key"]') ||
           visible('form.login__form') ||
           (visible('input[type="password"]') && visible('input[type="email"], input[type="text"][autocomplete="username"], input[type="text"][name*="user" i]'));
-        const hasAuthenticatedNav =
-          q('#global-nav') ||
-          q('nav.global-nav') ||
-          q('.global-nav__me') ||
-          q('a[href*="/feed/"][data-link-to="feed"]') ||
-          q('a[href^="/messaging/"].global-nav__primary-link') ||
-          q('header.global-nav');
-        const hasCaptchaWidget =
-          q('#captcha-internal') ||
-          q('iframe[src*="captcha"]') ||
-          q('iframe[title*="captcha" i]') ||
-          q('iframe[src*="recaptcha"]') ||
-          q('iframe[src*="arkoselabs"]') ||
-          q('iframe[src*="funcaptcha"]') ||
-          q('.g-recaptcha');
+
+        // --- authenticated shell ---
+        const navRoots = Array.from(document.querySelectorAll('header, nav, #global-nav, [role="banner"], [role="navigation"]')).filter(isVisible);
+        const inNav = (sel: string): boolean => navRoots.some((root) => Array.from(root.querySelectorAll(sel)).some(isVisible));
+        const authenticatedSignals: string[] = [];
+        if (inNav('a[href*="/messaging"], a[aria-label^="Messaging" i]')) authenticatedSignals.push('messaging');
+        if (inNav('a[href*="/notifications"], a[aria-label^="Notifications" i]')) authenticatedSignals.push('notifications');
+        if (inNav('a[href*="/mynetwork"], a[aria-label^="My Network" i]')) authenticatedSignals.push('mynetwork');
+        const meControl = navRoots.some((root) =>
+          Array.from(root.querySelectorAll('button, a')).some((el) => {
+            if (!isVisible(el) || !el.querySelector('img')) return false;
+            const text = ((el as HTMLElement).innerText || '').replace(/\s+/g, ' ').trim();
+            const aria = el.getAttribute('aria-label') || '';
+            return /^me\b/i.test(text) || /\b(me|account|profile|you)\b/i.test(aria);
+          })
+        );
+        if (meControl || q('.global-nav__me') || q('img.global-nav__me-photo')) authenticatedSignals.push('me');
+        // Supportive only (logged-out pages also link to /jobs): never enough on their own.
+        if (inNav('a[href*="/jobs"], a[aria-label^="Jobs" i]')) authenticatedSignals.push('jobs');
+        if (inNav('button[aria-label^="Home" i], a[aria-label^="Home" i], a[href*="/feed/"][data-link-to="feed"]')) authenticatedSignals.push('home');
+        const legacyShell = q('#global-nav') || q('nav.global-nav') || q('header.global-nav');
+        if (legacyShell) authenticatedSignals.push('legacy-global-nav');
+        const strong = ['messaging', 'notifications', 'mynetwork', 'me'].filter((s) => authenticatedSignals.includes(s)).length;
+        const hasAuthenticatedNav = legacyShell || strong >= 2;
+
+        // --- captcha: only when visibly presented ---
+        const captchaSelector =
+          '#captcha-internal, iframe[src*="captcha"], iframe[title*="captcha" i], iframe[src*="recaptcha"], iframe[src*="arkoselabs"], iframe[src*="funcaptcha"], .g-recaptcha, [role="dialog"][id*="captcha" i]';
+        const captchaNodes = Array.from(document.querySelectorAll(captchaSelector));
+        const hasCaptchaWidget = captchaNodes.some(isVisible);
+        const hasDormantCaptchaMarkup = captchaNodes.length > 0 && !hasCaptchaWidget;
         const hasVerificationCodeInput =
           visible('input[name="pin"]') ||
           visible('input#input__email_verification_pin') ||
@@ -894,7 +924,9 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
           title: (document.title || '').toLowerCase(),
           hasLoginForm,
           hasAuthenticatedNav,
+          authenticatedSignals,
           hasCaptchaWidget,
+          hasDormantCaptchaMarkup,
           hasVerificationCodeInput,
           alertText: collapse(headings).slice(0, 2000),
           visibleText: collapse(body).slice(0, 4000)

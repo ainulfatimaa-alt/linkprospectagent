@@ -133,7 +133,9 @@ export class LinkedInSessionService {
           });
         }
         const result = await this.provider.getAccountState({ navigate: true });
-        this.applyResult(result, this.loginInProgress ? 'login-flow' : 'check');
+        const keepWaiting = this.applyResult(result, this.loginInProgress ? 'login-flow' : 'check');
+        // A user-initiated check that resolves the state (CONNECTED, or a stop condition) ends the login watcher.
+        if (this.loginInProgress && (result.state === 'CONNECTED' || !keepWaiting)) this.stopWatching();
       } catch (err) {
         this.recordError(err, 'LINKEDIN_BROWSER_ERROR', 'Connection check failed.');
         throw err;

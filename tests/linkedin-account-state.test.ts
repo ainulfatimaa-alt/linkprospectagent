@@ -58,6 +58,63 @@ describe('sanitizeUrl / isLinkedInHost', () => {
   });
 });
 
+/** Signals exactly as collected from the client's real authenticated /feed/ on 2026-09-14 (hashed classes, no landmark roles). */
+const REAL_FEED: PageSignals = {
+  ...base,
+  url: 'https://www.linkedin.com/feed/',
+  title: 'feed | linkedin',
+  hasAuthenticatedNav: true,
+  authenticatedSignals: ['messaging', 'notifications', 'mynetwork', 'me', 'jobs', 'home'],
+  hasCaptchaWidget: false,
+  hasDormantCaptchaMarkup: false,
+  alertText: '0 notifications feed post feed post ad options',
+  visibleText: '0 notifications skip to search skip to main content home my network jobs messaging notifications me for business'
+};
+
+describe('classifyAccountState - real-style authenticated feed (2026 markup)', () => {
+  it('CONNECTED from multiple visible member controls, reason lists them', () => {
+    const r = classifyAccountState(REAL_FEED, NOW);
+    expect(r.state).toBe('CONNECTED');
+    expect(r.isAuthenticated).toBe(true);
+    expect(r.reason).toMatch(/messaging, notifications, mynetwork, me/);
+  });
+
+  it('/feed/ is NOT automatically CONNECTED without credible authenticated evidence', () => {
+    const r = classifyAccountState({ ...REAL_FEED, hasAuthenticatedNav: false, authenticatedSignals: ['jobs', 'home'] }, NOW);
+    expect(r.state).toBe('UNKNOWN');
+    expect(r.reason).toMatch(/only \(jobs, home\)/);
+    expect(classifyAccountState({ ...base, url: 'https://www.linkedin.com/feed/' }, NOW).state).toBe('UNKNOWN');
+  });
+
+  it('dormant/hidden captcha markup on the authenticated feed is ignored -> CONNECTED', () => {
+    const r = classifyAccountState({ ...REAL_FEED, hasCaptchaWidget: false, hasDormantCaptchaMarkup: true }, NOW);
+    expect(r.state).toBe('CONNECTED');
+  });
+
+  it('a genuinely VISIBLE captcha widget still wins, even on the feed with the nav present', () => {
+    const r = classifyAccountState({ ...REAL_FEED, hasCaptchaWidget: true }, NOW);
+    expect(r.state).toBe('CAPTCHA');
+    expect(r.reason).toMatch(/visibly presented/);
+  });
+
+  it('the exact login-flow sequence seen live: challengesV2 captcha -> flagship-web login -> feed', () => {
+    const captcha = classifyAccountState({ ...base, url: 'https://www.linkedin.com/checkpoint/challengesV2/AQE.../', hasCaptchaWidget: true, title: 'security verification | linkedin' }, NOW);
+    expect(captcha.state).toBe('CAPTCHA');
+    const login = classifyAccountState({ ...base, url: 'https://www.linkedin.com/flagship-web/login', title: 'sign in | linkedin' }, NOW);
+    expect(login.state).toBe('LOGIN_REQUIRED');
+    expect(classifyUrl('https://www.linkedin.com/flagship-web/login')).toBe('login');
+    expect(classifyAccountState(REAL_FEED, NOW).state).toBe('CONNECTED');
+  });
+
+  it('security states keep precedence over the authenticated nav', () => {
+    expect(classifyAccountState({ ...REAL_FEED, alertText: 'your account has been temporarily restricted' }, NOW).state).toBe('TEMPORARILY_RESTRICTED');
+    expect(classifyAccountState({ ...REAL_FEED, alertText: 'we noticed some unusual activity' }, NOW).state).toBe('SUSPICIOUS_ACTIVITY');
+    expect(classifyAccountState({ ...REAL_FEED, hasVerificationCodeInput: true }, NOW).state).toBe('VERIFICATION_REQUIRED');
+    expect(classifyAccountState({ ...REAL_FEED, url: 'https://www.linkedin.com/checkpoint/challenge/abc' }, NOW).state).toBe('CHECKPOINT');
+    expect(classifyAccountState({ ...REAL_FEED, hasLoginForm: true }, NOW).state).toBe('LOGIN_REQUIRED');
+  });
+});
+
 describe('classifyAccountState', () => {
   it('CONNECTED when the authenticated navigation is on a member page', () => {
     const r = classifyAccountState({ ...base, hasAuthenticatedNav: true }, NOW);
