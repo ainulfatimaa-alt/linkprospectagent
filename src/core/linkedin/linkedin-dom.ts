@@ -77,6 +77,18 @@ export function pageNameMatches(shownName: string, expectedFullName: string, exp
 }
 
 /** Whitespace-insensitive equality used to match the message we typed against what the page shows. */
+/**
+ * What to do with text already sitting in the composer before we type. A
+ * blocked or interrupted attempt can leave the exact draft populated; typing
+ * again would produce a duplicate copy. Exact match = already prepared (do
+ * not type); anything else that is non-empty = block, never append.
+ */
+export function decideComposerPrefill(existing: string, expected: string): 'empty' | 'prepared' | 'mismatch' {
+  const current = existing.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!current) return 'empty';
+  return messageTextMatches(current, expected) ? 'prepared' : 'mismatch';
+}
+
 export function messageTextMatches(shown: string, expected: string): boolean {
   const norm = (t: string): string => t.replace(/\s+/g, ' ').trim();
   return norm(shown) === norm(expected);

@@ -29,6 +29,7 @@ import {
   SEND_BUTTON_NAME,
   THREAD_SELECTORS,
   attributeThreadMessages,
+  decideComposerPrefill,
   decideEndOfList,
   messageTextMatches,
   pageNameMatches,
@@ -231,15 +232,26 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       }
     }
 
-    // 6. type the exact message and read it back
-    const typed = await this.typeIntoComposer(page, composer, body);
-    if (!typed) {
-      await this.clearComposer(page, composer);
-      return this.failedResult('COMPOSER_TEXT_MISMATCH', 'The composer did not contain the exact message after typing; nothing was sent.', (await this.safeInspect(page)).state);
+    // 6. type the exact message and read it back. A blocked / interrupted attempt can leave the exact draft in
+    //    the composer: then it is already prepared and is NOT typed again; any other pre-existing text blocks.
+    const prefill = decideComposerPrefill(await composer.innerText().catch(() => ''), body);
+    if (prefill === 'mismatch') {
+      return this.blockedResult('COMPOSER_NOT_EMPTY', 'The composer already contains text that is not this draft; it was left untouched and nothing was sent.', state.state);
+    }
+    if (prefill === 'empty') {
+      const typed = await this.typeIntoComposer(page, composer, body);
+      if (!typed) {
+        await this.clearComposer(page, composer);
+        return this.failedResult('COMPOSER_TEXT_MISMATCH', 'The composer did not contain the exact message after typing; nothing was sent.', (await this.safeInspect(page)).state);
+      }
+    }
+    if (!messageTextMatches(await composer.innerText().catch(() => ''), body)) {
+      return this.failedResult('COMPOSER_TEXT_MISMATCH', 'The composer does not contain exactly one copy of the message; nothing was sent.', (await this.safeInspect(page)).state);
     }
 
-    // 7. re-verify right before submission
-    state = await this.safeInspect(page);
+    // 7. re-verify right before submission. The messaging app may have just been navigated into (full-page
+    //    compose route) and its header hydrates after the composer: give it the settle window before deciding.
+    state = await this.safeInspectSettled(page);
     if (state.state !== 'CONNECTED') {
       await this.clearComposer(page, composer);
       return this.blockedForState(state.state, 'right before submission');
@@ -297,7 +309,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     } catch (err) {
       return { ok: false, code: 'BROWSER_ERROR', accountState: 'DISCONNECTED', message: describeError(err) };
     }
-    let state = await this.safeInspect(page);
+    let state = await this.safeInspectSettled(page);
     if (state.state !== 'CONNECTED') return { ok: false, code: this.blockCodeForState(state.state), accountState: state.state, message: `LinkedIn state is ${state.state}.` };
 
     const offset = Math.max(0, cursor?.offset ?? 0);
@@ -309,7 +321,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       } catch (err) {
         return { ok: false, code: 'NAVIGATION_FAILED', accountState: (await this.safeInspect(page)).state, message: err instanceof BrowserError ? err.userMessage : describeError(err) };
       }
-      state = await this.safeInspect(page);
+      state = await this.safeInspectSettled(page);
       if (state.state !== 'CONNECTED') return { ok: false, code: this.blockCodeForState(state.state), accountState: state.state, message: `LinkedIn state is ${state.state} on the connections page.` };
     }
 
@@ -426,7 +438,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       return fail(this.failedResult('BROWSER_ERROR', describeError(err), 'DISCONNECTED'));
     }
 
-    let state = await this.safeInspect(page);
+    let state = await this.safeInspectSettled(page);
     if (state.state !== 'CONNECTED') return fail(this.blockedForState(state.state, 'before navigating to the profile'));
 
     try {
@@ -434,7 +446,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     } catch (err) {
       return fail(this.failedResult('NAVIGATION_FAILED', err instanceof BrowserError ? err.userMessage : describeError(err), (await this.safeInspect(page)).state));
     }
-    state = await this.safeInspect(page);
+    state = await this.safeInspectSettled(page);
     if (state.state !== 'CONNECTED') return fail(this.blockedForState(state.state, 'after opening the profile'));
     const title = await page.title().catch(() => '');
     if (/\/in\/unavailable|\/404/i.test(page.url()) || /page not found|this page doesn.t exist/i.test(title.toLowerCase())) {
@@ -714,6 +726,21 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     }
   }
 
+  /**
+   * Gating inspection: like safeInspect but gives a member page that is
+   * still hydrating time to show its header (the messaging app renders the
+   * composer before its global nav). UNKNOWN after the settle window still
+   * blocks; challenge / login states return immediately. Never infers
+   * CONNECTED from the URL.
+   */
+  private async safeInspectSettled(page: Page): Promise<LinkedInAccountStateResult> {
+    try {
+      return await this.inspectSettled(page);
+    } catch {
+      return { state: this.context ? 'UNKNOWN' : 'DISCONNECTED', isAuthenticated: false, currentUrl: null, reason: 'inspection failed', detectedAt: new Date().toISOString() };
+    }
+  }
+
   /** First visible element among the candidate selectors (in a page or frame), waiting up to `timeoutMs` in total. */
   private async firstVisible(scope: Scope, selectors: readonly string[], timeoutMs: number): Promise<Locator | null> {
     const deadline = Date.now() + timeoutMs;
@@ -727,7 +754,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     return null;
   }
 
-  private pause(ms: number): Promise<void> {
+  protected pause(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
@@ -886,6 +913,12 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
   }
 
   private async clearComposer(page: Page, composer: Locator): Promise<void> {
+    try {
+      await composer.fill('', { timeout: 3_000 });
+      if (!(await composer.innerText().catch(() => '')).trim()) return;
+    } catch {
+      // fall through to keyboard clearing
+    }
     try {
       await composer.click({ timeout: 3_000 });
       await page.keyboard.press('Control+A');
@@ -1085,7 +1118,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
    * controls are required; the legacy `#global-nav` shell still counts.
    * Captcha markup only counts when it is visibly rendered.
    */
-  private async collectSignals(page: Page): Promise<PageSignals> {
+  protected async collectSignals(page: Page): Promise<PageSignals> {
     try {
       const raw = await page.evaluate(() => {
         const q = (sel: string): boolean => document.querySelector(sel) !== null;

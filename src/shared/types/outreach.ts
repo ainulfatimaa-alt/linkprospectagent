@@ -61,6 +61,8 @@ export type SendBlockReason =
   | 'EXISTING_CONVERSATION'
   | 'NO_EXISTING_CONVERSATION'
   | 'CONVERSATION_MISMATCH'
+  /** The composer already contained text that is not the exact draft; nothing was typed or sent. */
+  | 'COMPOSER_NOT_EMPTY'
   | 'DO_NOT_CONTACT'
   | 'REQUIRES_REVIEW'
   | 'UNANSWERED_INBOUND'
