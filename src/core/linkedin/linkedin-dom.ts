@@ -89,9 +89,111 @@ export function decideComposerPrefill(existing: string, expected: string): 'empt
   return messageTextMatches(current, expected) ? 'prepared' : 'mismatch';
 }
 
+/**
+ * Canonical form of a message for comparison. Removes only representation
+ * differences that carry no meaning: Unicode normalisation form, zero-width
+ * and BOM characters, NBSP variants, line-break / whitespace runs, and the
+ * typographic-vs-ASCII spelling of the same apostrophe or quotation mark.
+ * Content differences (any missing, extra, duplicated or changed word or
+ * punctuation) survive canonicalisation, so they still compare unequal.
+ */
+export function canonicalMessageText(text: string): string {
+  return text
+    .normalize('NFC')
+    .replace(/\u200B|\u200C|\u200D|\u2060|\uFEFF/g, '')
+    .replace(/[\u00A0\u202F\u2007]/g, ' ')
+    .replace(/[\u2018\u2019\u02BC\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u2033]/g, '"')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function messageTextMatches(shown: string, expected: string): boolean {
-  const norm = (t: string): string => t.replace(/\s+/g, ' ').trim();
-  return norm(shown) === norm(expected);
+  return canonicalMessageText(shown) === canonicalMessageText(expected);
+}
+
+/** Redacted read-back diagnostics: lengths, first differing index and the code points around it - never the text itself. */
+export interface ComposerReadbackDiff {
+  matches: boolean;
+  expectedLength: number;
+  actualLength: number;
+  canonicalExpectedLength: number;
+  canonicalActualLength: number;
+  firstDiffIndex: number;
+  expectedAround: string | null;
+  actualAround: string | null;
+  category: 'match' | 'empty' | 'truncated' | 'extra' | 'duplicate' | 'different';
+}
+
+export function composerReadbackDiff(actual: string, expected: string): ComposerReadbackDiff {
+  const e = canonicalMessageText(expected);
+  const a = canonicalMessageText(actual);
+  const cp = (s: string): string => [...s].map((ch) => 'U+' + (ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, '0')).join(' ');
+  let i = 0;
+  while (i < e.length && i < a.length && e[i] === a[i]) i++;
+  const matches = e === a;
+  let category: ComposerReadbackDiff['category'] = 'different';
+  if (matches) category = 'match';
+  else if (!a) category = 'empty';
+  else if (a === `${e} ${e}` || a === e + e) category = 'duplicate';
+  else if (i === a.length && a.length < e.length) category = 'truncated';
+  else if (i === e.length && a.length > e.length) category = 'extra';
+  return {
+    matches,
+    expectedLength: expected.length,
+    actualLength: actual.length,
+    canonicalExpectedLength: e.length,
+    canonicalActualLength: a.length,
+    firstDiffIndex: matches ? -1 : i,
+    expectedAround: matches ? null : cp(e.slice(Math.max(0, i - 3), i + 4)),
+    actualAround: matches ? null : cp(a.slice(Math.max(0, i - 3), i + 4)),
+    category
+  };
+}
+
+/**
+ * The compose destination of a profile "Message" control. LinkedIn's 2026
+ * control is an anchor whose href is the messaging compose route; loading
+ * it as a top-level navigation is deterministic, whereas clicking it may
+ * be handled by the page script and open the composer inside a hidden
+ * preload frame. Only same-host messaging URLs qualify; anything else
+ * returns null (the caller clicks instead).
+ */
+export function composeUrlFromControl(href: string | null | undefined, currentUrl: string): string | null {
+  if (!href) return null;
+  try {
+    const u = new URL(href, currentUrl);
+    const host = u.hostname.toLowerCase();
+    if (host !== 'linkedin.com' && !host.endsWith('.linkedin.com')) return null;
+    if (!/^\/messaging\//.test(u.pathname)) return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** Computed facts about an <iframe> element, gathered in the parent document. */
+export interface FrameElementFacts {
+  display: string;
+  visibility: string;
+  opacity: string;
+  zIndex: string;
+  width: number;
+  height: number;
+}
+
+/**
+ * A frame is only a usable composer scope when a person could see and
+ * click it: rendered, opaque, not stacked beneath the page and non-empty.
+ * LinkedIn's /preload/ backing frame (opacity 0, z-index -1, full viewport)
+ * fails this even though it contains a working messaging app.
+ */
+export function isUsableComposerFrame(f: FrameElementFacts): boolean {
+  if (f.display === 'none' || f.visibility === 'hidden') return false;
+  if (Number(f.opacity) === 0) return false;
+  if (f.zIndex !== 'auto' && f.zIndex !== '' && Number(f.zIndex) < 0) return false;
+  return f.width > 1 && f.height > 1;
 }
 
 /** Does the profile URL the browser ended up on still point at the requested slug? */

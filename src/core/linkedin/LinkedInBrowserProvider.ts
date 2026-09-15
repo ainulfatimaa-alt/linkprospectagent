@@ -30,7 +30,10 @@ import {
   SEND_BUTTON_NAME,
   THREAD_SELECTORS,
   attributeThreadMessages,
+  composeUrlFromControl,
+  composerReadbackDiff,
   decideComposerPrefill,
+  isUsableComposerFrame,
   decideEndOfList,
   messageTextMatches,
   pageNameMatches,
@@ -305,10 +308,15 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       return this.blockedResult('COMPOSER_NOT_EMPTY', 'The composer already contains text that is not this draft; it was left untouched and nothing was sent.', state.state);
     }
     if (prefill === 'empty') {
-      const typed = await this.typeIntoComposer(page, composer, body);
+      let last: Record<string, unknown> = {};
+      const typed = await this.typeIntoComposer(page, composer, body, (detail) => {
+        last = detail;
+        tracer.record('6:typed', page, detail);
+      });
       if (!typed) {
         await this.clearComposer(page, composer);
-        return this.failedResult('COMPOSER_TEXT_MISMATCH', 'The composer did not contain the exact message after typing; nothing was sent.', (await this.safeInspect(page)).state);
+        const why = last.error ? `typing was not possible (${String(last.error)})` : `after typing the composer held ${String(last.category ?? 'different')} text (${String(last.canonicalActualLength ?? '?')}/${String(last.canonicalExpectedLength ?? '?')} chars)`;
+        return this.failedResult('COMPOSER_TEXT_MISMATCH', `The composer did not contain the exact message: ${why}; nothing was sent.`, (await this.safeInspect(page)).state);
       }
     }
     if (!messageTextMatches(await composer.innerText().catch(() => ''), body)) {
@@ -544,25 +552,47 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     const recheckName = heading ? (await heading.innerText().catch(() => '')).replace(/\s+/g, ' ').trim() : null;
     const recheck = verifyProfileIdentity({ headingName: recheckName, title: await page.title().catch(() => ''), currentUrl: page.url(), expectedSlug: slug, expectedFullName: target.expectedFullName, expectedFirstName: target.expectedFirstName });
     if (!recheck.ok) return fail(this.blockedResult('RECIPIENT_MISMATCH', `Before clicking Message: ${recheck.reason}`, state.state));
-    // The 2026 overlay is a lazily loaded messaging app inside an iframe: give it a moment to exist before clicking.
-    const overlayWaitStarted = Date.now();
-    await this.waitForOverlayReady(page, 8_000);
-    tracer?.record('4:message-control', page, { overlayWaitMs: Date.now() - overlayWaitStarted, controlHref: traceUrl(await messageControl.getAttribute('href').catch(() => null)) });
-    try {
-      await messageControl.click({ timeout: 10_000 });
-    } catch (err) {
-      tracer?.record('4:click-failed', page, { error: describeError(err).slice(0, 160) });
-      return fail(this.failedResult('MESSAGE_CONTROL_UNAVAILABLE', `The "Message" control could not be activated: ${describeError(err)}`, (await this.safeInspect(page)).state));
+    // The 2026 "Message" control is an anchor to the messaging compose route. Loading that href as a top-level
+    // navigation is deterministic: the composer renders in the visible top document. Clicking it instead may be
+    // handled by the page script, which opens the composer inside a hidden preload frame (opacity 0, z-index -1)
+    // where nothing is visible or pointer-reachable. Buttons without an href are still clicked (legacy markup).
+    const controlHref = await messageControl.getAttribute('href').catch(() => null);
+    const composeUrl = composeUrlFromControl(controlHref, page.url());
+    let navigatedToCompose = false;
+    if (composeUrl) {
+      tracer?.record('4:message-control', page, { controlHref: traceUrl(controlHref), method: 'navigate' });
+      try {
+        await this.navigate(page, composeUrl);
+      } catch (err) {
+        tracer?.record('4:navigate-failed', page, { error: describeError(err).slice(0, 160) });
+        return fail(this.failedResult('NAVIGATION_FAILED', err instanceof BrowserError ? err.userMessage : describeError(err), (await this.safeInspect(page)).state));
+      }
+      navigatedToCompose = true;
+      state = await this.safeInspectSettled(page, tracer, '4:compose-state');
+      if (state.state !== 'CONNECTED') return fail(this.blockedForState(state, 'after opening the message composer'));
+    } else {
+      const overlayWaitStarted = Date.now();
+      await this.waitForOverlayReady(page, 8_000);
+      tracer?.record('4:message-control', page, { overlayWaitMs: Date.now() - overlayWaitStarted, controlHref: null, method: 'click' });
+      try {
+        await messageControl.click({ timeout: 10_000 });
+      } catch (err) {
+        tracer?.record('4:click-failed', page, { error: describeError(err).slice(0, 160) });
+        return fail(this.failedResult('MESSAGE_CONTROL_UNAVAILABLE', `The "Message" control could not be activated: ${describeError(err)}`, (await this.safeInspect(page)).state));
+      }
+      tracer?.record('4:after-click', page);
     }
-    tracer?.record('4:after-click', page);
 
-    // Find the composer in any frame. If nothing appears within 12 s, click the same (idempotent) compose
-    // control once more - it only opens/focuses the compose window and can never send - then wait longer.
+    // Find the composer in the visible document / visible frames. If nothing appears within 12 s: after a navigation
+    // simply wait longer; after a click, click the same (idempotent) compose control once more - it only opens or
+    // focuses the compose window and can never send - then wait longer.
     let found = await this.findComposer(page, 12_000);
     if (!found) {
-      const stillVerified = verifyProfileIdentity({ headingName: heading ? (await heading.innerText().catch(() => '')).replace(/\s+/g, ' ').trim() : null, title: await page.title().catch(() => ''), currentUrl: page.url(), expectedSlug: slug, expectedFullName: target.expectedFullName, expectedFirstName: target.expectedFirstName });
-      if (!stillVerified.ok) return fail(this.blockedResult('RECIPIENT_MISMATCH', `Before retrying Message: ${stillVerified.reason}`, state.state));
-      await messageControl.click({ timeout: 10_000 }).catch(() => undefined);
+      if (!navigatedToCompose) {
+        const stillVerified = verifyProfileIdentity({ headingName: heading ? (await heading.innerText().catch(() => '')).replace(/\s+/g, ' ').trim() : null, title: await page.title().catch(() => ''), currentUrl: page.url(), expectedSlug: slug, expectedFullName: target.expectedFullName, expectedFirstName: target.expectedFirstName });
+        if (!stillVerified.ok) return fail(this.blockedResult('RECIPIENT_MISMATCH', `Before retrying Message: ${stillVerified.reason}`, state.state));
+        await messageControl.click({ timeout: 10_000 }).catch(() => undefined);
+      }
       found = await this.findComposer(page, 18_000);
     }
     if (!found) {
@@ -889,8 +919,15 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
   private async findComposer(page: Page, timeoutMs: number): Promise<{ scope: Scope; composer: Locator } | null> {
     const deadline = Date.now() + timeoutMs;
     do {
-      const scopes: Scope[] = [page, ...page.frames().filter((f) => f !== page.mainFrame() && /linkedin\.com/i.test(f.url()))];
-      // Prefer the messaging overlay frame when present.
+      const frames: Frame[] = [];
+      for (const f of page.frames()) {
+        if (f === page.mainFrame() || !/linkedin\.com/i.test(f.url())) continue;
+        // Only frames a person could see and click. LinkedIn's hidden /preload/ backing frame (opacity 0, z-index -1)
+        // hosts a working messaging app, but nothing typed there is visible or pointer-reachable.
+        if (await this.isFrameUsable(f)) frames.push(f);
+      }
+      const scopes: Scope[] = [page, ...frames];
+      // Prefer a (visible) messaging overlay frame when present.
       scopes.sort((a, b) => Number(isOverlayFrame(b)) - Number(isOverlayFrame(a)));
       for (const scope of scopes) {
         for (const selector of LINKEDIN_SELECTORS.composer) {
@@ -901,6 +938,21 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       await this.pause(500);
     } while (Date.now() < deadline);
     return null;
+  }
+
+  private async isFrameUsable(frame: Frame): Promise<boolean> {
+    try {
+      const el = await frame.frameElement();
+      const facts = await el.evaluate((node) => {
+        const f = node as HTMLIFrameElement;
+        const cs = getComputedStyle(f);
+        const r = f.getBoundingClientRect();
+        return { display: cs.display, visibility: cs.visibility, opacity: cs.opacity, zIndex: cs.zIndex, width: r.width, height: r.height };
+      });
+      return isUsableComposerFrame(facts);
+    } catch {
+      return false;
+    }
   }
 
   private async conversationContainerFor(composer: Locator): Promise<Locator | null> {
@@ -971,26 +1023,39 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
    * lost) clear and type line by line with Shift+Enter - never Enter, which
    * can submit in LinkedIn's "press Enter to send" mode.
    */
-  private async typeIntoComposer(page: Page, composer: Locator, body: string): Promise<boolean> {
+  /**
+   * Put the exact message into the composer and read it back. Focus is
+   * given programmatically (a pointer click is not required to type and
+   * can be intercepted by LinkedIn's typeahead / stacking); `fill` first,
+   * keyboard entry as fallback. The read-back is compared canonically and
+   * the (redacted) outcome is reported through `onResult` for the trace.
+   */
+  private async typeIntoComposer(page: Page, composer: Locator, body: string, onResult?: (detail: Record<string, unknown>) => void): Promise<boolean> {
     const lines = body.replace(/\r\n?/g, '\n').split('\n');
-    try {
-      await composer.click({ timeout: 5_000 });
-      await composer.fill(body, { timeout: 10_000 });
+    const readback = async (method: string): Promise<boolean> => {
       await this.pause(300);
-      if (messageTextMatches(await composer.innerText(), body)) return true;
-    } catch {
-      // fall through to keyboard entry
+      const shown = await composer.innerText().catch(() => '');
+      const diff = composerReadbackDiff(shown, body);
+      onResult?.({ method, ...diff });
+      return diff.matches;
+    };
+    try {
+      await composer.focus({ timeout: 5_000 });
+      await composer.fill(body, { timeout: 10_000 });
+      if (await readback('fill')) return true;
+    } catch (err) {
+      onResult?.({ method: 'fill', error: describeError(err).replace(/\s+/g, ' ').slice(0, 160) });
     }
     try {
       await this.clearComposer(page, composer);
-      await composer.click({ timeout: 5_000 });
+      await composer.focus({ timeout: 5_000 });
       for (let i = 0; i < lines.length; i++) {
         if (i > 0) await page.keyboard.press('Shift+Enter');
         if (lines[i]) await page.keyboard.type(lines[i], { delay: 8 });
       }
-      await this.pause(300);
-      return messageTextMatches(await composer.innerText(), body);
-    } catch {
+      return await readback('keyboard');
+    } catch (err) {
+      onResult?.({ method: 'keyboard', error: describeError(err).replace(/\s+/g, ' ').slice(0, 160) });
       return false;
     }
   }
@@ -1003,7 +1068,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       // fall through to keyboard clearing
     }
     try {
-      await composer.click({ timeout: 3_000 });
+      await composer.focus({ timeout: 3_000 });
       await page.keyboard.press('Control+A');
       await page.keyboard.press('Delete');
     } catch {
