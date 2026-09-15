@@ -345,6 +345,55 @@ describe('campaign lifecycle: start / pause / resume / restart / safety stop', (
   });
 });
 
+describe('campaign allowance display (sent / limit / remaining)', () => {
+  it('DRAFT campaign on Day 1: 0/50 => 50 remaining; status never zeroes the allowance', async () => {
+    h.ctx.settings.update({ messageRampStartDate: '2026-09-13' }); // global ramp is on Day 2 (60): irrelevant to the draft campaign's own Day 1
+    await prospectWithDraft(h);
+    const c = h.ctx.campaigns.create({ name: 'Draft' });
+    expect(h.ctx.campaigns.metrics(c.id)).toMatchObject({ status: 'DRAFT', sentToday: 0, dailyLimit: 50, remainingToday: 50, currentRampDay: 1 });
+    expect(h.ctx.campaigns.list()[0]).toMatchObject({ sentToday: 0, dailyLimit: 50 });
+  });
+
+  it('RUNNING campaign: 0/50 => 50, 1/50 => 49, 50/50 => 0, never below 0; Day 2 0/60 => 60', async () => {
+    h.ctx.settings.update({ minimumDelayBetweenMessages: 30 });
+    await prospectWithDraft(h);
+    const c = await startCampaign(h, { autoSend: false });
+    expect(h.ctx.campaigns.metrics(c.id)).toMatchObject({ status: 'RUNNING', sentToday: 0, dailyLimit: 50, remainingToday: 50, currentRampDay: 1 });
+
+    // One real confirmed send through the guarded path -> 1/50, 49 remaining (global count, shared with manual sends).
+    const id = h.ctx.prospects.list({ limit: 10, offset: 0 }).items[0].id;
+    expect((await h.ctx.sending.sendFirstMessage(id, 'manual')).outcome).toBe('CONFIRMED');
+    expect(h.ctx.campaigns.metrics(c.id)).toMatchObject({ sentToday: 1, dailyLimit: 50, remainingToday: 49 });
+
+    // At the cap (49 more confirmed sends recorded via the counter repository, as the send path does): 50/50 => 0.
+    const ramp = h.ctx.dailyCounter.getStatus(h.clock.now);
+    for (let i = 0; i < 49; i++) {
+      h.clock.advance(31_000);
+      h.ctx.counterRepo.recordConfirmedSend(ramp.businessDate, h.clock.now.toISOString());
+    }
+    expect(h.ctx.campaigns.metrics(c.id)).toMatchObject({ sentToday: 50, dailyLimit: 50, remainingToday: 0 });
+    // Over the cap can only happen if the counter is pushed past it (it cannot via the send path); remaining still floors at 0.
+    h.ctx.counterRepo.recordConfirmedSend(ramp.businessDate, h.clock.now.toISOString());
+    expect(h.ctx.campaigns.metrics(c.id).remainingToday).toBe(0);
+    expect(h.ctx.campaigns.metrics(c.id).remainingToday).toBeGreaterThanOrEqual(0);
+
+    // Next business day = ramp Day 2: 0/60 => 60 remaining.
+    h.clock.set(new Date(Date.parse(NOON_DUBAI) + 86_400_000).toISOString());
+    expect(h.ctx.campaigns.metrics(c.id)).toMatchObject({ sentToday: 0, dailyLimit: 60, remainingToday: 60, currentRampDay: 2 });
+  });
+
+  it('the global hard ceiling still caps the displayed allowance for draft and running campaigns', async () => {
+    await prospectWithDraft(h);
+    const draft = h.ctx.campaigns.create({ name: 'Draft', rampStartLimit: 100, rampMaximum: 100 });
+    h.ctx.settings.update({ maxFirstMessagesPerDay: 30, messageRampMaximum: 30, messageRampStartLimit: 30 });
+    expect(h.ctx.campaigns.metrics(draft.id)).toMatchObject({ dailyLimit: 30, remainingToday: 30 });
+    h.ctx.campaigns.addProspects(draft.id, h.ctx.prospects.list({ limit: 10, offset: 0 }).items.map((p) => p.id));
+    expect((await h.ctx.campaigns.start(draft.id)).ok).toBe(true);
+    expect(h.ctx.campaigns.metrics(draft.id)).toMatchObject({ status: 'RUNNING', dailyLimit: 30, remainingToday: 30, currentRampDay: 1 });
+    expect(h.ctx.dailyCounter.getStatus(h.clock.now).hardDailyCeiling).toBe(100);
+  });
+});
+
 describe('campaign + existing protections', () => {
   it('a rejected draft keeps the prospect (NEEDS_REVIEW), is never auto-regenerated or sent, and a deliberate fresh draft brings it back to QUEUED', async () => {
     const id = await prospectWithDraft(h);
@@ -446,7 +495,7 @@ describe('campaign + existing protections', () => {
     await h.ctx.scheduler.runCycle();
     const items = h.ctx.campaigns.list();
     expect(items.map((i) => [i.name, i.status, i.sentToday, i.dailyLimit, i.audienceCount])).toEqual([
-      ['Later', 'DRAFT', 0, 50, 0], // Jane is a manual prospect, so the auto-audience (connections) is empty
+      ['Later', 'DRAFT', 1, 50, 0], // sent-today is the global count (shared cap); Jane is a manual prospect, so the auto-audience is empty
       ['Live', 'RUNNING', 1, 50, 1]
     ]);
     expect(h.ctx.campaigns.stop(c.id).status).toBe('STOPPED');

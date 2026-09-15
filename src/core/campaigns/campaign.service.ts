@@ -22,6 +22,7 @@ import type {
 } from '../../shared/types/campaigns';
 import type { ProspectRecord } from '../../shared/types/prospect';
 import type { CampaignSchedule } from '../linkedin/daily-counter.service';
+import type { DailyRampStatus } from '../../shared/types/ramp';
 import { LINKEDIN_CHALLENGE_STATES } from '../../shared/types/linkedin';
 import { LINKEDIN_HARD_DAILY_CEILING } from '../../shared/constants/app';
 import { isValidTimeZone, toBusinessDate } from '../../shared/utils/time';
@@ -99,11 +100,12 @@ export class CampaignService {
       const counts = this.deps.campaigns.stateCounts(c.id);
       const live = this.deps.campaigns.getLive();
       const isLive = live?.id === c.id;
+      const allowance = this.allowance(c, isLive, ramp);
       return {
         ...c,
         audienceCount: this.deps.campaigns.memberCount(c.id),
-        sentToday: isLive ? ramp.messagesSentToday : 0,
-        dailyLimit: isLive ? ramp.dailyMessageLimit : this.limitForDay(c, 1),
+        sentToday: allowance.sentToday,
+        dailyLimit: allowance.dailyLimit,
         replies: this.replyCount(c.id),
         pendingApprovals: counts.WAITING_FOR_APPROVAL
       };
@@ -148,6 +150,7 @@ export class CampaignService {
     const isLive = live?.id === c.id;
     const ramp = this.deps.dailyCounter.getStatus(this.now());
     const session = this.deps.session.getStatus();
+    const allowance = this.allowance(c, isLive, ramp);
     return {
       campaignId: c.id,
       status: c.status,
@@ -157,10 +160,10 @@ export class CampaignService {
       safetyStopReason: c.safetyStopReason,
       audienceCount: this.deps.campaigns.memberCount(c.id),
       states: counts,
-      sentToday: ramp.messagesSentToday,
-      dailyLimit: isLive ? ramp.dailyMessageLimit : this.limitForDay(c, 1),
-      remainingToday: isLive ? ramp.remainingMessagesToday : 0,
-      currentRampDay: isLive ? ramp.currentRampDay : 1,
+      sentToday: allowance.sentToday,
+      dailyLimit: allowance.dailyLimit,
+      remainingToday: allowance.remainingToday,
+      currentRampDay: allowance.rampDay,
       rampStartDate: c.rampStartDate,
       firstMessagesSentToday: ramp.firstMessagesSentToday,
       followUpsSentToday: ramp.followUpsSentToday,
@@ -435,6 +438,19 @@ export class CampaignService {
       if (conn && (conn.conversationState === 'INBOUND_REPLY' || conn.conversationState === 'ACTIVE_CONVERSATION')) n++;
     }
     return n;
+  }
+
+  /**
+   * Today's allowance as the client sees it. Sent = the GLOBAL confirmed
+   * count (every campaign and manual send shares the daily cap). The limit
+   * is the live campaign's ramp value, or - for a campaign that has not
+   * started - what Day 1 would allow. Remaining is always limit - sent,
+   * floored at 0; a campaign's status never zeroes the displayed allowance.
+   */
+  private allowance(c: CampaignRecord, isLive: boolean, ramp: DailyRampStatus): { sentToday: number; dailyLimit: number; remainingToday: number; rampDay: number } {
+    const sentToday = ramp.messagesSentToday;
+    const dailyLimit = isLive ? ramp.dailyMessageLimit : this.limitForDay(c, 1);
+    return { sentToday, dailyLimit, remainingToday: Math.max(0, dailyLimit - sentToday), rampDay: isLive ? ramp.currentRampDay : 1 };
   }
 
   private limitForDay(c: CampaignRecord, day: number): number {
