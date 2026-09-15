@@ -13,6 +13,7 @@ import type {
   LinkedInProvider,
   LinkedInSendOptions,
   LinkedInSendResult,
+  LinkedInSendTraceEntry,
   LinkedInSendTarget,
   LinkedInThreadMessage
 } from '../providers';
@@ -60,6 +61,57 @@ export interface LinkedInBrowserProviderOptions {
 
 /** A page or an iframe (the 2026 messaging overlay is an iframe). */
 type Scope = Page | Frame;
+
+/** Strip query strings and mask member ids so a trace never carries recipient identifiers or tokens. */
+function traceUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    return `${u.origin}${u.pathname}`.replace(/ACoAA[\w-]+/g, 'ACoAA…').slice(0, 160);
+  } catch {
+    return url.split('?')[0].slice(0, 160);
+  }
+}
+
+/** Per-send trace collector (see LinkedInSendTraceEntry). Cheap, bounded, secret-free. */
+export class SendTracer {
+  readonly entries: LinkedInSendTraceEntry[] = [];
+  private readonly startedAt = Date.now();
+  constructor(private readonly pages: () => Page[]) {}
+  record(step: string, page: Page | null, detail?: Record<string, unknown>): void {
+    if (this.entries.length >= 60) return;
+    const all = this.pages();
+    const url = page && !page.isClosed() ? page.url() : null;
+    const frames = page && !page.isClosed() ? page.frames().filter((f) => f !== page.mainFrame() && /linkedin\.com/i.test(f.url())).map((f) => traceUrl(f.url()) ?? '') : undefined;
+    this.entries.push({
+      step,
+      at: new Date().toISOString(),
+      elapsedMs: Date.now() - this.startedAt,
+      url: traceUrl(url),
+      pageIndex: page ? all.indexOf(page) : -1,
+      pageCount: all.length,
+      pageClosed: page ? page.isClosed() : true,
+      ...(frames && frames.length ? { frames } : {}),
+      ...(detail ? { detail } : {})
+    });
+  }
+  stateDetail(state: LinkedInAccountStateResult, signals?: PageSignals | null): Record<string, unknown> {
+    return {
+      state: state.state,
+      reason: state.reason,
+      ...(signals
+        ? {
+            authenticatedSignals: signals.authenticatedSignals ?? [],
+            hasAuthenticatedNav: signals.hasAuthenticatedNav,
+            hasCaptchaWidget: signals.hasCaptchaWidget,
+            hasVerificationCodeInput: signals.hasVerificationCodeInput,
+            hasLoginForm: signals.hasLoginForm,
+            title: (signals.title || '').slice(0, 60)
+          }
+        : {})
+    };
+  }
+}
 
 interface OpenedConversation {
   ok: true;
@@ -166,12 +218,18 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
    * a few seconds before reporting UNKNOWN. Challenge/login states are
    * returned immediately (they never improve by waiting).
    */
-  private async inspectSettled(page: Page, maxWaitMs = 8_000): Promise<LinkedInAccountStateResult> {
+  private async inspectSettled(page: Page, maxWaitMs = 8_000, onPoll?: (poll: number, result: LinkedInAccountStateResult, signals: PageSignals) => void): Promise<LinkedInAccountStateResult> {
     const deadline = Date.now() + maxWaitMs;
-    let result = await this.inspect(page);
+    let poll = 0;
+    let signals = await this.collectSignals(page);
+    let result = classifyAccountState(signals);
+    onPoll?.(poll, result, signals);
     while (result.state === 'UNKNOWN' && isLinkedInHost(page.url()) && Date.now() < deadline) {
       await this.pause(1_000);
-      result = await this.inspect(page);
+      poll++;
+      signals = await this.collectSignals(page);
+      result = classifyAccountState(signals);
+      onPoll?.(poll, result, signals);
     }
     return result;
   }
@@ -214,10 +272,17 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
    * Anything after step 7 that cannot be proven is UNCERTAIN, never FAILED.
    */
   async sendMessage(target: LinkedInSendTarget, body: string, _fingerprint: string, options: LinkedInSendOptions): Promise<LinkedInSendResult> {
-    const opened = await this.openVerifiedConversation(target);
+    const tracer = new SendTracer(() => this.context?.pages() ?? []);
+    const result = await this.sendMessageTraced(target, body, options, tracer);
+    return { ...result, trace: tracer.entries };
+  }
+
+  private async sendMessageTraced(target: LinkedInSendTarget, body: string, options: LinkedInSendOptions, tracer: SendTracer): Promise<LinkedInSendResult> {
+    const opened = await this.openVerifiedConversation(target, tracer);
     if (!opened.ok) return opened.result;
     const { page, scope, composer, container } = opened;
     let state = opened.state;
+    tracer.record('5b:thread-check', page, { scope: scope === page ? 'page' : `frame:${traceUrl((scope as Frame).url())}`, mode: options.mode });
 
     // 5b. explicit mode check against the thread contents (never inferred from the DOM alone)
     const existing = await this.threadMessageBodies(scope, container);
@@ -235,6 +300,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     // 6. type the exact message and read it back. A blocked / interrupted attempt can leave the exact draft in
     //    the composer: then it is already prepared and is NOT typed again; any other pre-existing text blocks.
     const prefill = decideComposerPrefill(await composer.innerText().catch(() => ''), body);
+    tracer.record('6:composer-prefill', page, { prefill, existingMessages: existing.length });
     if (prefill === 'mismatch') {
       return this.blockedResult('COMPOSER_NOT_EMPTY', 'The composer already contains text that is not this draft; it was left untouched and nothing was sent.', state.state);
     }
@@ -246,17 +312,21 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       }
     }
     if (!messageTextMatches(await composer.innerText().catch(() => ''), body)) {
+      tracer.record('6:composer-mismatch', page);
       return this.failedResult('COMPOSER_TEXT_MISMATCH', 'The composer does not contain exactly one copy of the message; nothing was sent.', (await this.safeInspect(page)).state);
     }
+    tracer.record('6:composer-ready', page, { composerScope: scope === page ? 'page' : 'frame', composerVisible: await composer.isVisible().catch(() => false) });
 
     // 7. re-verify right before submission. The messaging app may have just been navigated into (full-page
     //    compose route) and its header hydrates after the composer: give it the settle window before deciding.
-    state = await this.safeInspectSettled(page);
+    state = await this.safeInspectSettled(page, tracer, '7:pre-submit-state');
     if (state.state !== 'CONNECTED') {
+      tracer.record('7:blocked', page, { state: state.state, reason: state.reason });
       await this.clearComposer(page, composer);
-      return this.blockedForState(state.state, 'right before submission');
+      return this.blockedForState(state, 'right before submission');
     }
     const recheck = await this.verifyConversationHeader(scope, container, target, linkedInProfileSlug(target.profileUrl) ?? '');
+    tracer.record('7:recipient-recheck', page, { ok: recheck.ok, shownName: recheck.shownName, isNew: recheck.isNew });
     if (!recheck.ok) {
       await this.clearComposer(page, composer);
       return this.blockedResult('RECIPIENT_MISMATCH', recheck.message, state.state);
@@ -268,6 +338,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     }
 
     const submittedAt = new Date().toISOString();
+    tracer.record('7:send-click', page);
     try {
       await sendButton.click({ timeout: 5_000 });
     } catch (err) {
@@ -425,7 +496,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
    * inside a messaging-overlay iframe -> conversation header/recipient must
    * identify the same member (profile-slug link, recipient pill or heading).
    */
-  private async openVerifiedConversation(target: LinkedInSendTarget): Promise<OpenedConversation | { ok: false; result: LinkedInSendResult }> {
+  private async openVerifiedConversation(target: LinkedInSendTarget, tracer?: SendTracer): Promise<OpenedConversation | { ok: false; result: LinkedInSendResult }> {
     const fail = (result: LinkedInSendResult): { ok: false; result: LinkedInSendResult } => ({ ok: false, result });
     const slug = linkedInProfileSlug(target.profileUrl);
     if (!slug) return fail(this.blockedResult('INVALID_PROFILE_URL', 'The profile URL is not a valid LinkedIn profile URL.', 'UNKNOWN'));
@@ -438,16 +509,17 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       return fail(this.failedResult('BROWSER_ERROR', describeError(err), 'DISCONNECTED'));
     }
 
-    let state = await this.safeInspectSettled(page);
-    if (state.state !== 'CONNECTED') return fail(this.blockedForState(state.state, 'before navigating to the profile'));
+    let state = await this.safeInspectSettled(page, tracer, '1:initial-state');
+    if (state.state !== 'CONNECTED') return fail(this.blockedForState(state, 'before navigating to the profile'));
 
     try {
       await this.navigate(page, target.profileUrl);
     } catch (err) {
+      tracer?.record('2:navigate-failed', page, { error: describeError(err).slice(0, 160) });
       return fail(this.failedResult('NAVIGATION_FAILED', err instanceof BrowserError ? err.userMessage : describeError(err), (await this.safeInspect(page)).state));
     }
-    state = await this.safeInspectSettled(page);
-    if (state.state !== 'CONNECTED') return fail(this.blockedForState(state.state, 'after opening the profile'));
+    state = await this.safeInspectSettled(page, tracer, '2:profile-state');
+    if (state.state !== 'CONNECTED') return fail(this.blockedForState(state, 'after opening the profile'));
     const title = await page.title().catch(() => '');
     if (/\/in\/unavailable|\/404/i.test(page.url()) || /page not found|this page doesn.t exist/i.test(title.toLowerCase())) {
       return fail(this.failedResult('PROFILE_NOT_FOUND', 'LinkedIn reports this profile does not exist or is unavailable.', state.state));
@@ -457,6 +529,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     const heading = await this.firstVisible(page, PROFILE_2026.nameHeading, Math.min(this.navigationTimeoutMs, 20_000));
     const headingName = heading ? (await heading.innerText().catch(() => '')).replace(/\s+/g, ' ').trim() : null;
     const identity = verifyProfileIdentity({ headingName, title, currentUrl: page.url(), expectedSlug: slug, expectedFullName: target.expectedFullName, expectedFirstName: target.expectedFirstName });
+    tracer?.record('3:identity', page, { ok: identity.ok, headingPresent: !!headingName });
     if (!identity.ok) {
       const notFound = !headingName;
       return fail(notFound ? this.failedResult('PROFILE_NOT_FOUND', identity.reason, state.state) : this.blockedResult('RECIPIENT_MISMATCH', identity.reason, state.state));
@@ -472,12 +545,16 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     const recheck = verifyProfileIdentity({ headingName: recheckName, title: await page.title().catch(() => ''), currentUrl: page.url(), expectedSlug: slug, expectedFullName: target.expectedFullName, expectedFirstName: target.expectedFirstName });
     if (!recheck.ok) return fail(this.blockedResult('RECIPIENT_MISMATCH', `Before clicking Message: ${recheck.reason}`, state.state));
     // The 2026 overlay is a lazily loaded messaging app inside an iframe: give it a moment to exist before clicking.
+    const overlayWaitStarted = Date.now();
     await this.waitForOverlayReady(page, 8_000);
+    tracer?.record('4:message-control', page, { overlayWaitMs: Date.now() - overlayWaitStarted, controlHref: traceUrl(await messageControl.getAttribute('href').catch(() => null)) });
     try {
       await messageControl.click({ timeout: 10_000 });
     } catch (err) {
+      tracer?.record('4:click-failed', page, { error: describeError(err).slice(0, 160) });
       return fail(this.failedResult('MESSAGE_CONTROL_UNAVAILABLE', `The "Message" control could not be activated: ${describeError(err)}`, (await this.safeInspect(page)).state));
     }
+    tracer?.record('4:after-click', page);
 
     // Find the composer in any frame. If nothing appears within 12 s, click the same (idempotent) compose
     // control once more - it only opens/focuses the compose window and can never send - then wait longer.
@@ -488,10 +565,15 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       await messageControl.click({ timeout: 10_000 }).catch(() => undefined);
       found = await this.findComposer(page, 18_000);
     }
-    if (!found) return fail(this.failedResult('COMPOSER_NOT_FOUND', 'The message composer did not open.', (await this.safeInspect(page)).state));
+    if (!found) {
+      tracer?.record('4:composer-not-found', page);
+      return fail(this.failedResult('COMPOSER_NOT_FOUND', 'The message composer did not open.', (await this.safeInspect(page)).state));
+    }
     const { scope, composer } = found;
+    tracer?.record('4:composer-found', page, { composerScope: scope === page ? 'page' : `frame:${traceUrl((scope as Frame).url())}` });
     const container = await this.conversationContainerFor(composer);
     const headerCheck = await this.verifyConversationHeader(scope, container, target, slug);
+    tracer?.record('5:recipient-check', page, { ok: headerCheck.ok, shownName: headerCheck.shownName, isNew: headerCheck.isNew });
     if (!headerCheck.ok) {
       await this.closeConversationOverlay(scope, container, page);
       return fail(this.blockedResult('RECIPIENT_MISMATCH', headerCheck.message, state.state));
@@ -714,8 +796,8 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     return { outcome: 'FAILED', code, accountState, message };
   }
 
-  private blockedForState(state: LinkedInAccountState, when: string): LinkedInSendResult {
-    return this.blockedResult(this.blockCodeForState(state), `LinkedIn state was ${state} ${when}; the send was stopped.`, state);
+  private blockedForState(state: LinkedInAccountStateResult, when: string): LinkedInSendResult {
+    return this.blockedResult(this.blockCodeForState(state.state), `LinkedIn state was ${state.state} ${when}; the send was stopped. (${state.reason}${state.currentUrl ? ` at ${traceUrl(state.currentUrl)}` : ''})`, state.state);
   }
 
   private async safeInspect(page: Page): Promise<LinkedInAccountStateResult> {
@@ -733,10 +815,11 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
    * blocks; challenge / login states return immediately. Never infers
    * CONNECTED from the URL.
    */
-  private async safeInspectSettled(page: Page): Promise<LinkedInAccountStateResult> {
+  private async safeInspectSettled(page: Page, tracer?: SendTracer, step = 'inspect'): Promise<LinkedInAccountStateResult> {
     try {
-      return await this.inspectSettled(page);
-    } catch {
+      return await this.inspectSettled(page, 8_000, (poll, result, signals) => tracer?.record(`${step}:poll${poll}`, page, tracer.stateDetail(result, signals)));
+    } catch (err) {
+      tracer?.record(`${step}:threw`, page, { error: describeError(err).slice(0, 160) });
       return { state: this.context ? 'UNKNOWN' : 'DISCONNECTED', isAuthenticated: false, currentUrl: null, reason: 'inspection failed', detectedAt: new Date().toISOString() };
     }
   }

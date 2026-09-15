@@ -48,11 +48,34 @@ export interface LinkedInSendOptions {
  * - BLOCKED: a safety stop before submission (state changed, recipient
  *   mismatch, existing/missing conversation). Nothing was typed or sent.
  */
+/**
+ * One step of the browser send path, recorded for the activity log so a
+ * blocked / failed / uncertain attempt can be reconstructed afterwards.
+ * Never contains cookies, tokens, storage or message bodies - only the
+ * step, timing, page identity, URL path (query stripped, member ids
+ * masked) and the non-sensitive state signals.
+ */
+export interface LinkedInSendTraceEntry {
+  step: string;
+  at: string;
+  elapsedMs: number;
+  url: string | null;
+  pageIndex: number;
+  pageCount: number;
+  pageClosed: boolean;
+  frames?: string[];
+  detail?: Record<string, unknown>;
+}
+
+interface SendResultTrace {
+  trace?: LinkedInSendTraceEntry[];
+}
+
 export type LinkedInSendResult =
-  | { outcome: 'CONFIRMED'; code: 'CONFIRMED'; accountState: LinkedInAccountState; threadUrl: string | null; submittedAt: string; confirmedAt: string; message: string }
-  | { outcome: 'FAILED'; code: SendFailureCode; accountState: LinkedInAccountState; message: string }
-  | { outcome: 'UNCERTAIN'; code: SendUncertainCode; accountState: LinkedInAccountState; submittedAt: string; message: string }
-  | { outcome: 'BLOCKED'; code: SendBlockReason; accountState: LinkedInAccountState; message: string };
+  | ({ outcome: 'CONFIRMED'; code: 'CONFIRMED'; accountState: LinkedInAccountState; threadUrl: string | null; submittedAt: string; confirmedAt: string; message: string } & SendResultTrace)
+  | ({ outcome: 'FAILED'; code: SendFailureCode; accountState: LinkedInAccountState; message: string } & SendResultTrace)
+  | ({ outcome: 'UNCERTAIN'; code: SendUncertainCode; accountState: LinkedInAccountState; submittedAt: string; message: string } & SendResultTrace)
+  | ({ outcome: 'BLOCKED'; code: SendBlockReason; accountState: LinkedInAccountState; message: string } & SendResultTrace);
 
 /** One existing 1st-degree connection as listed by LinkedIn. */
 export interface LinkedInConnectionRecord {

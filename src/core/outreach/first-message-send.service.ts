@@ -282,7 +282,22 @@ export class OutboundSendService {
     const base = { prospectId: prospect.id, messageId: draft.id, trigger, mode, at: nowIso, accountState: result.accountState } as const;
     const who = prospect.fullName || prospect.linkedinProfileUrl;
     const label = mode === 'FOLLOW_UP' ? 'Follow-up' : 'First message';
-    const meta = { prospectId: prospect.id, messageId: draft.id, candidateId: candidate?.id ?? null, trigger, mode, code: result.code, accountState: result.accountState, startedAt };
+    const campaign = this.deps.campaignForProspect?.(prospect.id) ?? null;
+    const meta = {
+      prospectId: prospect.id,
+      messageId: draft.id,
+      candidateId: candidate?.id ?? null,
+      trigger,
+      mode,
+      code: result.code,
+      accountState: result.accountState,
+      startedAt,
+      lockHolder: this.deps.lock.currentHolder,
+      campaignId: campaign?.id ?? null,
+      campaignStatus: campaign?.status ?? null,
+      schedulerHalted: this.deps.isSchedulerHalted?.() ?? false,
+      ...(result.trace ? { trace: result.trace } : {})
+    };
     const A = OUTREACH_ACTIONS;
     const actions = mode === 'FOLLOW_UP'
       ? { sent: A.FOLLOWUP_SENT, failed: A.FOLLOWUP_FAILED, uncertain: A.FOLLOWUP_UNCERTAIN }
@@ -333,6 +348,11 @@ export class OutboundSendService {
         const code = result.outcome === 'BLOCKED' ? result.code : ('DRAFT_NOT_SENDABLE' as SendBlockReason);
         this.deps.messages.markBlocked(draft.id, code, result.message);
         this.maybeLogSendPaused(result.accountState, who);
+        this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.SEND_TRACE, `${label} to ${who} blocked in the browser path (${code}); ${result.trace?.length ?? 0} trace step(s) recorded.`, {
+          entityType: 'prospect',
+          entityId: String(prospect.id),
+          metadata: meta
+        });
         return this.blocked(mode, prospect.id, draft.id, code, result.message, trigger, result.accountState, startedAt);
       }
     }

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { classifyAccountState, type PageSignals } from '../src/core/linkedin/account-state';
-import { LinkedInBrowserProvider } from '../src/core/linkedin/LinkedInBrowserProvider';
+import { LinkedInBrowserProvider, SendTracer } from '../src/core/linkedin/LinkedInBrowserProvider';
 import { decideComposerPrefill } from '../src/core/linkedin/linkedin-dom';
 import { connect, createHarness, FakeGroq, JANE, prospectWithDraft, startCampaign, type Harness } from './helpers/outreach-harness';
 
@@ -68,6 +68,10 @@ class ScriptedProvider extends LinkedInBrowserProvider {
     // @ts-expect-error - private
     return this.safeInspectSettled({ url: () => COMPOSE_URL } as never);
   }
+  async settledTraced(tracer: SendTracer, step: string, fakePage: unknown): Promise<{ state: string; reason: string }> {
+    // @ts-expect-error - private
+    return this.safeInspectSettled(fakePage as never, tracer, step);
+  }
   async single(): Promise<{ state: string }> {
     // @ts-expect-error - private
     return this.safeInspect({ url: () => COMPOSE_URL } as never);
@@ -116,6 +120,46 @@ describe('provider gating inspection settles on a hydrating member page (regress
       expect(p.inspections).toBe(1);
       expect(p.pauses).toEqual([]);
     }
+  });
+});
+
+describe('production send trace (what the activity log records for a blocked attempt)', () => {
+  it('records every pre-submit settle poll with timestamp, URL (query stripped), page identity, state, reason and signals', async () => {
+    const p = new ScriptedProvider({ profileDir: 'unused', getLaunchConfig: () => ({ channel: 'auto', navigationTimeoutMs: 1000 }), onBrowserClosed: () => undefined });
+    vi.spyOn(Date, 'now').mockImplementation(() => p.clock);
+    p.script = [HYDRATING, HYDRATING, HYDRATED];
+    const fakePage = { url: () => COMPOSE_URL, isClosed: () => false, frames: () => [], mainFrame: () => null };
+    const tracer = new SendTracer(() => [fakePage as never]);
+    const r = await p.settledTraced(tracer, '7:pre-submit-state', fakePage);
+    expect(r.state).toBe('CONNECTED');
+    expect(tracer.entries.map((e) => e.step)).toEqual(['7:pre-submit-state:poll0', '7:pre-submit-state:poll1', '7:pre-submit-state:poll2']);
+    expect(tracer.entries.map((e) => e.detail?.state)).toEqual(['UNKNOWN', 'UNKNOWN', 'CONNECTED']);
+    expect(tracer.entries[0].detail).toMatchObject({ reason: expect.stringMatching(/no credible authenticated navigation/), authenticatedSignals: [], hasAuthenticatedNav: false, hasCaptchaWidget: false, hasLoginForm: false });
+    expect(tracer.entries[2].detail).toMatchObject({ authenticatedSignals: expect.arrayContaining(['messaging', 'me']), hasAuthenticatedNav: true });
+    expect(tracer.entries[0].url).toBe('https://www.linkedin.com/messaging/thread/new/'); // query (recipient id) stripped
+    expect(tracer.entries[0]).toMatchObject({ pageIndex: 0, pageCount: 1, pageClosed: false });
+    expect(tracer.entries[2].elapsedMs).toBe(2000);
+    expect(JSON.stringify(tracer.entries)).not.toMatch(/ACoAA_TEST_CONTACT|cookie|token/i);
+    vi.restoreAllMocks();
+  });
+
+  it('a UNKNOWN block carries the classifier reason and path in its message, and the trace reaches the activity log with lock/campaign context', async () => {
+    const h = createHarness();
+    await connect(h);
+    const id = await prospectWithDraft(h);
+    const trace = [
+      { step: '6:composer-ready', at: '2026-09-15T08:17:12.000Z', elapsedMs: 30_000, url: 'https://www.linkedin.com/messaging/thread/new/', pageIndex: 0, pageCount: 1, pageClosed: false, detail: { composerScope: 'page' } },
+      { step: '7:pre-submit-state:poll0', at: '2026-09-15T08:17:13.000Z', elapsedMs: 31_000, url: 'https://www.linkedin.com/messaging/thread/new/', pageIndex: 0, pageCount: 1, pageClosed: false, detail: { state: 'UNKNOWN', reason: 'Member URL but no credible authenticated navigation was found (page may still be loading).', authenticatedSignals: [] } }
+    ];
+    h.provider.sendScript = () => ({ outcome: 'BLOCKED', code: 'LINKEDIN_STATE_UNKNOWN', accountState: 'UNKNOWN', message: 'LinkedIn state was UNKNOWN right before submission; the send was stopped. (Member URL but no credible authenticated navigation was found (page may still be loading). at https://www.linkedin.com/messaging/thread/new/)', trace });
+    const r = await h.ctx.sending.sendFirstMessage(id, 'manual');
+    expect(r.outcome).toBe('BLOCKED');
+    expect(r.message).toMatch(/no credible authenticated navigation/);
+    const entry = h.ctx.activity.forEntity('prospect', id).find((a) => a.action === 'SEND_TRACE')!;
+    expect(entry).toBeDefined();
+    expect(entry.metadata).toMatchObject({ code: 'LINKEDIN_STATE_UNKNOWN', lockHolder: 'manual:FIRST_MESSAGE', campaignStatus: null, schedulerHalted: false, trace });
+    expect(h.ctx.messageRepo.currentFirstMessage(id)?.status).toBe('draft');
+    await h.cleanup();
   });
 });
 
