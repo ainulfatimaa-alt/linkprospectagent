@@ -37,6 +37,7 @@ export const ConnectionListQuerySchema = z
     search: z.string().trim().max(200).optional()
   })
   .strict();
+export const SyncBatchRequestSchema = z.object({ batchSize: z.number().int().min(1).max(50).optional() }).strict();
 export const ConnectionIdSchema = z.object({ connectionId: z.number().int().positive() }).strict();
 export const DoNotContactSchema = z.object({ connectionId: z.number().int().positive(), on: z.boolean(), reason: z.string().trim().max(300).nullable().default(null) }).strict();
 export const FollowUpListQuerySchema = z

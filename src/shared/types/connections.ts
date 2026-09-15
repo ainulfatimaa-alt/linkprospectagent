@@ -99,6 +99,12 @@ export interface ConnectionSyncStatus {
   /** True while a batch is inside the browser. */
   batchInProgress: boolean;
   batchSize: number;
+  /** Conversations checked per explicit history batch. */
+  historyBatchSize: number;
+  /** Discovered connections whose conversation has been checked. */
+  historyChecked: number;
+  /** The connections list has been read to its end. */
+  listComplete: boolean;
   batchDelaySeconds: number;
 }
 

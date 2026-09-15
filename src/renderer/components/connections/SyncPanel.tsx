@@ -39,12 +39,18 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
     return () => window.clearInterval(id);
   }, [refresh, status?.status]);
 
-  const control = async (action: 'start' | 'resume' | 'pause' | 'batch'): Promise<void> => {
+  const control = async (action: 'start' | 'resume' | 'pause' | 'batch' | 'discover' | 'history'): Promise<void> => {
     setBusy(true);
     setError(null);
     try {
       const api = getApi().connections;
-      const next = action === 'start' ? await unwrap(api.startSync()) : action === 'resume' ? await unwrap(api.resumeSync()) : action === 'pause' ? await unwrap(api.pauseSync()) : await unwrap(api.runBatchNow());
+      const next =
+        action === 'start' ? await unwrap(api.startSync())
+        : action === 'resume' ? await unwrap(api.resumeSync())
+        : action === 'pause' ? await unwrap(api.pauseSync())
+        : action === 'discover' ? await unwrap(api.runDiscoveryBatch())
+        : action === 'history' ? await unwrap(api.runHistoryBatch())
+        : await unwrap(api.runBatchNow());
       setStatus(next);
       await refresh();
       onChanged();
@@ -72,7 +78,12 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
         <div className="stat-card">
           <div className="label">Total discovered</div>
           <div className="value">{stats?.total ?? '-'}</div>
-          <div className="hint">{stats ? `${stats.pendingHistory} awaiting conversation check` : ''}</div>
+          <div className="hint">{status ? `position ${status.cursor.offset}${status.listComplete ? ' · list complete' : ''}` : ''}</div>
+        </div>
+        <div className="stat-card">
+          <div className="label">History checked</div>
+          <div className="value">{stats ? `${stats.total - stats.pendingHistory} / ${stats.total}` : '-'}</div>
+          <div className="hint">{stats ? `${stats.pendingHistory} not yet checked` : ''}</div>
         </div>
         <div className="stat-card">
           <div className="label">Never contacted</div>
@@ -97,6 +108,15 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
       </div>
 
       <div className="btn-row" style={{ marginTop: 10 }}>
+        <button className="btn primary" onClick={() => void control('discover')} disabled={busy || running || status?.batchInProgress}>
+          Sync next batch ({status?.batchSize ?? '…'})
+        </button>
+        <button className="btn primary" onClick={() => void control('history')} disabled={busy || running || status?.batchInProgress || (stats?.pendingHistory ?? 0) === 0}>
+          Check next batch ({status?.historyBatchSize ?? '…'})
+        </button>
+        <span className="dim">Syncing and history checking are read-only. No messages are sent from this screen.</span>
+      </div>
+      <div className="btn-row" style={{ marginTop: 6 }}>
         {!running && (status?.status === 'paused' ? (
           <button className="btn primary" onClick={() => void control('resume')} disabled={busy}>
             Resume sync

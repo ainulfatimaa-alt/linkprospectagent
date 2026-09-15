@@ -16,7 +16,7 @@ import type { ProspectRecord } from '../../shared/types/prospect';
 import { OUTREACH_ACTIONS } from '../../shared/constants/app';
 import { toBusinessDate } from '../../shared/utils/time';
 import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
-import { AppError, NotFoundError, describeError } from '../errors';
+import { AppError, NotFoundError, ValidationError, describeError } from '../errors';
 import { isChallengeState } from '../linkedin/pause-policy';
 import { classifyConversation, summariseThread, type Classification } from './conversation-classifier';
 
@@ -40,6 +40,10 @@ export interface ConnectionSyncDeps {
   waitFn?: (ms: number) => Promise<void>;
 }
 
+/** Hard caps for one explicit batch: never an unlimited / all-at-once pass. */
+export const MAX_DISCOVERY_BATCH = 50;
+export const MAX_HISTORY_BATCH = 25;
+
 /**
  * Conservative, resumable discovery of the client's existing 1st-degree
  * connections and their conversation state.
@@ -55,6 +59,8 @@ export interface ConnectionSyncDeps {
 export class ConnectionSyncService {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private loopActive = false;
+  /** Set by pause(): the batch in progress stops after the connection it is on (its result is already persisted). */
+  private abortBatch = false;
   private batchInFlight: Promise<void> | null = null;
   private nextBatchAt: string | null = null;
   private readonly now: () => Date;
@@ -86,6 +92,9 @@ export class ConnectionSyncService {
       completedAt: st.completed_at,
       batchInProgress: this.batchInFlight !== null,
       batchSize: s.connectionSyncBatchSize,
+      historyBatchSize: s.conversationSyncBatchSize,
+      historyChecked: this.deps.connections.count() - this.deps.connections.countPendingHistory(),
+      listComplete: st.phase === 'conversations' || st.status === 'completed',
       batchDelaySeconds: s.connectionSyncBatchDelaySeconds
     };
   }
@@ -111,15 +120,21 @@ export class ConnectionSyncService {
     return this.start();
   }
 
-  pause(reason = 'Paused by the operator.'): ConnectionSyncStatus {
+  /**
+   * Stop the automatic loop and record why. `force` also records the reason
+   * when the loop was not running (an explicit batch hit a safety state), so
+   * the UI always shows what stopped the last operation.
+   */
+  pause(reason = 'Paused by the operator.', force = false): ConnectionSyncStatus {
     this.loopActive = false;
+    this.abortBatch = true;
     if (this.timer) {
       this.clearTimeoutFn(this.timer);
       this.timer = null;
     }
     this.nextBatchAt = null;
     const st = this.deps.syncState.get();
-    if (st.status === 'running') {
+    if (st.status === 'running' || force) {
       this.deps.syncState.update({ status: 'paused', paused_reason: reason });
       this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PAUSED, `Connection sync paused: ${reason}`, { metadata: { phase: st.phase, offset: st.cursor_offset } });
     }
@@ -143,6 +158,71 @@ export class ConnectionSyncService {
       });
       await this.batchInFlight;
     }
+    return this.getStatus();
+  }
+
+  /**
+   * Explicit operator action: read ONE more page of the connections list
+   * from the saved cursor (default = the configured batch size, never more
+   * than MAX_DISCOVERY_BATCH). Independent of the automatic loop and of the
+   * phase, so a partially discovered list can be worked on. Read-only.
+   */
+  async runDiscoveryBatch(batchSize?: number): Promise<ConnectionSyncStatus> {
+    const size = this.checkedSize(batchSize ?? this.deps.settings.get('connectionSyncBatchSize'), MAX_DISCOVERY_BATCH, 'discovery');
+    return this.explicitBatch(() => this.connectionsBatch(size));
+  }
+
+  /**
+   * Explicit operator action: read the conversation of the next N
+   * discovered-but-unchecked connections (default = the configured
+   * conversation batch size, never more than MAX_HISTORY_BATCH) and
+   * classify each one; every result is persisted before the next thread is
+   * opened. Read-only; never drafts or sends.
+   */
+  async runHistoryBatch(batchSize?: number): Promise<ConnectionSyncStatus> {
+    const size = this.checkedSize(batchSize ?? this.deps.settings.get('conversationSyncBatchSize'), MAX_HISTORY_BATCH, 'history');
+    return this.explicitBatch(() => this.conversationsBatch(size, { explicit: true }));
+  }
+
+  private checkedSize(size: number, max: number, what: string): number {
+    if (!Number.isInteger(size) || size < 1 || size > max) throw new ValidationError(`A ${what} batch must be between 1 and ${max} connections.`, [`Requested: ${String(size)}`]);
+    return size;
+  }
+
+  /** Same guards as the loop (pause flag, live LinkedIn re-check, shared browser lock) around one explicit batch. */
+  private async explicitBatch(work: () => Promise<void>): Promise<ConnectionSyncStatus> {
+    if (this.batchInFlight) {
+      await this.batchInFlight;
+      return this.getStatus();
+    }
+    this.batchInFlight = (async () => {
+      if (this.deps.settings.get('pauseAutomation')) {
+        this.pause('Automation is paused (pauseAutomation).', true);
+        return;
+      }
+      const session = await this.deps.session.verifyForAutomation();
+      if (!session.browserOpen || session.state !== 'CONNECTED' || session.sessionPaused) {
+        this.pause(`LinkedIn is not ready (${session.state}${session.sessionPaused ? ', session paused' : ''}). Open LinkedIn Login / Check Connection, then try again.`, true);
+        return;
+      }
+      const release = this.deps.lock.tryAcquire('sync');
+      if (!release) throw new AppError('BROWSER_BUSY', 'The LinkedIn browser is busy with a send. Try again in a moment.');
+      this.abortBatch = false;
+      try {
+        this.deps.syncState.update({ last_error: null });
+        await work();
+      } catch (err) {
+        const msg = err instanceof AppError ? err.userMessage : describeError(err);
+        this.deps.syncState.update({ last_error: msg });
+        this.deps.activity.error('linkedin', 'CONNECTION_SYNC_ERROR', `Connection sync batch failed: ${msg}`, { cause: err });
+        this.pause(`Batch failed: ${msg}`, true);
+      } finally {
+        release();
+      }
+    })().finally(() => {
+      this.batchInFlight = null;
+    });
+    await this.batchInFlight;
     return this.getStatus();
   }
 
@@ -237,8 +317,9 @@ export class ConnectionSyncService {
     const release = this.deps.lock.tryAcquire('sync');
     if (!release) return; // a send is in the browser; try again next tick
     try {
-      if (st.phase === 'connections') await this.connectionsBatch();
-      else await this.conversationsBatch();
+      this.abortBatch = false;
+      if (st.phase === 'connections') await this.connectionsBatch(this.deps.settings.get('connectionSyncBatchSize'));
+      else await this.conversationsBatch(this.deps.settings.get('conversationSyncBatchSize'));
     } catch (err) {
       const msg = err instanceof AppError ? err.userMessage : describeError(err);
       this.deps.syncState.update({ last_error: msg });
@@ -249,13 +330,12 @@ export class ConnectionSyncService {
     }
   }
 
-  private async connectionsBatch(): Promise<void> {
+  private async connectionsBatch(batchSize: number): Promise<void> {
     const st = this.deps.syncState.get();
-    const batchSize = this.deps.settings.get('connectionSyncBatchSize');
     const page = await this.deps.provider.getExistingConnections({ offset: st.cursor_offset, lastSlug: st.cursor_last_slug }, batchSize);
     this.observeState(page.accountState);
     if (!page.ok) {
-      this.pause(`Could not read the connections list (${page.code}): ${page.message}`);
+      this.pause(`Could not read the connections list (${page.code}): ${page.message}`, true);
       return;
     }
     const nowIso = this.now().toISOString();
@@ -308,10 +388,14 @@ export class ConnectionSyncService {
     });
   }
 
-  private async conversationsBatch(): Promise<void> {
+  private async conversationsBatch(batchSize: number, opts: { explicit?: boolean } = {}): Promise<void> {
     const st = this.deps.syncState.get();
-    const pending = this.deps.connections.listPendingHistory(this.deps.settings.get('conversationSyncBatchSize'));
+    const pending = this.deps.connections.listPendingHistory(batchSize);
     if (pending.length === 0) {
+      if (opts.explicit) {
+        this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, 'Conversations batch: nothing pending - every discovered connection has been checked.', { metadata: { inspected: 0, pending: 0 } });
+        return;
+      }
       this.deps.syncState.update({ status: 'completed', completed_at: this.now().toISOString(), batches_run: st.batches_run + 1, last_batch_at: this.now().toISOString() });
       this.loopActive = false;
       this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_COMPLETED, `Connection sync completed: ${this.deps.connections.count()} connection(s), ${this.deps.syncState.get().conversations_inspected} conversation(s) inspected.`, {
@@ -330,14 +414,14 @@ export class ConnectionSyncService {
           inspected++;
           continue;
         }
-        this.pause(`Could not read the conversation with ${connection.fullName || connection.linkedinProfileUrl} (${history.code}): ${history.message}`);
+        this.pause(`Could not read the conversation with ${connection.fullName || connection.linkedinProfileUrl} (${history.code}): ${history.message}`, true);
         break;
       }
       this.persistClassification(connection, history.messages, false, null, history.threadUrl);
       inspected++;
       // Gentle pacing between threads, in addition to the per-batch delay.
       await this.wait(1_500 + Math.floor(Math.random() * 1_500));
-      if (this.deps.syncState.get().status !== 'running') break;
+      if (this.abortBatch || (!opts.explicit && this.deps.syncState.get().status !== 'running')) break;
     }
     const after = this.deps.syncState.get();
     this.deps.syncState.update({ conversations_inspected: after.conversations_inspected + inspected, batches_run: after.batches_run + 1, last_batch_at: this.now().toISOString() });
@@ -481,7 +565,7 @@ export class ConnectionSyncService {
   private observeState(state: LinkedInAccountState): void {
     if (state === 'UNKNOWN' || !this.deps.provider.isBrowserOpen()) return;
     this.deps.session.recordObservedState({ state, isAuthenticated: state === 'CONNECTED', currentUrl: null, reason: 'Observed during connection sync.', detectedAt: this.now().toISOString() });
-    if (isChallengeState(state)) this.pause(`LinkedIn showed ${state} during the sync.`);
+    if (isChallengeState(state)) this.pause(`LinkedIn showed ${state} during the sync.`, true);
   }
 
   private wait(ms: number): Promise<void> {

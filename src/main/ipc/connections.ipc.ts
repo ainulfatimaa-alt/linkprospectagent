@@ -5,6 +5,7 @@ import {
   ConnectionIdSchema,
   ConnectionListQuerySchema,
   DoNotContactSchema,
+  SyncBatchRequestSchema,
   FollowUpListQuerySchema,
   FollowUpSkipSchema
 } from '../../shared/schemas/outreach.schema';
@@ -23,6 +24,8 @@ export function registerConnectionsIpc(ctx: AppContext): void {
   handleIpc(ctx, IPC.connections.resumeSync, z.undefined(), () => ctx.connectionSync.resume());
   handleIpc(ctx, IPC.connections.pauseSync, z.undefined(), () => ctx.connectionSync.pause());
   handleIpc(ctx, IPC.connections.runBatchNow, z.undefined(), () => ctx.connectionSync.runBatch());
+  handleIpc(ctx, IPC.connections.runDiscoveryBatch, SyncBatchRequestSchema.optional(), (q) => ctx.connectionSync.runDiscoveryBatch(q?.batchSize));
+  handleIpc(ctx, IPC.connections.runHistoryBatch, SyncBatchRequestSchema.optional(), (q) => ctx.connectionSync.runHistoryBatch(q?.batchSize));
   handleIpc(ctx, IPC.connections.getStats, z.undefined(), () => ctx.connectionRepo.stats());
   handleIpc(ctx, IPC.connections.list, ConnectionListQuerySchema.partial().optional(), (q) => ctx.connectionRepo.list(ConnectionListQuerySchema.parse(q ?? {})));
   handleIpc(ctx, IPC.connections.setDoNotContact, DoNotContactSchema, ({ connectionId, on, reason }) => ctx.connectionSync.setDoNotContact(connectionId, on, reason));

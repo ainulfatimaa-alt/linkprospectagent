@@ -116,6 +116,10 @@ export interface LinkProspectApi {
     resumeSync(): Promise<IpcResult<ConnectionSyncStatus>>;
     pauseSync(): Promise<IpcResult<ConnectionSyncStatus>>;
     runBatchNow(): Promise<IpcResult<ConnectionSyncStatus>>;
+    /** One explicit read-only discovery page (1-50, default = setting). */
+    runDiscoveryBatch(batchSize?: number): Promise<IpcResult<ConnectionSyncStatus>>;
+    /** One explicit read-only history-check batch (1-25, default = setting). */
+    runHistoryBatch(batchSize?: number): Promise<IpcResult<ConnectionSyncStatus>>;
     getStats(): Promise<IpcResult<ConnectionStats>>;
     list(query?: { limit?: number; offset?: number; state?: ConversationState; nextAction?: ConnectionNextAction; search?: string }): Promise<IpcResult<ConnectionListResult>>;
     setDoNotContact(connectionId: number, on: boolean, reason: string | null): Promise<IpcResult<ConnectionRecord>>;
