@@ -215,11 +215,17 @@ describe('send-path guarantees around the retry (fake provider, real service)', 
     expect(r.outcome).toBe('BLOCKED');
     expect(r.code).toBe('COMPOSER_NOT_EMPTY');
     expect(h.ctx.messageRepo.currentFirstMessage(id)?.status).toBe('draft');
+    // A verification block parks the prospect: the next attempt is refused by policy before the browser is touched.
+    expect(h.ctx.prospects.get(id).requiresReview).toBe(true);
     h.clock.advance(600_000);
     h.provider.sendScript = () => h.provider.blocked('RECIPIENT_MISMATCH');
+    expect((await h.ctx.sending.sendFirstMessage(id, 'manual')).code).toBe('REQUIRES_REVIEW');
+    expect(h.provider.sendCalls).toHaveLength(1);
+    h.ctx.prospectRepo.setRequiresReview(id, false, null); // operator review
     const w = await h.ctx.sending.sendFirstMessage(id, 'manual');
     expect(w.outcome).toBe('BLOCKED');
     expect(w.code).toBe('RECIPIENT_MISMATCH');
+    expect(h.ctx.prospects.get(id).requiresReview).toBe(true);
     expect(h.ctx.dailyCounter.getStatus(h.clock.now).messagesSentToday).toBe(0);
   });
 

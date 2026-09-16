@@ -21,6 +21,8 @@ export const OUTREACH_ACTIONS = {
   FIRST_MESSAGE_REGENERATED: 'FIRST_MESSAGE_REGENERATED',
   FIRST_MESSAGE_DRAFT_REJECTED: 'FIRST_MESSAGE_DRAFT_REJECTED',
   FIRST_MESSAGE_SEND_BLOCKED: 'FIRST_MESSAGE_SEND_BLOCKED',
+  /** The browser-side verification contradicted the prospect's record; the prospect is parked for manual review, never retried automatically. */
+  PROSPECT_FLAGGED_FOR_REVIEW: 'PROSPECT_FLAGGED_FOR_REVIEW',
   /** Step-by-step browser trace of a send attempt that did not confirm (blocked/failed/uncertain). */
   SEND_TRACE: 'SEND_TRACE',
   FIRST_MESSAGE_SEND_STARTED: 'FIRST_MESSAGE_SEND_STARTED',

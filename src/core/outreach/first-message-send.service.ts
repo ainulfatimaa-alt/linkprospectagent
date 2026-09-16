@@ -21,6 +21,16 @@ import { BLOCK_MESSAGE, evaluatePreSend, type PreSendDecision } from './pre-send
 import { evaluateFollowUp } from '../followups/followup-policy';
 import { SendLock } from './send-lock';
 
+/** Browser-side verification outcomes that contradict the prospect's record; an automatic retry can never resolve them. */
+export const VERIFICATION_BLOCK_CODES: ReadonlySet<SendBlockReason> = new Set<SendBlockReason>([
+  'EXISTING_CONVERSATION',
+  'NO_EXISTING_CONVERSATION',
+  'CONVERSATION_MISMATCH',
+  'RECIPIENT_MISMATCH',
+  'COMPOSER_NOT_EMPTY',
+  'INVALID_PROFILE_URL'
+]);
+
 export interface OutboundSendDeps {
   provider: LinkedInProvider;
   session: LinkedInSessionService;
@@ -353,6 +363,7 @@ export class OutboundSendService {
           entityId: String(prospect.id),
           metadata: meta
         });
+        if (mode === 'FIRST_MESSAGE' && VERIFICATION_BLOCK_CODES.has(code)) this.flagForReview(prospect, code, result.message, trigger, mode);
         return this.blocked(mode, prospect.id, draft.id, code, result.message, trigger, result.accountState, startedAt);
       }
     }
@@ -381,6 +392,28 @@ export class OutboundSendService {
     const connection = this.deps.connections.getByProspect(prospect.id);
     if (connection) this.deps.connections.setStateAndAction(connection.id, 'OUTBOUND_NO_REPLY', 'followup_candidate', `Outbound stage ${stage} confirmed by the app on ${businessDate}.`);
     return this.deps.dailyCounter.getStatus(this.now());
+  }
+
+  /**
+   * A verification block means what LinkedIn showed contradicts the prospect's
+   * record (an existing thread for a "first" message, a different recipient,
+   * foreign composer text, a follow-up whose thread does not match). Retrying
+   * cannot change that: the draft stays a draft, the prospect is parked as
+   * NEEDS_REVIEW (requires_review) and leaves every automatic send list until
+   * the operator reviews it (e.g. "Mark eligible" after checking the thread).
+   * Transient blocks (state UNKNOWN, busy browser, pacing, hours) are not
+   * flagged and remain retryable by the normal cycle. Follow-ups are
+   * approval-gated operator sends and keep their per-attempt block codes.
+   */
+  private flagForReview(prospect: ProspectRecord, code: SendBlockReason, message: string, trigger: SendTrigger, mode: SendMode): void {
+    if (prospect.requiresReview) return;
+    const reason = `${code} at send time (${mode}): ${message}`;
+    this.deps.prospects.setRequiresReview(prospect.id, true, reason);
+    this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.PROSPECT_FLAGGED_FOR_REVIEW, `${prospect.fullName || prospect.linkedinProfileUrl} flagged for manual review: ${code} during a ${trigger} ${mode === 'FOLLOW_UP' ? 'follow-up' : 'first-message'} attempt. It will not be retried automatically.`, {
+      entityType: 'prospect',
+      entityId: String(prospect.id),
+      metadata: { prospectId: prospect.id, code, mode, trigger }
+    });
   }
 
   private blocked(mode: SendMode, prospectId: number, messageId: number | null, reason: SendBlockReason, message: string, trigger: SendTrigger, accountState: FirstMessageSendResult['accountState'], startedAt?: string): FirstMessageSendResult {
