@@ -14,8 +14,7 @@ import type {
   LinkedInSendOptions,
   LinkedInSendResult,
   LinkedInSendTraceEntry,
-  LinkedInSendTarget,
-  LinkedInThreadMessage
+  LinkedInSendTarget
 } from '../providers';
 import type { LinkedInAccountState, LinkedInAccountStateResult, LinkedInBrowserChannel } from '../../shared/types/linkedin';
 import type { SendBlockReason, SendFailureCode } from '../../shared/types/outreach';
@@ -46,6 +45,7 @@ import {
 } from './linkedin-dom';
 import { linkedInProfileSlug } from '../../shared/utils/linkedin-url';
 import { isValidTimeZone } from '../../shared/utils/time';
+import { settleThreadHistory, type SettledThreadHistory, type ThreadReadOutcome } from './thread-settle';
 
 export interface LinkedInBrowserLaunchConfig {
   /** Installed browser channel to use. 'auto' tries Chrome then Edge. */
@@ -287,8 +287,24 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     let state = opened.state;
     tracer.record('5b:thread-check', page, { scope: scope === page ? 'page' : `frame:${traceUrl((scope as Frame).url())}`, mode: options.mode });
 
-    // 5b. explicit mode check against the thread contents (never inferred from the DOM alone)
-    const existing = await this.threadMessageBodies(scope, container);
+    // 5b. explicit mode check against the SETTLED thread contents (never inferred from a single, possibly-racy read;
+    // see thread-settle.ts). FIRST_MESSAGE submission is not reachable until this has confirmed the thread is empty.
+    const settled = await this.settleThreadHistoryFor(page, scope, container, target, linkedInProfileSlug(target.profileUrl) ?? '', tracer, '5b:history');
+    if (settled.blockedState) {
+      tracer.record('5b:blocked-during-settle', page, { state: settled.blockedState.state });
+      await this.clearComposer(page, composer);
+      return this.blockedForState(settled.blockedState, 'while settling the conversation history before sending');
+    }
+    if (settled.recipientMismatch) {
+      await this.clearComposer(page, composer);
+      return this.blockedResult('RECIPIENT_MISMATCH', settled.recipientMismatch, state.state);
+    }
+    if (!settled.settled) {
+      tracer.record('5b:unsettled', page, { pollsUsed: settled.pollsUsed });
+      await this.clearComposer(page, composer);
+      return this.blockedResult('CONVERSATION_HISTORY_UNCLEAR', 'The conversation history did not settle to a stable result in time; it will not be treated as empty. Try again shortly.', state.state);
+    }
+    const existing = settled.messages.map((m) => m.text).filter((t) => t.trim().length > 0);
     if (options.mode === 'FIRST_MESSAGE' && existing.length > 0) {
       return this.blockedResult('EXISTING_CONVERSATION', `The LinkedIn thread already contains ${existing.length} message(s); a first message is not appropriate.`, state.state);
     }
@@ -443,32 +459,70 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
   }
 
   /**
-   * Read the thread with one connection. Opens the composer the same way a
-   * send would (profile -> verified name -> Message), reads the visible
-   * events, attributes each to the contact (name matches) or to us, then
-   * closes the overlay. Nothing is typed.
+   * Read the SETTLED thread with one connection (see thread-settle.ts - the
+   * same algorithm and stability rules used at FIRST_MESSAGE send time).
+   * Opens the composer the same way a send would (profile -> verified name
+   * -> Message), then polls the visible events until an empty result is
+   * confirmed stable or messages are seen, attributes each message to the
+   * contact (name matches) or to us, then closes the overlay. Nothing is
+   * typed. `settled=false` means the caller must NOT classify this
+   * NEVER_CONTACTED - the read did not stabilise within the bounded window.
    */
   async getConversationHistory(target: LinkedInSendTarget): Promise<LinkedInConversationHistory> {
     const opened = await this.openVerifiedConversation(target);
     if (!opened.ok) {
       const r = opened.result;
       if (r.outcome === 'FAILED' && r.code === 'MESSAGE_CONTROL_UNAVAILABLE') {
-        // Not messageable from the profile: no thread we can read. Report an empty, found=false history.
-        return { ok: true, found: false, threadUrl: null, participantName: null, messages: [], displayTimeZone: null, accountState: r.accountState };
+        // Not messageable from the profile: no thread we can read. Definitively empty - not an unsettled case.
+        return { ok: true, found: false, settled: true, threadUrl: null, participantName: null, messages: [], displayTimeZone: null, accountState: r.accountState };
       }
       const code: SendBlockReason | SendFailureCode = r.outcome === 'BLOCKED' || r.outcome === 'FAILED' ? r.code : 'INTERNAL_ERROR';
       return { ok: false, code, accountState: r.accountState, message: r.message };
     }
     const { page, scope, container } = opened;
     const slug = linkedInProfileSlug(target.profileUrl) ?? '';
-    // Always read: a compose pane addressed to an existing contact still shows the thread below the recipient.
-    const raw = await this.readThreadEvents(scope, container);
-    // LinkedIn shows wall-clock times in the browser's zone: ask the page which zone that is before interpreting them.
+    const settled = await this.settleThreadHistoryFor(page, scope, container, target, slug);
     const displayTimeZone = await this.detectDisplayTimeZone(scope);
-    const messages: LinkedInThreadMessage[] = attributeThreadMessages(raw, { expectedFullName: target.expectedFullName, expectedFirstName: target.expectedFirstName, slug, contactHrefs: opened.participantHrefs }, new Date(), displayTimeZone);
-    const threadUrl = await this.threadUrl(page, scope, container);
     await this.closeConversationOverlay(scope, container, page);
-    return { ok: true, found: messages.length > 0, threadUrl, participantName: opened.headerName, messages, displayTimeZone, accountState: (await this.safeInspect(page)).state };
+    if (settled.blockedState) return { ok: false, code: this.blockCodeForState(settled.blockedState.state), accountState: settled.blockedState.state, message: `LinkedIn state was ${settled.blockedState.state} while reading the conversation history.` };
+    if (settled.recipientMismatch) return { ok: false, code: 'RECIPIENT_MISMATCH', accountState: (await this.safeInspect(page)).state, message: settled.recipientMismatch };
+    return {
+      ok: true,
+      found: settled.messages.length > 0,
+      settled: settled.settled,
+      threadUrl: settled.threadUrl,
+      participantName: settled.shownName ?? opened.headerName,
+      messages: settled.messages,
+      displayTimeZone,
+      accountState: (await this.safeInspect(page)).state
+    };
+  }
+
+  /**
+   * Shared entry point into settleThreadHistory (thread-settle.ts) for both
+   * FIRST_MESSAGE send-time verification and existing-connection history
+   * classification. Binds the pure algorithm to a live read of the page:
+   * re-checks account state and recipient identity on every poll (so a
+   * challenge or a recipient change is caught mid-settle, not just at the
+   * start), and attributes messages the same way for both callers.
+   */
+  private async settleThreadHistoryFor(page: Page, scope: Scope, container: Locator | null, target: LinkedInSendTarget, slug: string, tracer?: SendTracer, step = 'settle'): Promise<SettledThreadHistory> {
+    let poll = 0;
+    const readOnce = async (): Promise<ThreadReadOutcome> => {
+      const pollIndex = poll++;
+      const state = await this.safeInspect(page);
+      if (state.state !== 'CONNECTED') return { kind: 'blocked', state };
+      const header = await this.verifyConversationHeader(scope, container, target, slug);
+      if (!header.ok) return { kind: 'recipient_mismatch', message: header.message };
+      const raw = await this.readThreadEvents(scope, container);
+      const threadUrl = await this.threadUrl(page, scope, container);
+      tracer?.record(`${step}:poll${pollIndex}`, page, { count: raw.length, isNew: header.isNew, shownName: header.shownName });
+      if (raw.length === 0) return { kind: 'empty', shownName: header.shownName, isNew: header.isNew, threadUrl };
+      const displayTimeZone = await this.detectDisplayTimeZone(scope);
+      const messages = attributeThreadMessages(raw, { expectedFullName: target.expectedFullName, expectedFirstName: target.expectedFirstName, slug, contactHrefs: header.participantHrefs }, new Date(), displayTimeZone);
+      return { kind: 'messages', messages, shownName: header.shownName, isNew: header.isNew, threadUrl };
+    };
+    return settleThreadHistory(readOnce, (ms) => this.pause(ms));
   }
 
   // ---------------------------------------------------------------------------

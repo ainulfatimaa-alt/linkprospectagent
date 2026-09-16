@@ -417,6 +417,14 @@ export class ConnectionSyncService {
         this.pause(`Could not read the conversation with ${connection.fullName || connection.linkedinProfileUrl} (${history.code}): ${history.message}`, true);
         break;
       }
+      if (!history.settled) {
+        // An empty read that never stabilised (see thread-settle.ts): NEVER_CONTACTED cannot be trusted from this.
+        this.persistClassification(connection, [], true, 'The conversation history could not be confirmed empty within the bounded settle window; manual review required.', history.threadUrl);
+        inspected++;
+        await this.wait(1_500 + Math.floor(Math.random() * 1_500));
+        if (this.abortBatch || (!opts.explicit && this.deps.syncState.get().status !== 'running')) break;
+        continue;
+      }
       this.persistClassification(connection, history.messages, false, null, history.threadUrl);
       inspected++;
       // Gentle pacing between threads, in addition to the per-batch delay.

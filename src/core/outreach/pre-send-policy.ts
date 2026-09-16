@@ -87,6 +87,7 @@ export const BLOCK_MESSAGE: Record<SendBlockReason, string> = {
   BROWSER_BUSY: 'The LinkedIn browser is busy with a connection sync. Try again when the batch finishes.',
   NO_EXISTING_CONVERSATION: 'A follow-up requires an existing conversation, but the thread is empty.',
   COMPOSER_NOT_EMPTY: 'The LinkedIn composer already contains different text; it was left untouched and nothing was sent.',
+  CONVERSATION_HISTORY_UNCLEAR: 'The conversation history did not settle to a stable result in time; it will not be treated as empty. Try again shortly.',
   CONVERSATION_MISMATCH: 'The open LinkedIn thread does not contain the previous message this follow-up continues.',
   DO_NOT_CONTACT: 'The contact is marked do-not-contact / opted out. Never message.',
   REQUIRES_REVIEW: 'The conversation history is unclear and must be reviewed by an operator first.',

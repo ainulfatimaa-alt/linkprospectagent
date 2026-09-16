@@ -27,7 +27,7 @@ describe('migration 006 - linkedin_messages rebuild with the rejected status', (
 
   it('keeps rows, ids, columns and the follow-up candidate reference; the new status is accepted and unknown ones still refused', () => {
     const db = seededAtVersion5();
-    const result = runMigrations(db, migrations);
+    const result = runMigrations(db, migrations.filter((m) => m.version <= 7));
     expect(result.currentVersion).toBe(7);
     expect(result.applied.map((m) => m.version)).toEqual([6, 7]);
     expect(db.pragma('foreign_keys', { simple: true })).toBe(1);

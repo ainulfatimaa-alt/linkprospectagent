@@ -39,7 +39,7 @@ describe('migration 007 - campaigns', () => {
       INSERT INTO linkedin_messages (id, prospect_id, direction, message_type, body, send_fingerprint, send_status) VALUES (41, 7, 'outbound', 'first_message', 'Hi Alex', 'fp-41', 'rejected');
       INSERT INTO linkedin_followup_candidates (id, prospect_id, stage, status, draft_message_id) VALUES (3, 7, 1, 'DRAFTED', 41);
     `);
-    const result = runMigrations(db, migrations);
+    const result = runMigrations(db, migrations.filter((m) => m.version <= 7));
     expect(result.applied.map((m) => m.version)).toEqual([7]);
     expect(db.pragma('foreign_key_check')).toEqual([]);
     expect(db.prepare('SELECT id, send_status, campaign_id FROM linkedin_messages').all()).toEqual([{ id: 41, send_status: 'rejected', campaign_id: null }]);
@@ -50,7 +50,7 @@ describe('migration 007 - campaigns', () => {
     expect(() => db.prepare(`UPDATE linkedin_campaign_prospects SET state = 'LOST' WHERE prospect_id = 7`).run()).toThrow(/CHECK constraint failed/);
     db.prepare('DELETE FROM linkedin_prospects WHERE id = 7').run(); // membership follows the prospect
     expect((db.prepare('SELECT COUNT(*) AS c FROM linkedin_campaign_prospects').get() as { c: number }).c).toBe(0);
-    expect(runMigrations(db, migrations).applied).toEqual([]);
+    expect(runMigrations(db, migrations.filter((m) => m.version <= 7)).applied).toEqual([]);
     db.close();
   });
 });

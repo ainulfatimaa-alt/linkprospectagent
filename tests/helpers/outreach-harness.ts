@@ -37,6 +37,8 @@ export class FakeLinkedInProvider implements LinkedInProvider {
   connectionsCalls: { offset: number; batchSize: number }[] = [];
   /** Slugs whose thread read should fail with the given code. */
   historyFailures: Record<string, 'RECIPIENT_MISMATCH' | 'PROFILE_NOT_FOUND' | 'COMPOSER_NOT_FOUND'> = {};
+  /** Slugs whose EMPTY history read could not be settled within the bounded window (default true = settled). Ignored when messages are present - finding messages is always decisive. */
+  historySettled: Record<string, boolean> = {};
   /** When set, thread contents are ALSO enforced by sendMessage (FIRST_MESSAGE blocks on non-empty, FOLLOW_UP requires non-empty + expected text). */
   enforceThreadRules = false;
   /** Resolve this to release an in-flight send (for mutex tests). */
@@ -87,6 +89,8 @@ export class FakeLinkedInProvider implements LinkedInProvider {
     if (this.enforceThreadRules) {
       const slug = target.profileUrl.replace('https://www.linkedin.com/in/', '');
       const thread = this.histories[slug] ?? [];
+      const settled = thread.length > 0 || (this.historySettled[slug] ?? true);
+      if (!settled) return { outcome: 'BLOCKED', code: 'CONVERSATION_HISTORY_UNCLEAR', accountState: this.state, message: 'fake unsettled history' };
       if (options.mode === 'FIRST_MESSAGE' && thread.length > 0) return this.blocked('EXISTING_CONVERSATION');
       if (options.mode === 'FOLLOW_UP') {
         if (thread.length === 0) return { outcome: 'BLOCKED', code: 'NO_EXISTING_CONVERSATION', accountState: this.state, message: 'fake empty thread' };
@@ -113,7 +117,8 @@ export class FakeLinkedInProvider implements LinkedInProvider {
     const failure = this.historyFailures[slug];
     if (failure) return { ok: false, code: failure, accountState: this.state, message: `fake ${failure}` };
     const messages = this.histories[slug] ?? [];
-    return { ok: true, found: messages.length > 0, threadUrl: messages.length ? `https://www.linkedin.com/messaging/thread/${slug}/` : null, participantName: target.expectedFullName, messages, displayTimeZone: 'Asia/Dubai', accountState: this.state };
+    const settled = messages.length > 0 || (this.historySettled[slug] ?? true);
+    return { ok: true, found: messages.length > 0, settled, threadUrl: messages.length ? `https://www.linkedin.com/messaging/thread/${slug}/` : null, participantName: target.expectedFullName, messages, displayTimeZone: 'Asia/Dubai', accountState: this.state };
   }
   async getNewReplies(): Promise<never> {
     throw new PhaseNotAvailableError('x', 'Phase 4');

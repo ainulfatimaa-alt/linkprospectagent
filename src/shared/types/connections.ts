@@ -56,6 +56,8 @@ export interface ConnectionRecord {
   connectedOn: string | null;
   lastSyncedAt: string | null;
   historySyncedAt: string | null;
+  /** True when this classification came from the settled history reader (thread-settle.ts). False = classified by the pre-fix racy reader; a NEVER_CONTACTED state here must not be trusted as Stage-0 eligible without re-verification (the prospect is parked requiresReview). */
+  historyVerifiedSettled: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -75,6 +77,8 @@ export interface ConnectionStats {
   optedOut: number;
   unclear: number;
   doNotContact: number;
+  /** NEVER_CONTACTED connections classified by the pre-fix racy reader; unsafe to treat as Stage-0 eligible until re-verified. */
+  unverifiedNeverContacted: number;
 }
 
 export type SyncStatusValue = 'idle' | 'running' | 'paused' | 'completed' | 'error';

@@ -30,6 +30,7 @@ interface ConnectionRow {
   connected_on: string | null;
   last_synced_at: string | null;
   history_synced_at: string | null;
+  history_verified_settled: number;
   created_at: string;
   updated_at: string;
 }
@@ -58,6 +59,7 @@ function rowToRecord(row: ConnectionRow): ConnectionRecord {
     connectedOn: row.connected_on,
     lastSyncedAt: row.last_synced_at,
     historySyncedAt: row.history_synced_at,
+    historyVerifiedSettled: row.history_verified_settled === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -160,6 +162,13 @@ export class ConnectionRepository {
     this.db.prepare(`UPDATE linkedin_connections SET prospect_id = @prospectId, ${TOUCH} WHERE id = @id`).run({ id, prospectId });
   }
 
+  /**
+   * Every call site (persistClassification) reads through the settled
+   * history reader (thread-settle.ts), so every classification written here
+   * is trustworthy going forward - history_verified_settled is always set.
+   * Pre-fix rows only get it via the migration 008 backfill or a fresh
+   * re-classification through this method.
+   */
   applyClassification(id: number, c: ConnectionClassification): void {
     this.db
       .prepare(
@@ -167,7 +176,7 @@ export class ConnectionRepository {
          SET prospect_id = COALESCE(@prospect_id, prospect_id), conversation_discovered = 1, conversation_state = @state,
              classification_reason = @reason, message_count = @message_count, last_message_at = @last_message_at,
              last_inbound_at = @last_inbound_at, last_outbound_at = @last_outbound_at, next_action = @next_action,
-             history_synced_at = @history_synced_at, ${TOUCH}
+             history_synced_at = @history_synced_at, history_verified_settled = 1, ${TOUCH}
          WHERE id = @id`
       )
       .run({
@@ -248,7 +257,8 @@ export class ConnectionRepository {
       activeConversation: count(`WHERE conversation_state = 'ACTIVE_CONVERSATION'`),
       optedOut: count(`WHERE conversation_state = 'OPTED_OUT'`),
       unclear: count(`WHERE conversation_state = 'UNCLEAR'`),
-      doNotContact: count(`WHERE do_not_contact = 1`)
+      doNotContact: count(`WHERE do_not_contact = 1`),
+      unverifiedNeverContacted: count(`WHERE conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0`)
     };
   }
 

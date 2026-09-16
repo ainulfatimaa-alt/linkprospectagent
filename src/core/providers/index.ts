@@ -121,9 +121,17 @@ export interface LinkedInThreadMessage {
   timing?: LinkedInThreadTiming;
 }
 
-/** Result of reading the thread with one connection. `found=false` with ok=true means an empty/no thread. Never throws. */
+/**
+ * Result of reading the thread with one connection. `found=false` with
+ * ok=true means an empty/no thread. `settled=false` means an empty result
+ * could NOT be confirmed stable within the bounded settle window (see
+ * settleThreadHistory) and MUST NOT be treated as proof of "never
+ * contacted" - callers should classify it UNCLEAR, never NEVER_CONTACTED.
+ * `settled` is always true when `found` is true (finding messages is
+ * decisive on its own). Never throws.
+ */
 export type LinkedInConversationHistory =
-  | { ok: true; found: boolean; threadUrl: string | null; participantName: string | null; messages: LinkedInThreadMessage[]; displayTimeZone: string | null; accountState: LinkedInAccountState }
+  | { ok: true; found: boolean; settled: boolean; threadUrl: string | null; participantName: string | null; messages: LinkedInThreadMessage[]; displayTimeZone: string | null; accountState: LinkedInAccountState }
   | { ok: false; code: SendBlockReason | SendFailureCode; accountState: LinkedInAccountState; message: string };
 
 export interface LinkedInInboundMessage {

@@ -63,6 +63,8 @@ export type SendBlockReason =
   | 'CONVERSATION_MISMATCH'
   /** The composer already contained text that is not the exact draft; nothing was typed or sent. */
   | 'COMPOSER_NOT_EMPTY'
+  /** The thread's message history could not be settled to a stable result (empty-or-not) within the bounded poll window; never treated as proof of an empty thread. Transient: retryable. */
+  | 'CONVERSATION_HISTORY_UNCLEAR'
   | 'DO_NOT_CONTACT'
   | 'REQUIRES_REVIEW'
   | 'UNANSWERED_INBOUND'

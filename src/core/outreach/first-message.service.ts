@@ -172,7 +172,20 @@ export class FirstMessageService {
         this.logRejected(prospect, validation.problems.join(' '), attempts, validation.codes);
       }
     }
-    if (!generated) throw new DraftRejectedError(problems, rejectionCodes);
+    if (!generated) {
+      // Bounded attempts (MAX_ATTEMPTS) are exhausted and every one was a deterministic validation rejection
+      // (never a Groq/network failure - those throw before this point and are retried normally). Park the
+      // prospect so the scheduler's listNeedingDraft stops calling Groq for it every cycle; only a deliberate
+      // operator action (reject-then-redraft, or clearing the review flag) tries again.
+      const reason = `Stage-0 draft generation rejected after ${attempts} attempt(s): ${problems.join(' ')}`;
+      this.deps.prospectRepo.setRequiresReview(prospect.id, true, reason);
+      this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.PROSPECT_FLAGGED_FOR_REVIEW, `${prospect.fullName || prospect.linkedinProfileUrl} flagged for manual review: Stage-0 draft generation failed validation ${attempts} time(s) (${rejectionCodes.join(', ') || 'no codes'}). It will not be retried automatically.`, {
+        entityType: 'prospect',
+        entityId: String(prospect.id),
+        metadata: { prospectId: prospect.id, attempts, codes: rejectionCodes, trigger: options.trigger }
+      });
+      throw new DraftRejectedError(problems, rejectionCodes);
+    }
 
     const conversation = this.deps.conversations.ensureForProspect(prospect.id);
     const messageText = generated.draft.message.replace(/\r\n?/g, '\n').trim();

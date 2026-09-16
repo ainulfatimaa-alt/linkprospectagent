@@ -55,7 +55,7 @@ describe('database + migrations', () => {
     ctx.close();
     ctx = create();
     const v = ctx.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get() as { v: number };
-    expect(v.v).toBe(7);
+    expect(v.v).toBe(8);
   });
 });
 
