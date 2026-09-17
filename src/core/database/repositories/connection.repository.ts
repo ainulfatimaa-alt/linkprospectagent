@@ -223,6 +223,23 @@ export class ConnectionRepository {
     return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections WHERE conversation_discovered = 0 AND do_not_contact = 0`).get() as { c: number }).c;
   }
 
+  /**
+   * Connections still classified NEVER_CONTACTED by the pre-fix single-read
+   * history reader (migration 008 backfill: history_verified_settled = 0).
+   * Already discovered, so listPendingHistory never returns them; the
+   * re-verification batch re-reads exactly these through the settled reader.
+   */
+  listUnverifiedNeverContacted(limit: number): ConnectionRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM linkedin_connections WHERE conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0 AND do_not_contact = 0 ORDER BY id ASC LIMIT ?`)
+      .all(limit) as ConnectionRow[];
+    return rows.map(rowToRecord);
+  }
+
+  countUnverifiedNeverContacted(): number {
+    return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections WHERE conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0 AND do_not_contact = 0`).get() as { c: number }).c;
+  }
+
   list(query: ConnectionListQuery): ConnectionListResult {
     const where: string[] = [];
     const params: Record<string, unknown> = {};

@@ -39,7 +39,7 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
     return () => window.clearInterval(id);
   }, [refresh, status?.status]);
 
-  const control = async (action: 'start' | 'resume' | 'pause' | 'batch' | 'discover' | 'history'): Promise<void> => {
+  const control = async (action: 'start' | 'resume' | 'pause' | 'batch' | 'discover' | 'history' | 'reverify'): Promise<void> => {
     setBusy(true);
     setError(null);
     try {
@@ -50,6 +50,7 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
         : action === 'pause' ? await unwrap(api.pauseSync())
         : action === 'discover' ? await unwrap(api.runDiscoveryBatch())
         : action === 'history' ? await unwrap(api.runHistoryBatch())
+        : action === 'reverify' ? await unwrap(api.runReverifyBatch())
         : await unwrap(api.runBatchNow());
       setStatus(next);
       await refresh();
@@ -88,7 +89,7 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
         <div className="stat-card">
           <div className="label">Never contacted</div>
           <div className="value">{stats?.neverContacted ?? '-'}</div>
-          <div className="hint">eligible for the first-message flow</div>
+          <div className="hint">{stats?.unverifiedNeverContacted ? `${stats.unverifiedNeverContacted} awaiting settled re-verification` : 'eligible for the first-message flow'}</div>
         </div>
         <div className="stat-card">
           <div className="label">Outbound, no reply</div>
@@ -114,7 +115,12 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
         <button className="btn primary" onClick={() => void control('history')} disabled={busy || running || status?.batchInProgress || (stats?.pendingHistory ?? 0) === 0}>
           Check next batch ({status?.historyBatchSize ?? '…'})
         </button>
-        <span className="dim">Syncing and history checking are read-only. No messages are sent from this screen.</span>
+        {(stats?.unverifiedNeverContacted ?? 0) > 0 && (
+          <button className="btn" onClick={() => void control('reverify')} disabled={busy || running || status?.batchInProgress}>
+            Re-verify unsettled history ({Math.min(stats?.unverifiedNeverContacted ?? 0, status?.historyBatchSize ?? 0)})
+          </button>
+        )}
+        <span className="dim">Syncing, history checking and re-verification are read-only. No messages are sent from this screen.</span>
       </div>
       <div className="btn-row" style={{ marginTop: 6 }}>
         {!running && (status?.status === 'paused' ? (

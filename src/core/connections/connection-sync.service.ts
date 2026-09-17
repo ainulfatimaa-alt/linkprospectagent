@@ -184,6 +184,22 @@ export class ConnectionSyncService {
     return this.explicitBatch(() => this.conversationsBatch(size, { explicit: true }));
   }
 
+  /**
+   * Explicit operator action: re-read, through the settled history reader
+   * (thread-settle.ts), the next N connections that are still classified
+   * NEVER_CONTACTED by the pre-fix single-read reader (migration 008:
+   * history_verified_settled = 0). Those rows are already discovered, so the
+   * ordinary history batch never revisits them. Each result is persisted
+   * through persistClassification before the next thread is opened, which
+   * sets history_verified_settled = 1 and clears the migration review flag
+   * only for a genuinely settled NEVER_CONTACTED result. Read-only; never
+   * drafts or sends.
+   */
+  async runReverifyBatch(batchSize?: number): Promise<ConnectionSyncStatus> {
+    const size = this.checkedSize(batchSize ?? this.deps.settings.get('conversationSyncBatchSize'), MAX_HISTORY_BATCH, 'history');
+    return this.explicitBatch(() => this.reverifyBatch(size));
+  }
+
   private checkedSize(size: number, max: number, what: string): number {
     if (!Number.isInteger(size) || size < 1 || size > max) throw new ValidationError(`A ${what} batch must be between 1 and ${max} connections.`, [`Requested: ${String(size)}`]);
     return size;
@@ -403,8 +419,42 @@ export class ConnectionSyncService {
       });
       return;
     }
+    const inspected = await this.inspectThreads(pending, opts);
+    const after = this.deps.syncState.get();
+    this.deps.syncState.update({ conversations_inspected: after.conversations_inspected + inspected, batches_run: after.batches_run + 1, last_batch_at: this.now().toISOString() });
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, `Conversations batch: ${inspected} inspected, ${this.deps.connections.countPendingHistory()} pending.`, {
+      metadata: { inspected, pending: this.deps.connections.countPendingHistory() }
+    });
+  }
+
+  /** Settled re-read of pre-fix NEVER_CONTACTED rows (see runReverifyBatch). Same guards, reader and persistence as a history batch. */
+  private async reverifyBatch(batchSize: number): Promise<void> {
+    const pending = this.deps.connections.listUnverifiedNeverContacted(batchSize);
+    if (pending.length === 0) {
+      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, 'Re-verification batch: nothing pending - every NEVER_CONTACTED classification came from the settled reader.', { metadata: { reverified: 0, unverified: 0 } });
+      return;
+    }
+    const attempted = pending.map((c) => c.id);
+    const reverified = await this.inspectThreads(pending, { explicit: true });
+    const st = this.deps.syncState.get();
+    this.deps.syncState.update({ batches_run: st.batches_run + 1, last_batch_at: this.now().toISOString() });
+    const unverified = this.deps.connections.countUnverifiedNeverContacted();
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, `Re-verification batch: ${reverified} of ${pending.length} pre-fix NEVER_CONTACTED connection(s) re-read through the settled history reader, ${unverified} still unverified.`, {
+      metadata: { reverified, attempted, unverified }
+    });
+  }
+
+  /**
+   * Read and classify each thread in turn, persisting every result before
+   * the next thread is opened. Shared by the history batch and the
+   * re-verification batch so both go through the same settled reader and
+   * the same routing. Returns how many connections were classified; stops
+   * early on a safety state, an unreadable thread, or when the loop is no
+   * longer running (automatic mode only).
+   */
+  private async inspectThreads(connections: ConnectionRecord[], opts: { explicit?: boolean }): Promise<number> {
     let inspected = 0;
-    for (const connection of pending) {
+    for (const connection of connections) {
       const history = await this.deps.provider.getConversationHistory({ profileUrl: connection.linkedinProfileUrl, expectedFullName: connection.fullName, expectedFirstName: connection.firstName });
       this.observeState(history.accountState);
       if (!history.ok) {
@@ -431,11 +481,7 @@ export class ConnectionSyncService {
       await this.wait(1_500 + Math.floor(Math.random() * 1_500));
       if (this.abortBatch || (!opts.explicit && this.deps.syncState.get().status !== 'running')) break;
     }
-    const after = this.deps.syncState.get();
-    this.deps.syncState.update({ conversations_inspected: after.conversations_inspected + inspected, batches_run: after.batches_run + 1, last_batch_at: this.now().toISOString() });
-    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, `Conversations batch: ${inspected} inspected, ${this.deps.connections.countPendingHistory()} pending.`, {
-      metadata: { inspected, pending: this.deps.connections.countPendingHistory() }
-    });
+    return inspected;
   }
 
   /** Persist history + classification + routing for one connection. Exposed for tests via `classifyAndPersist`. */
