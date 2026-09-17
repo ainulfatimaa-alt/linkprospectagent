@@ -210,4 +210,29 @@ export interface SchedulerStatus {
   haltedReason: string | null;
   /** True when a send is currently inside the browser send path. */
   sendInProgress: boolean;
+  /** Automatic audience replenishment for the running campaign (null when no campaign is running). */
+  replenishment: ReplenishmentStatus | null;
+}
+
+export interface ReplenishmentStatus {
+  /** Below the low-water mark and not yet back above the high-water mark: the scheduler is topping up. */
+  active: boolean;
+  /** ELIGIBLE + QUEUED members of the running campaign. */
+  supply: number;
+  lowWater: number;
+  highWater: number;
+  /** Discovered connections whose conversation has not been classified yet. */
+  pendingHistory: number;
+  /** The connections list has been read to its end. */
+  discoveryComplete: boolean;
+  /** Nothing left to classify or discover; replenishment has nothing to do until more connections exist. */
+  exhausted: boolean;
+  lastAction: string | null;
+  lastActionAt: string | null;
+  consecutiveFailures: number;
+  backoffUntil: string | null;
+  /** Set after repeated failed batches; cleared by the operator together with the scheduler halt. */
+  haltedReason: string | null;
+  /** Replied conversations due for a read-only reconcile (manual operator replies on LinkedIn). */
+  replyReconcilePending: number;
 }

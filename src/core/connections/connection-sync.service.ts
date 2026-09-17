@@ -13,7 +13,7 @@ import type { SendLock } from '../outreach/send-lock';
 import type { ConnectionRecord, ConnectionSyncStatus, ConversationSummary } from '../../shared/types/connections';
 import type { LinkedInAccountState } from '../../shared/types/linkedin';
 import type { ProspectRecord } from '../../shared/types/prospect';
-import { HISTORY_UNSETTLED_REASON, OUTREACH_ACTIONS } from '../../shared/constants/app';
+import { HISTORY_UNSETTLED_REASON, OUTREACH_ACTIONS, REPLY_RECONCILE_AFTER_HOURS, REPLY_RECONCILE_BATCH } from '../../shared/constants/app';
 import { toBusinessDate } from '../../shared/utils/time';
 import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
 import { AppError, NotFoundError, ValidationError, describeError } from '../errors';
@@ -44,6 +44,16 @@ export interface ConnectionSyncDeps {
 export const MAX_DISCOVERY_BATCH = 50;
 export const MAX_HISTORY_BATCH = 25;
 
+export interface ExplicitBatchOptions {
+  /**
+   * Consulted before each further thread is opened. Returning false ends the
+   * batch after the thread in progress (its result is already persisted).
+   * The scheduler uses it so replenishment stops as soon as the campaign is
+   * no longer RUNNING or the session is no longer healthy.
+   */
+  shouldContinue?: () => boolean;
+}
+
 /**
  * Conservative, resumable discovery of the client's existing 1st-degree
  * connections and their conversation state.
@@ -63,6 +73,9 @@ export class ConnectionSyncService {
   private abortBatch = false;
   private batchInFlight: Promise<void> | null = null;
   private nextBatchAt: string | null = null;
+  /** Reason the explicit batch in progress was stopped (pause / failure), null while it is healthy. */
+  private batchProblem: string | null = null;
+  private lastBatchOutcome: ConnectionSyncStatus['lastBatchOutcome'] = null;
   private readonly now: () => Date;
   private readonly setTimeoutFn: typeof setTimeout;
   private readonly clearTimeoutFn: typeof clearTimeout;
@@ -95,8 +108,14 @@ export class ConnectionSyncService {
       historyBatchSize: s.conversationSyncBatchSize,
       historyChecked: this.deps.connections.count() - this.deps.connections.countPendingHistory(),
       listComplete: st.phase === 'conversations' || st.status === 'completed',
+      lastBatchOutcome: this.lastBatchOutcome,
       batchDelaySeconds: s.connectionSyncBatchDelaySeconds
     };
+  }
+
+  /** True while the operator's automatic sync loop is scheduled; replenishment yields to it instead of double-driving the cursor. */
+  isLoopActive(): boolean {
+    return this.loopActive;
   }
 
   /** Start (or restart from the saved cursor if paused/idle). Never resets discovered data. */
@@ -128,6 +147,7 @@ export class ConnectionSyncService {
   pause(reason = 'Paused by the operator.', force = false): ConnectionSyncStatus {
     this.loopActive = false;
     this.abortBatch = true;
+    this.batchProblem = reason;
     if (this.timer) {
       this.clearTimeoutFn(this.timer);
       this.timer = null;
@@ -179,9 +199,23 @@ export class ConnectionSyncService {
    * classify each one; every result is persisted before the next thread is
    * opened. Read-only; never drafts or sends.
    */
-  async runHistoryBatch(batchSize?: number): Promise<ConnectionSyncStatus> {
+  async runHistoryBatch(batchSize?: number, opts: ExplicitBatchOptions = {}): Promise<ConnectionSyncStatus> {
     const size = this.checkedSize(batchSize ?? this.deps.settings.get('conversationSyncBatchSize'), MAX_HISTORY_BATCH, 'history');
-    return this.explicitBatch(() => this.conversationsBatch(size, { explicit: true }));
+    return this.explicitBatch(() => this.conversationsBatch(size, { explicit: true, shouldContinue: opts.shouldContinue }));
+  }
+
+  /**
+   * Explicit / scheduler action: re-read, through the settled history reader,
+   * up to N conversations classified INBOUND_REPLY or ACTIVE_CONVERSATION
+   * whose last history read is older than REPLY_RECONCILE_AFTER_HOURS. The
+   * operator replies to those on LinkedIn by hand; re-reading lets the normal
+   * classification path (persistClassification) record the newer outbound
+   * message and move the prospect from WAITING_FOR_APPROVAL to the matching
+   * waiting-for-reply state. Read-only: nothing is approved, drafted or sent.
+   */
+  async runReconcileBatch(limit: number = REPLY_RECONCILE_BATCH, opts: ExplicitBatchOptions = {}): Promise<ConnectionSyncStatus> {
+    const size = this.checkedSize(limit, MAX_HISTORY_BATCH, 'reconcile');
+    return this.explicitBatch(() => this.reconcileBatch(size, opts));
   }
 
   /**
@@ -200,9 +234,9 @@ export class ConnectionSyncService {
    * genuinely settled NEVER_CONTACTED; a still-unsettled read stays UNCLEAR /
    * NEEDS_REVIEW. Read-only; never drafts or sends.
    */
-  async runReverifyBatch(batchSize?: number): Promise<ConnectionSyncStatus> {
+  async runReverifyBatch(batchSize?: number, opts: ExplicitBatchOptions = {}): Promise<ConnectionSyncStatus> {
     const size = this.checkedSize(batchSize ?? this.deps.settings.get('conversationSyncBatchSize'), MAX_HISTORY_BATCH, 'history');
-    return this.explicitBatch(() => this.reverifyBatch(size));
+    return this.explicitBatch(() => this.reverifyBatch(size, opts));
   }
 
   private checkedSize(size: number, max: number, what: string): number {
@@ -216,6 +250,7 @@ export class ConnectionSyncService {
       await this.batchInFlight;
       return this.getStatus();
     }
+    this.batchProblem = null;
     this.batchInFlight = (async () => {
       if (this.deps.settings.get('pauseAutomation')) {
         this.pause('Automation is paused (pauseAutomation).', true);
@@ -242,6 +277,7 @@ export class ConnectionSyncService {
       }
     })().finally(() => {
       this.batchInFlight = null;
+      this.lastBatchOutcome = { ok: this.batchProblem === null, reason: this.batchProblem, at: this.now().toISOString() };
     });
     await this.batchInFlight;
     return this.getStatus();
@@ -409,7 +445,7 @@ export class ConnectionSyncService {
     });
   }
 
-  private async conversationsBatch(batchSize: number, opts: { explicit?: boolean } = {}): Promise<void> {
+  private async conversationsBatch(batchSize: number, opts: { explicit?: boolean; shouldContinue?: () => boolean } = {}): Promise<void> {
     const st = this.deps.syncState.get();
     const pending = this.deps.connections.listPendingHistory(batchSize);
     if (pending.length === 0) {
@@ -433,7 +469,7 @@ export class ConnectionSyncService {
   }
 
   /** Settled re-read of pre-fix NEVER_CONTACTED rows (see runReverifyBatch). Same guards, reader and persistence as a history batch. */
-  private async reverifyBatch(batchSize: number): Promise<void> {
+  private async reverifyBatch(batchSize: number, opts: ExplicitBatchOptions = {}): Promise<void> {
     const pending = this.deps.connections.listReverifyCandidates(batchSize);
     if (pending.length === 0) {
       this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, 'Re-verification batch: nothing pending - no pre-fix NEVER_CONTACTED or unsettled-history connection remains.', { metadata: { reverified: 0, remaining: 0 } });
@@ -441,7 +477,7 @@ export class ConnectionSyncService {
     }
     const attempted = pending.map((c) => ({ connectionId: c.id, prospectId: c.prospectId, from: c.conversationState, verified: c.historyVerifiedSettled }));
     const preFix = pending.filter((c) => c.conversationState === 'NEVER_CONTACTED').length;
-    const reverified = await this.inspectThreads(pending, { explicit: true });
+    const reverified = await this.inspectThreads(pending, { explicit: true, shouldContinue: opts.shouldContinue });
     const st = this.deps.syncState.get();
     this.deps.syncState.update({ batches_run: st.batches_run + 1, last_batch_at: this.now().toISOString() });
     const remaining = this.deps.connections.countReverifyCandidates();
@@ -450,17 +486,46 @@ export class ConnectionSyncService {
     });
   }
 
+  /** Reply reconciliation (see runReconcileBatch): same reader and persistence as every other classification. */
+  private async reconcileBatch(limit: number, opts: ExplicitBatchOptions): Promise<void> {
+    const olderThan = new Date(this.now().getTime() - REPLY_RECONCILE_AFTER_HOURS * 3_600_000).toISOString();
+    const stale = this.deps.connections.listStaleReplyConversations(limit, olderThan);
+    if (stale.length === 0) {
+      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, `Reply reconciliation: nothing due - no replied conversation is older than ${REPLY_RECONCILE_AFTER_HOURS} h since its last read.`, { metadata: { reconciled: 0, changed: [] } });
+      return;
+    }
+    const before = new Map(stale.map((c) => [c.id, c.conversationState]));
+    const reconciled = await this.inspectThreads(stale, { explicit: true, shouldContinue: opts.shouldContinue });
+    const st = this.deps.syncState.get();
+    this.deps.syncState.update({ batches_run: st.batches_run + 1, last_batch_at: this.now().toISOString() });
+    const changed = stale
+      .map((c) => ({ connectionId: c.id, prospectId: c.prospectId, name: c.fullName || c.linkedinProfileUrl, from: before.get(c.id) ?? null, to: this.deps.connections.get(c.id)?.conversationState ?? null }))
+      .filter((x) => x.from !== x.to);
+    for (const x of changed) {
+      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.REPLY_RECONCILED, `${x.name}: ${x.from} -> ${x.to} after a read-only re-read of the conversation (a newer message was found on LinkedIn).`, {
+        entityType: 'prospect',
+        entityId: String(x.prospectId ?? x.connectionId),
+        metadata: x
+      });
+    }
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, `Reply reconciliation: ${reconciled} of ${stale.length} replied conversation(s) re-read, ${changed.length} changed state; ${this.deps.connections.countStaleReplyConversations(olderThan)} still due.`, {
+      metadata: { reconciled, attempted: stale.map((c) => c.id), changed }
+    });
+  }
+
   /**
    * Read and classify each thread in turn, persisting every result before
-   * the next thread is opened. Shared by the history batch and the
-   * re-verification batch so both go through the same settled reader and
-   * the same routing. Returns how many connections were classified; stops
-   * early on a safety state, an unreadable thread, or when the loop is no
-   * longer running (automatic mode only).
+   * the next thread is opened. Shared by the history batch, the
+   * re-verification batch and reply reconciliation so all go through the
+   * same settled reader and the same routing. Returns how many connections
+   * were classified; stops early on a safety state, an unreadable thread,
+   * when the caller's shouldContinue says so, or when the loop is no longer
+   * running (automatic mode only).
    */
-  private async inspectThreads(connections: ConnectionRecord[], opts: { explicit?: boolean }): Promise<number> {
+  private async inspectThreads(connections: ConnectionRecord[], opts: { explicit?: boolean; shouldContinue?: () => boolean }): Promise<number> {
     let inspected = 0;
     for (const connection of connections) {
+      if (opts.shouldContinue && !opts.shouldContinue()) break;
       const history = await this.deps.provider.getConversationHistory({ profileUrl: connection.linkedinProfileUrl, expectedFullName: connection.fullName, expectedFirstName: connection.firstName });
       this.observeState(history.accountState);
       if (!history.ok) {

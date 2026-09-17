@@ -29,6 +29,7 @@ import { SendLock } from './outreach/send-lock';
 import { OutreachSchedulerService } from './scheduler/outreach-scheduler.service';
 import { CampaignRepository } from './database/repositories/campaign.repository';
 import { CampaignService } from './campaigns/campaign.service';
+import { CampaignReplenishmentService } from './campaigns/replenishment.service';
 import { DEFAULT_GROQ_MODEL, OUTREACH_ACTIONS } from '../shared/constants/app';
 
 export interface AppContextOptions {
@@ -81,6 +82,7 @@ export class AppContext {
   // Campaigns
   readonly campaignRepo: CampaignRepository;
   readonly campaigns: CampaignService;
+  readonly replenishment: CampaignReplenishmentService;
 
   private constructor(opts: AppContextOptions, db: AppDatabase) {
     const now = opts.now ?? (() => new Date());
@@ -214,6 +216,15 @@ export class AppContext {
       clearTimeoutFn: opts.timers?.clearTimeoutFn,
       waitFn: opts.timers?.waitFn
     });
+    this.replenishment = new CampaignReplenishmentService({
+      campaigns: this.campaigns,
+      connectionSync: this.connectionSync,
+      connections: this.connectionRepo,
+      session: this.linkedinSession,
+      settings: this.settings,
+      activity: this.activity,
+      now
+    });
     this.scheduler = new OutreachSchedulerService({
       settings: this.settings,
       session: this.linkedinSession,
@@ -224,6 +235,7 @@ export class AppContext {
       sending: this.sending,
       followUps: this.followUps,
       campaigns: this.campaigns,
+      replenishment: this.replenishment,
       activity: this.activity,
       now,
       setTimeoutFn: opts.timers?.setTimeoutFn,

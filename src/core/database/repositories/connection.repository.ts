@@ -6,7 +6,7 @@ import type {
   ConnectionStats,
   ConversationState
 } from '../../../shared/types/connections';
-import { HISTORY_UNSETTLED_REASON } from '../../../shared/constants/app';
+import { HISTORY_UNSETTLED_REASON, REPLY_RECONCILE_AFTER_HOURS } from '../../../shared/constants/app';
 
 interface ConnectionRow {
   id: number;
@@ -252,6 +252,36 @@ export class ConnectionRepository {
     return rows.map(rowToRecord);
   }
 
+  /**
+   * Replied conversations (INBOUND_REPLY / ACTIVE_CONVERSATION) whose last
+   * history read is older than `olderThanIso`: the operator may have replied
+   * on LinkedIn since. Re-reading them (read-only) lets the normal
+   * classification path record the newer outbound message. Oldest read first.
+   */
+  listStaleReplyConversations(limit: number, olderThanIso: string): ConnectionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM linkedin_connections
+         WHERE conversation_state IN ('INBOUND_REPLY', 'ACTIVE_CONVERSATION') AND do_not_contact = 0
+           AND (history_synced_at IS NULL OR history_synced_at < @olderThan)
+         ORDER BY COALESCE(history_synced_at, '') ASC, id ASC LIMIT @limit`
+      )
+      .all({ limit, olderThan: olderThanIso }) as ConnectionRow[];
+    return rows.map(rowToRecord);
+  }
+
+  countStaleReplyConversations(olderThanIso: string): number {
+    return (
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM linkedin_connections
+           WHERE conversation_state IN ('INBOUND_REPLY', 'ACTIVE_CONVERSATION') AND do_not_contact = 0
+             AND (history_synced_at IS NULL OR history_synced_at < ?)`
+        )
+        .get(olderThanIso) as { c: number }
+    ).c;
+  }
+
   countReverifyCandidates(): number {
     return (
       this.db
@@ -289,7 +319,8 @@ export class ConnectionRepository {
     return { items: rows.map(rowToRecord), total };
   }
 
-  stats(): ConnectionStats {
+  stats(now: Date = new Date()): ConnectionStats {
+    const reconcileOlderThan = new Date(now.getTime() - REPLY_RECONCILE_AFTER_HOURS * 3_600_000).toISOString();
     const count = (sql: string): number => (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections ${sql}`).get() as { c: number }).c;
     return {
       total: count(''),
@@ -302,7 +333,8 @@ export class ConnectionRepository {
       unclear: count(`WHERE conversation_state = 'UNCLEAR'`),
       doNotContact: count(`WHERE do_not_contact = 1`),
       unverifiedNeverContacted: count(`WHERE conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0`),
-      historyUnsettled: (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections WHERE conversation_state = 'UNCLEAR' AND classification_reason = ? AND do_not_contact = 0`).get(HISTORY_UNSETTLED_REASON) as { c: number }).c
+      historyUnsettled: (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections WHERE conversation_state = 'UNCLEAR' AND classification_reason = ? AND do_not_contact = 0`).get(HISTORY_UNSETTLED_REASON) as { c: number }).c,
+      replyReconcilePending: this.countStaleReplyConversations(reconcileOlderThan)
     };
   }
 

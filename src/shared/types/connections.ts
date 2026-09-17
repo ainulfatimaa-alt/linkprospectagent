@@ -81,6 +81,8 @@ export interface ConnectionStats {
   unverifiedNeverContacted: number;
   /** UNCLEAR only because an empty read never settled (HISTORY_UNSETTLED_REASON); eligible for a deliberate settled re-read. */
   historyUnsettled: number;
+  /** INBOUND_REPLY / ACTIVE_CONVERSATION rows whose last history read is older than REPLY_RECONCILE_AFTER_HOURS (candidates for a read-only reconcile). */
+  replyReconcilePending: number;
 }
 
 export type SyncStatusValue = 'idle' | 'running' | 'paused' | 'completed' | 'error';
@@ -111,6 +113,8 @@ export interface ConnectionSyncStatus {
   historyChecked: number;
   /** The connections list has been read to its end. */
   listComplete: boolean;
+  /** Result of the most recent explicit batch (discovery / history / re-verify / reconcile): ok, or the reason it stopped. */
+  lastBatchOutcome: { ok: boolean; reason: string | null; at: string } | null;
   batchDelaySeconds: number;
 }
 

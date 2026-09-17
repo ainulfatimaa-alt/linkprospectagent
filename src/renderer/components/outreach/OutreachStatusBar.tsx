@@ -102,6 +102,16 @@ export function OutreachStatusBar({ refreshKey }: OutreachStatusBarProps): JSX.E
         </div>
       </div>
       {scheduler?.haltedReason && <Alert kind="warning" message={`Auto-sending halted: ${scheduler.haltedReason}`} />}
+      {scheduler?.replenishment && (
+        <div className="hint" style={{ marginTop: 6 }}>
+          Audience supply: {scheduler.replenishment.supply} eligible/queued (tops up below {scheduler.replenishment.lowWater}, stops at {scheduler.replenishment.highWater})
+          {scheduler.replenishment.active ? ' · replenishing' : ''}
+          {scheduler.replenishment.exhausted ? ' · nothing more to discover' : ` · ${scheduler.replenishment.pendingHistory} discovered awaiting classification${scheduler.replenishment.discoveryComplete ? '' : ', more connections available'}`}
+          {scheduler.replenishment.replyReconcilePending > 0 ? ` · ${scheduler.replenishment.replyReconcilePending} replied conversation(s) due for re-check` : ''}
+          {scheduler.replenishment.lastAction ? ` · last: ${scheduler.replenishment.lastAction}` : ''}
+        </div>
+      )}
+      {scheduler?.replenishment?.haltedReason && <Alert kind="warning" message={`Audience replenishment halted: ${scheduler.replenishment.haltedReason}`} />}
       <div className="btn-row">
         <Link to="/campaigns" className="btn small">
           Manage campaigns

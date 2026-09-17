@@ -9,8 +9,11 @@ import type { OutboundSendService } from '../outreach/first-message-send.service
 import type { FollowUpService } from '../followups/followup.service';
 import type { SchedulerService } from '../providers';
 import type { CampaignService } from '../campaigns/campaign.service';
+import type { CampaignReplenishmentService } from '../campaigns/replenishment.service';
 import { LINKEDIN_CHALLENGE_STATES } from '../../shared/types/linkedin';
 import type { SchedulerStatus, SendOutcome } from '../../shared/types/outreach';
+import type { CampaignRecord } from '../../shared/types/campaigns';
+import type { LinkedInSessionStatus } from '../../shared/types/linkedin';
 import { OUTREACH_ACTIONS } from '../../shared/constants/app';
 import { AppError, describeError } from '../errors';
 
@@ -25,6 +28,8 @@ export interface OutreachSchedulerDeps {
   followUps: FollowUpService;
   /** Campaign lifecycle: the scheduler only ever works for the RUNNING campaign. */
   campaigns: CampaignService;
+  /** Keeps the running campaign supplied with prospects (read-only LinkedIn work, after the outbound step). */
+  replenishment: CampaignReplenishmentService;
   activity: ActivityService;
   now?: () => Date;
   setTimeoutFn?: typeof setTimeout;
@@ -50,6 +55,12 @@ const MAX_CONSECUTIVE_FAILURES = 2;
  *
  * Phase 3.5: it also refreshes follow-up candidate eligibility, but it
  * never sends a follow-up - those are operator actions only.
+ *
+ * After the outbound step of each cycle it gives CampaignReplenishmentService
+ * one slot for a bounded read-only LinkedIn operation (classify / discover /
+ * reconcile) so a RUNNING campaign never idles with an empty queue while
+ * undiscovered connections remain. Sends keep priority; only one browser
+ * operation happens per cycle.
  */
 export class OutreachSchedulerService implements SchedulerService {
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -99,7 +110,8 @@ export class OutreachSchedulerService implements SchedulerService {
       draftsThisSession: this.draftsThisSession,
       confirmedSendsThisSession: this.confirmedSendsThisSession,
       haltedReason: this.haltedReason,
-      sendInProgress: this.deps.sending.sendInProgress
+      sendInProgress: this.deps.sending.sendInProgress,
+      replenishment: this.deps.replenishment.getStatus(running)
     };
   }
 
@@ -126,6 +138,7 @@ export class OutreachSchedulerService implements SchedulerService {
     if (!this.haltedReason) return;
     this.haltedReason = null;
     this.consecutiveFailures = 0;
+    this.deps.replenishment.clearHalt();
     this.deps.activity.info('scheduler', OUTREACH_ACTIONS.SCHEDULER_RESUMED, 'Scheduler halt cleared by the operator; auto-sending may resume.');
   }
 
@@ -175,55 +188,74 @@ export class OutreachSchedulerService implements SchedulerService {
       this.deps.followUps.refreshEligibility();
       if (drafted > 0) this.deps.campaigns.refreshMemberStates(campaign.id);
 
-      if (!campaign.autoSendFirstMessage) return this.summarise(`${drafted} drafted. Campaign "${campaign.name}" has auto-send off: drafts wait for manual Send Now.`);
-      if (this.haltedReason) return this.summarise(`${drafted} drafted. Auto-sending halted: ${this.haltedReason}`);
-      if (!this.deps.session.isAutomationAllowed()) {
-        return this.summarise(`${drafted} drafted. LinkedIn not ready for automation (${session.state}${session.browserOpen ? '' : ', browser closed'}); waiting for the health check.`);
-      }
-
-      const ramp = this.deps.dailyCounter.getStatus(this.now());
-      if (!ramp.withinActiveHours) return this.summarise(`${drafted} drafted. Outside active hours.`);
-      if (ramp.remainingMessagesToday <= 0) return this.summarise(`${drafted} drafted. Daily limit reached (${ramp.messagesSentToday}/${ramp.dailyMessageLimit}).`);
-      if (ramp.nextEligibleSendAt && Date.parse(ramp.nextEligibleSendAt) > this.now().getTime()) {
-        return this.summarise(`${drafted} drafted. Pacing: next send eligible at ${ramp.nextEligibleSendAt}.`);
-      }
-      if (this.deps.sending.sendInProgress) return this.summarise('A send is already in progress.');
-
-      const [candidate] = this.deps.campaigns.listSendable(campaign.id, 1);
-      if (!candidate) return this.summarise(`${drafted} drafted. No sendable drafts in campaign "${campaign.name}".`);
-
-      const result = await this.deps.sending.sendFirstMessage(candidate.id, 'scheduler');
-      this.lastSendOutcome = result.outcome;
-      this.lastSendAt = result.at;
-      switch (result.outcome) {
-        case 'CONFIRMED':
-          this.confirmedSendsThisSession++;
-          this.consecutiveFailures = 0;
-          break;
-        case 'UNCERTAIN':
-          this.halt(`UNCERTAIN send to prospect #${candidate.id} (${result.code}). Review it in LinkedIn, resolve it, then clear the halt.`);
-          break;
-        case 'FAILED':
-          this.consecutiveFailures++;
-          if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-            this.halt(`${this.consecutiveFailures} consecutive failed sends (last: ${result.code}). Check the LinkedIn browser, then clear the halt.`);
-          }
-          break;
-        case 'BLOCKED':
-          // A challenge detected inside the send path stops the campaign too.
-          if (result.accountState && LINKEDIN_CHALLENGE_STATES.includes(result.accountState)) {
-            this.deps.campaigns.safetyStop(campaign.id, `LinkedIn reported ${result.accountState} during a send (${result.code}).`);
-          }
-          break;
-        default:
-          break;
-      }
-      return this.summarise(`${drafted} drafted. Send to #${candidate.id}: ${result.outcome} (${result.code}).`);
+      const outbound = await this.outboundStep(campaign, session, drafted);
+      if (!outbound.replenishAllowed) return this.summarise(outbound.summary);
+      // Replenishment gets the cycle's single browser slot only when no send used it. It is read-only and bounded.
+      const replenishment = await this.deps.replenishment.step(campaign, { hasSendable: outbound.hasSendable, sendDueAt: outbound.sendDueAt, withinActiveHours: outbound.withinActiveHours });
+      return this.summarise(`${outbound.summary} Replenishment: ${replenishment}`);
     } catch (err) {
       const msg = err instanceof AppError ? err.userMessage : describeError(err);
       this.deps.activity.error('scheduler', 'cycle_failed', `Scheduler cycle failed: ${msg}`, { cause: err });
       this.summarise(`Cycle failed: ${msg}`);
     }
+  }
+
+  /**
+   * The outbound part of a cycle, unchanged in substance: every guard in the
+   * original order, at most ONE send through the guarded path. Reports
+   * whether the cycle's browser slot is still free for replenishment and
+   * what the pacing floor says, so replenishment can yield to a due send.
+   */
+  private async outboundStep(campaign: CampaignRecord, session: LinkedInSessionStatus, drafted: number): Promise<OutboundStepResult> {
+    const no = (summary: string, extra: Partial<OutboundStepResult> = {}): OutboundStepResult => ({ summary, replenishAllowed: false, hasSendable: false, sendDueAt: null, withinActiveHours: false, ...extra });
+    const yes = (summary: string, extra: Partial<OutboundStepResult> = {}): OutboundStepResult => ({ summary, replenishAllowed: true, hasSendable: false, sendDueAt: null, withinActiveHours: true, ...extra });
+
+    if (this.haltedReason) return no(`${drafted} drafted. Auto-sending halted: ${this.haltedReason}`);
+    if (!this.deps.session.isAutomationAllowed()) {
+      return no(`${drafted} drafted. LinkedIn not ready for automation (${session.state}${session.browserOpen ? '' : ', browser closed'}); waiting for the health check.`);
+    }
+    const ramp = this.deps.dailyCounter.getStatus(this.now());
+    if (!ramp.withinActiveHours) return no(`${drafted} drafted. Outside active hours.`);
+    const hasSendable = this.deps.campaigns.listSendable(campaign.id, 1).length > 0;
+    const sendDueAt = ramp.nextEligibleSendAt;
+    if (!campaign.autoSendFirstMessage) return yes(`${drafted} drafted. Campaign "${campaign.name}" has auto-send off: drafts wait for manual Send Now.`);
+    if (ramp.remainingMessagesToday <= 0) return yes(`${drafted} drafted. Daily limit reached (${ramp.messagesSentToday}/${ramp.dailyMessageLimit}).`);
+    if (sendDueAt && Date.parse(sendDueAt) > this.now().getTime()) {
+      return yes(`${drafted} drafted. Pacing: next send eligible at ${sendDueAt}.`, { hasSendable, sendDueAt });
+    }
+    if (this.deps.sending.sendInProgress) return no('A send is already in progress.');
+
+    const [candidate] = this.deps.campaigns.listSendable(campaign.id, 1);
+    if (!candidate) return yes(`${drafted} drafted. No sendable drafts in campaign "${campaign.name}".`);
+
+    const result = await this.deps.sending.sendFirstMessage(candidate.id, 'scheduler');
+    this.lastSendOutcome = result.outcome;
+    this.lastSendAt = result.at;
+    switch (result.outcome) {
+      case 'CONFIRMED':
+        this.confirmedSendsThisSession++;
+        this.consecutiveFailures = 0;
+        break;
+      case 'UNCERTAIN':
+        this.halt(`UNCERTAIN send to prospect #${candidate.id} (${result.code}). Review it in LinkedIn, resolve it, then clear the halt.`);
+        break;
+      case 'FAILED':
+        this.consecutiveFailures++;
+        if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+          this.halt(`${this.consecutiveFailures} consecutive failed sends (last: ${result.code}). Check the LinkedIn browser, then clear the halt.`);
+        }
+        break;
+      case 'BLOCKED':
+        // A challenge detected inside the send path stops the campaign too.
+        if (result.accountState && LINKEDIN_CHALLENGE_STATES.includes(result.accountState)) {
+          this.deps.campaigns.safetyStop(campaign.id, `LinkedIn reported ${result.accountState} during a send (${result.code}).`);
+        }
+        break;
+      default:
+        break;
+    }
+    // The browser slot was used by the send attempt: no background read in the same cycle.
+    return no(`${drafted} drafted. Send to #${candidate.id}: ${result.outcome} (${result.code}).`);
   }
 
   private async draftMissing(campaignId: number, enabled: boolean): Promise<number> {
@@ -250,4 +282,13 @@ export class OutreachSchedulerService implements SchedulerService {
   private summarise(text: string): void {
     this.lastCycleSummary = text;
   }
+}
+
+interface OutboundStepResult {
+  summary: string;
+  /** The cycle's single browser slot is still free (no send happened / is in progress) and the session is usable. */
+  replenishAllowed: boolean;
+  hasSendable: boolean;
+  sendDueAt: string | null;
+  withinActiveHours: boolean;
 }

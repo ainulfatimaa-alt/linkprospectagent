@@ -17,6 +17,7 @@ import type {
   CampaignMetrics,
   CampaignProspectRecord,
   CampaignProspectState,
+  CampaignProspectStateCounts,
   CampaignRecord,
   CampaignScheduleUpdate
 } from '../../shared/types/campaigns';
@@ -402,6 +403,11 @@ export class CampaignService {
   /** ELIGIBLE members with no first-message row at all; rejected drafts are deliberately excluded (NEEDS_REVIEW). */
   listNeedingDraft(id: number, limit: number): ProspectRecord[] {
     return this.deps.campaigns.listNeedingDraft(id, limit);
+  }
+
+  /** Member counts per state as last persisted (call refreshMemberStates first for a fresh view). */
+  stateCounts(id: number): CampaignProspectStateCounts {
+    return this.deps.campaigns.stateCounts(id);
   }
 
   // ---- member states -----------------------------------------------------------

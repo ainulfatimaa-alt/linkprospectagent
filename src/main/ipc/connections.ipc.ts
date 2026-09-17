@@ -27,6 +27,7 @@ export function registerConnectionsIpc(ctx: AppContext): void {
   handleIpc(ctx, IPC.connections.runDiscoveryBatch, SyncBatchRequestSchema.optional(), (q) => ctx.connectionSync.runDiscoveryBatch(q?.batchSize));
   handleIpc(ctx, IPC.connections.runHistoryBatch, SyncBatchRequestSchema.optional(), (q) => ctx.connectionSync.runHistoryBatch(q?.batchSize));
   handleIpc(ctx, IPC.connections.runReverifyBatch, SyncBatchRequestSchema.optional(), (q) => ctx.connectionSync.runReverifyBatch(q?.batchSize));
+  handleIpc(ctx, IPC.connections.runReconcileBatch, SyncBatchRequestSchema.optional(), (q) => ctx.connectionSync.runReconcileBatch(q?.batchSize));
   handleIpc(ctx, IPC.connections.getStats, z.undefined(), () => ctx.connectionRepo.stats());
   handleIpc(ctx, IPC.connections.list, ConnectionListQuerySchema.partial().optional(), (q) => ctx.connectionRepo.list(ConnectionListQuerySchema.parse(q ?? {})));
   handleIpc(ctx, IPC.connections.setDoNotContact, DoNotContactSchema, ({ connectionId, on, reason }) => ctx.connectionSync.setDoNotContact(connectionId, on, reason));

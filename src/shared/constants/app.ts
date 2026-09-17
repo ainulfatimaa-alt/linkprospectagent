@@ -23,6 +23,37 @@ export const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
  */
 export const HISTORY_UNSETTLED_REASON = 'The conversation history could not be confirmed empty within the bounded settle window; manual review required.';
 
+/**
+ * Automatic campaign replenishment (inventory of sendable Stage-0 prospects,
+ * NOT permission to send more): while a campaign is RUNNING and its supply of
+ * ELIGIBLE + QUEUED members drops below the low-water mark, the scheduler
+ * performs at most ONE small read-only LinkedIn operation per cycle - a
+ * history-classification batch of already discovered connections first, else
+ * one page of the connections list - until the supply reaches the high-water
+ * mark or nothing is left to discover. Every operation goes through the same
+ * explicit sync batches, settled history reader, shared browser lock and
+ * safety checks the operator's buttons use. Sends keep priority: a due send
+ * inside REPLENISH_SEND_PRIORITY_WINDOW_MS defers replenishment.
+ */
+export const REPLENISH_LOW_WATER = 5;
+export const REPLENISH_HIGH_WATER = 15;
+/** Threads classified per replenishment cycle (each read ~20-30 s through the settled reader). */
+export const REPLENISH_HISTORY_BATCH = 5;
+/** Connections-list entries discovered per replenishment cycle (one page). */
+export const REPLENISH_DISCOVERY_BATCH = 25;
+export const REPLENISH_SEND_PRIORITY_WINDOW_MS = 5 * 60_000;
+/** After a failed/paused batch, wait this long before the next replenishment attempt; halt after N consecutive failures. */
+export const REPLENISH_FAILURE_BACKOFF_MS = 5 * 60_000;
+export const REPLENISH_MAX_CONSECUTIVE_FAILURES = 3;
+/**
+ * Reply reconciliation: a conversation classified INBOUND_REPLY /
+ * ACTIVE_CONVERSATION is re-read (read-only, settled reader) once its last
+ * history read is older than this, so an operator's manual reply on LinkedIn
+ * moves it out of WAITING_FOR_APPROVAL through the normal classification path.
+ */
+export const REPLY_RECONCILE_AFTER_HOURS = 24;
+export const REPLY_RECONCILE_BATCH = 2;
+
 /** Activity log action names for the Phase 3 outreach pipeline. */
 export const OUTREACH_ACTIONS = {
   PROSPECT_CREATED: 'PROSPECT_CREATED',
@@ -54,6 +85,11 @@ export const OUTREACH_ACTIONS = {
   CONNECTION_SYNC_COMPLETED: 'CONNECTION_SYNC_COMPLETED',
   CONNECTION_DISCOVERED: 'CONNECTION_DISCOVERED',
   CONVERSATION_CLASSIFIED: 'CONVERSATION_CLASSIFIED',
+  REPLENISHMENT_STARTED: 'REPLENISHMENT_STARTED',
+  REPLENISHMENT_SATISFIED: 'REPLENISHMENT_SATISFIED',
+  REPLENISHMENT_EXHAUSTED: 'REPLENISHMENT_EXHAUSTED',
+  REPLENISHMENT_HALTED: 'REPLENISHMENT_HALTED',
+  REPLY_RECONCILED: 'REPLY_RECONCILED',
   FOLLOWUP_CANDIDATE_CREATED: 'FOLLOWUP_CANDIDATE_CREATED',
   FOLLOWUP_DRAFTED: 'FOLLOWUP_DRAFTED',
   FOLLOWUP_DRAFT_REJECTED: 'FOLLOWUP_DRAFT_REJECTED',

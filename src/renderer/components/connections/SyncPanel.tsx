@@ -39,7 +39,7 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
     return () => window.clearInterval(id);
   }, [refresh, status?.status]);
 
-  const control = async (action: 'start' | 'resume' | 'pause' | 'batch' | 'discover' | 'history' | 'reverify'): Promise<void> => {
+  const control = async (action: 'start' | 'resume' | 'pause' | 'batch' | 'discover' | 'history' | 'reverify' | 'reconcile'): Promise<void> => {
     setBusy(true);
     setError(null);
     try {
@@ -51,6 +51,7 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
         : action === 'discover' ? await unwrap(api.runDiscoveryBatch())
         : action === 'history' ? await unwrap(api.runHistoryBatch())
         : action === 'reverify' ? await unwrap(api.runReverifyBatch())
+        : action === 'reconcile' ? await unwrap(api.runReconcileBatch())
         : await unwrap(api.runBatchNow());
       setStatus(next);
       await refresh();
@@ -69,7 +70,7 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
   return (
     <Panel
       title="Existing connections sync"
-      hint="Reads your 1st-degree connections list and each conversation in small, resumable batches. Read-only: nothing is sent. Pauses itself on any LinkedIn challenge and after a restart."
+      hint="Reads your 1st-degree connections list and each conversation in small, resumable batches. Read-only: nothing is sent. Pauses itself on any LinkedIn challenge and after a restart. A running campaign also tops itself up automatically from here, one small batch per scheduler cycle, whenever its supply of eligible prospects runs low."
       actions={status ? <Badge kind={kind}>{status.status}</Badge> : undefined}
     >
       {error && <Alert kind="error" message={error} />}
@@ -121,7 +122,12 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
             Re-verify unsettled history ({Math.min(toReverify, status?.historyBatchSize ?? 0)})
           </button>
         )}
-        <span className="dim">Syncing, history checking and re-verification are read-only. No messages are sent from this screen.</span>
+        {(stats?.replyReconcilePending ?? 0) > 0 && (
+          <button className="btn" onClick={() => void control('reconcile')} disabled={busy || running || status?.batchInProgress}>
+            Re-check replied conversations ({Math.min(stats?.replyReconcilePending ?? 0, 2)} of {stats?.replyReconcilePending})
+          </button>
+        )}
+        <span className="dim">Syncing, history checking, re-verification and reply re-checks are read-only. No messages are sent from this screen.</span>
       </div>
       <div className="btn-row" style={{ marginTop: 6 }}>
         {!running && (status?.status === 'paused' ? (

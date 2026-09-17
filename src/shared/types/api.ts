@@ -122,6 +122,8 @@ export interface LinkProspectApi {
     runHistoryBatch(batchSize?: number): Promise<IpcResult<ConnectionSyncStatus>>;
     /** One explicit read-only re-verification batch (1-25, default = setting): re-reads pre-fix NEVER_CONTACTED rows and unsettled-history UNCLEAR rows through the settled history reader. */
     runReverifyBatch(batchSize?: number): Promise<IpcResult<ConnectionSyncStatus>>;
+    /** One explicit read-only reconcile batch (1-25, default 2): re-reads replied conversations older than 24 h so a manual operator reply on LinkedIn is recorded. */
+    runReconcileBatch(batchSize?: number): Promise<IpcResult<ConnectionSyncStatus>>;
     getStats(): Promise<IpcResult<ConnectionStats>>;
     list(query?: { limit?: number; offset?: number; state?: ConversationState; nextAction?: ConnectionNextAction; search?: string }): Promise<IpcResult<ConnectionListResult>>;
     setDoNotContact(connectionId: number, on: boolean, reason: string | null): Promise<IpcResult<ConnectionRecord>>;
