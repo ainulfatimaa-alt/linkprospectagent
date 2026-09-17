@@ -37,6 +37,7 @@ import {
   messageTextMatches,
   pageNameMatches,
   parseConnectionCards,
+  readThreadUrl,
   selectMessageControl,
   verifyProfileIdentity,
   type MessageControlCandidate,
@@ -474,7 +475,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       const r = opened.result;
       if (r.outcome === 'FAILED' && r.code === 'MESSAGE_CONTROL_UNAVAILABLE') {
         // Not messageable from the profile: no thread we can read. Definitively empty - not an unsettled case.
-        return { ok: true, found: false, settled: true, threadUrl: null, participantName: null, messages: [], displayTimeZone: null, accountState: r.accountState };
+        return { ok: true, found: false, settled: true, pollsUsed: 0, threadUrl: null, participantName: null, messages: [], displayTimeZone: null, accountState: r.accountState };
       }
       const code: SendBlockReason | SendFailureCode = r.outcome === 'BLOCKED' || r.outcome === 'FAILED' ? r.code : 'INTERNAL_ERROR';
       return { ok: false, code, accountState: r.accountState, message: r.message };
@@ -490,6 +491,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       ok: true,
       found: settled.messages.length > 0,
       settled: settled.settled,
+      pollsUsed: settled.pollsUsed,
       threadUrl: settled.threadUrl,
       participantName: settled.shownName ?? opened.headerName,
       messages: settled.messages,
@@ -1193,16 +1195,16 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     };
   }
 
+  /**
+   * Runs inside the settled reader's per-poll read, so the optional thread
+   * anchor is inspected with count() and a bounded read (readThreadUrl):
+   * on a "New message" composer the anchor does not exist and an unbounded
+   * getAttribute() would wait the context default (45s) - longer than the
+   * whole settle window. Absence is a fast, ordinary result here.
+   */
   private async threadUrl(page: Page, scope: Scope, container: Locator | null): Promise<string | null> {
-    if (/\/messaging\/thread\//i.test(page.url())) return sanitizeUrl(page.url());
-    const link = (container ?? scope.locator('body')).locator('a[href*="/messaging/thread/"]').first();
-    const href = await link.getAttribute('href').catch(() => null);
-    if (!href) return null;
-    try {
-      return sanitizeUrl(new URL(href, 'https://www.linkedin.com').toString());
-    } catch {
-      return null;
-    }
+    const anchor = (container ?? scope.locator('body')).locator('a[href*="/messaging/thread/"]').first();
+    return readThreadUrl(page.url(), anchor, sanitizeUrl);
   }
 
   // ---------------------------------------------------------------------------

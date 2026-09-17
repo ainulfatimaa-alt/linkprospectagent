@@ -12,6 +12,17 @@ export const LINKEDIN_HARD_DAILY_CEILING = 100;
 /** Fallback when neither the setting nor GROQ_MODEL is set. llama-3.3-70b-versatile was retired by Groq in 2026. */
 export const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
 
+/**
+ * Classification reason persisted (connection + prospect review reason) when
+ * an EMPTY history read could not be confirmed stable within the bounded
+ * settle window (thread-settle.ts). It is the ONLY UNCLEAR reason the
+ * re-verification batch may retry: the thread was readable and the recipient
+ * verified, only emptiness was unconfirmed. Other UNCLEAR reasons (recipient
+ * mismatch, profile not found, unreadable thread) are never retried
+ * automatically.
+ */
+export const HISTORY_UNSETTLED_REASON = 'The conversation history could not be confirmed empty within the bounded settle window; manual review required.';
+
 /** Activity log action names for the Phase 3 outreach pipeline. */
 export const OUTREACH_ACTIONS = {
   PROSPECT_CREATED: 'PROSPECT_CREATED',

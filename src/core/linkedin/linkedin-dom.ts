@@ -197,6 +197,61 @@ export function isUsableComposerFrame(f: FrameElementFacts): boolean {
 }
 
 /** Does the profile URL the browser ended up on still point at the requested slug? */
+/**
+ * The subset of a Playwright Locator needed to read an element that may
+ * legitimately be ABSENT (a thread anchor on a "New message" composer, a
+ * failure banner that has not appeared). Kept minimal so the bounded-read
+ * rule below can be unit-tested without a browser.
+ */
+export interface OptionalElementLocator {
+  count(): Promise<number>;
+  getAttribute(name: string, options: { timeout: number }): Promise<string | null>;
+}
+
+/**
+ * Hard bound for reading an optional element that was present a moment ago
+ * (a re-render can remove it between `count()` and the read). Deliberately
+ * far below the settler's 10s window (thread-settle.ts) and below one
+ * poll interval, so no optional lookup can consume a settle poll.
+ */
+export const OPTIONAL_ELEMENT_TIMEOUT_MS = 1_000;
+
+/**
+ * Read an attribute of an element that may not exist WITHOUT inheriting
+ * Playwright's context default timeout. `locator.getAttribute()` auto-waits
+ * for the element to appear (default: the context timeout - 45s here); on a
+ * legitimately absent element that wait is pure dead time. Live defect
+ * (2026-09-17): the thread-anchor lookup inside the settled history reader's
+ * per-poll read waited 45s on every empty composer, so a single poll exceeded
+ * the 10s settle window and every genuinely empty thread was reported
+ * unsettled (UNCLEAR; FIRST_MESSAGE blocked with CONVERSATION_HISTORY_UNCLEAR).
+ * `count()` inspects the current DOM and never waits: absence is an
+ * observable state, not a timeout.
+ */
+export async function readOptionalAttribute(locator: OptionalElementLocator, name: string, timeoutMs: number = OPTIONAL_ELEMENT_TIMEOUT_MS): Promise<string | null> {
+  if ((await locator.count().catch(() => 0)) === 0) return null;
+  return locator.getAttribute(name, { timeout: timeoutMs }).catch(() => null);
+}
+
+/**
+ * The URL of the open conversation thread, if LinkedIn exposes one: the page
+ * URL on the full-page messaging app, otherwise an optional thread anchor
+ * inside the overlay/bubble. A "New message" composer, or an overlay before
+ * LinkedIn attaches the existing thread, has neither - that is a normal,
+ * fast `null`, never a wait. Callers must not read `null` as "no history":
+ * only the settled reader decides that.
+ */
+export async function readThreadUrl(currentUrl: string, anchor: OptionalElementLocator, sanitize: (url: string) => string | null): Promise<string | null> {
+  if (/\/messaging\/thread\//i.test(currentUrl)) return sanitize(currentUrl);
+  const href = await readOptionalAttribute(anchor, 'href');
+  if (!href) return null;
+  try {
+    return sanitize(new URL(href, 'https://www.linkedin.com').toString());
+  } catch {
+    return null;
+  }
+}
+
 export function profileUrlMatches(currentUrl: string, expectedSlug: string): boolean {
   try {
     const u = new URL(currentUrl);

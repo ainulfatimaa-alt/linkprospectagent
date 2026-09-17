@@ -6,6 +6,7 @@ import type {
   ConnectionStats,
   ConversationState
 } from '../../../shared/types/connections';
+import { HISTORY_UNSETTLED_REASON } from '../../../shared/constants/app';
 
 interface ConnectionRow {
   id: number;
@@ -224,20 +225,45 @@ export class ConnectionRepository {
   }
 
   /**
-   * Connections still classified NEVER_CONTACTED by the pre-fix single-read
-   * history reader (migration 008 backfill: history_verified_settled = 0).
-   * Already discovered, so listPendingHistory never returns them; the
-   * re-verification batch re-reads exactly these through the settled reader.
+   * Connections the explicit re-verification batch may re-read through the
+   * settled history reader, and nothing else:
+   *  1. still classified NEVER_CONTACTED by the pre-fix single-read reader
+   *     (migration 008 backfill: history_verified_settled = 0), then
+   *  2. UNCLEAR solely because an empty read never settled
+   *     (classification_reason = HISTORY_UNSETTLED_REASON): the thread was
+   *     readable and the recipient verified, only emptiness was unconfirmed.
+   * Never do-not-contact rows, never any state reached because messages were
+   * found (OUTBOUND_NO_REPLY, INBOUND_REPLY, ACTIVE_CONVERSATION, OPTED_OUT),
+   * never UNCLEAR for a recipient/profile problem. Already discovered, so
+   * listPendingHistory never returns them. Oldest first within each group.
    */
-  listUnverifiedNeverContacted(limit: number): ConnectionRecord[] {
+  listReverifyCandidates(limit: number): ConnectionRecord[] {
     const rows = this.db
-      .prepare(`SELECT * FROM linkedin_connections WHERE conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0 AND do_not_contact = 0 ORDER BY id ASC LIMIT ?`)
-      .all(limit) as ConnectionRow[];
+      .prepare(
+        `SELECT * FROM linkedin_connections
+         WHERE do_not_contact = 0 AND (
+           (conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0)
+           OR (conversation_state = 'UNCLEAR' AND classification_reason = @unsettled)
+         )
+         ORDER BY CASE WHEN conversation_state = 'NEVER_CONTACTED' THEN 0 ELSE 1 END, id ASC
+         LIMIT @limit`
+      )
+      .all({ limit, unsettled: HISTORY_UNSETTLED_REASON }) as ConnectionRow[];
     return rows.map(rowToRecord);
   }
 
-  countUnverifiedNeverContacted(): number {
-    return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections WHERE conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0 AND do_not_contact = 0`).get() as { c: number }).c;
+  countReverifyCandidates(): number {
+    return (
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM linkedin_connections
+           WHERE do_not_contact = 0 AND (
+             (conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0)
+             OR (conversation_state = 'UNCLEAR' AND classification_reason = @unsettled)
+           )`
+        )
+        .get({ unsettled: HISTORY_UNSETTLED_REASON }) as { c: number }
+    ).c;
   }
 
   list(query: ConnectionListQuery): ConnectionListResult {
@@ -275,7 +301,8 @@ export class ConnectionRepository {
       optedOut: count(`WHERE conversation_state = 'OPTED_OUT'`),
       unclear: count(`WHERE conversation_state = 'UNCLEAR'`),
       doNotContact: count(`WHERE do_not_contact = 1`),
-      unverifiedNeverContacted: count(`WHERE conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0`)
+      unverifiedNeverContacted: count(`WHERE conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0`),
+      historyUnsettled: (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections WHERE conversation_state = 'UNCLEAR' AND classification_reason = ? AND do_not_contact = 0`).get(HISTORY_UNSETTLED_REASON) as { c: number }).c
     };
   }
 

@@ -13,7 +13,7 @@ import type { SendLock } from '../outreach/send-lock';
 import type { ConnectionRecord, ConnectionSyncStatus, ConversationSummary } from '../../shared/types/connections';
 import type { LinkedInAccountState } from '../../shared/types/linkedin';
 import type { ProspectRecord } from '../../shared/types/prospect';
-import { OUTREACH_ACTIONS } from '../../shared/constants/app';
+import { HISTORY_UNSETTLED_REASON, OUTREACH_ACTIONS } from '../../shared/constants/app';
 import { toBusinessDate } from '../../shared/utils/time';
 import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
 import { AppError, NotFoundError, ValidationError, describeError } from '../errors';
@@ -186,14 +186,19 @@ export class ConnectionSyncService {
 
   /**
    * Explicit operator action: re-read, through the settled history reader
-   * (thread-settle.ts), the next N connections that are still classified
-   * NEVER_CONTACTED by the pre-fix single-read reader (migration 008:
-   * history_verified_settled = 0). Those rows are already discovered, so the
-   * ordinary history batch never revisits them. Each result is persisted
-   * through persistClassification before the next thread is opened, which
-   * sets history_verified_settled = 1 and clears the migration review flag
-   * only for a genuinely settled NEVER_CONTACTED result. Read-only; never
-   * drafts or sends.
+   * (thread-settle.ts), the next N connections whose history is not yet
+   * trustworthy (ConnectionRepository.listReverifyCandidates): rows still
+   * classified NEVER_CONTACTED by the pre-fix single-read reader (migration
+   * 008: history_verified_settled = 0) and rows UNCLEAR only because an empty
+   * read never settled (HISTORY_UNSETTLED_REASON). Nothing else is ever
+   * revisited - not a state reached because messages were found, not a
+   * recipient/profile problem, not a do-not-contact row. Those rows are
+   * already discovered, so the ordinary history batch never returns them.
+   * Each result is persisted through persistClassification before the next
+   * thread is opened: a settled result replaces the previous classification,
+   * sets history_verified_settled = 1 and clears the review flag only for a
+   * genuinely settled NEVER_CONTACTED; a still-unsettled read stays UNCLEAR /
+   * NEEDS_REVIEW. Read-only; never drafts or sends.
    */
   async runReverifyBatch(batchSize?: number): Promise<ConnectionSyncStatus> {
     const size = this.checkedSize(batchSize ?? this.deps.settings.get('conversationSyncBatchSize'), MAX_HISTORY_BATCH, 'history');
@@ -429,18 +434,19 @@ export class ConnectionSyncService {
 
   /** Settled re-read of pre-fix NEVER_CONTACTED rows (see runReverifyBatch). Same guards, reader and persistence as a history batch. */
   private async reverifyBatch(batchSize: number): Promise<void> {
-    const pending = this.deps.connections.listUnverifiedNeverContacted(batchSize);
+    const pending = this.deps.connections.listReverifyCandidates(batchSize);
     if (pending.length === 0) {
-      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, 'Re-verification batch: nothing pending - every NEVER_CONTACTED classification came from the settled reader.', { metadata: { reverified: 0, unverified: 0 } });
+      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, 'Re-verification batch: nothing pending - no pre-fix NEVER_CONTACTED or unsettled-history connection remains.', { metadata: { reverified: 0, remaining: 0 } });
       return;
     }
-    const attempted = pending.map((c) => c.id);
+    const attempted = pending.map((c) => ({ connectionId: c.id, prospectId: c.prospectId, from: c.conversationState, verified: c.historyVerifiedSettled }));
+    const preFix = pending.filter((c) => c.conversationState === 'NEVER_CONTACTED').length;
     const reverified = await this.inspectThreads(pending, { explicit: true });
     const st = this.deps.syncState.get();
     this.deps.syncState.update({ batches_run: st.batches_run + 1, last_batch_at: this.now().toISOString() });
-    const unverified = this.deps.connections.countUnverifiedNeverContacted();
-    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, `Re-verification batch: ${reverified} of ${pending.length} pre-fix NEVER_CONTACTED connection(s) re-read through the settled history reader, ${unverified} still unverified.`, {
-      metadata: { reverified, attempted, unverified }
+    const remaining = this.deps.connections.countReverifyCandidates();
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, `Re-verification batch: ${reverified} of ${pending.length} connection(s) re-read through the settled history reader (${preFix} pre-fix NEVER_CONTACTED, ${pending.length - preFix} unsettled UNCLEAR); ${remaining} still to re-verify.`, {
+      metadata: { reverified, attempted, remaining }
     });
   }
 
@@ -469,13 +475,13 @@ export class ConnectionSyncService {
       }
       if (!history.settled) {
         // An empty read that never stabilised (see thread-settle.ts): NEVER_CONTACTED cannot be trusted from this.
-        this.persistClassification(connection, [], true, 'The conversation history could not be confirmed empty within the bounded settle window; manual review required.', history.threadUrl);
+        this.persistClassification(connection, [], true, HISTORY_UNSETTLED_REASON, history.threadUrl, { pollsUsed: history.pollsUsed });
         inspected++;
         await this.wait(1_500 + Math.floor(Math.random() * 1_500));
         if (this.abortBatch || (!opts.explicit && this.deps.syncState.get().status !== 'running')) break;
         continue;
       }
-      this.persistClassification(connection, history.messages, false, null, history.threadUrl);
+      this.persistClassification(connection, history.messages, false, null, history.threadUrl, { pollsUsed: history.pollsUsed });
       inspected++;
       // Gentle pacing between threads, in addition to the per-batch delay.
       await this.wait(1_500 + Math.floor(Math.random() * 1_500));
@@ -485,7 +491,7 @@ export class ConnectionSyncService {
   }
 
   /** Persist history + classification + routing for one connection. Exposed for tests via `classifyAndPersist`. */
-  private persistClassification(connection: ConnectionRecord, messages: LinkedInThreadMessage[], unavailable: boolean, unavailableReason: string | null, threadUrl: string | null = null): Classification {
+  private persistClassification(connection: ConnectionRecord, messages: LinkedInThreadMessage[], unavailable: boolean, unavailableReason: string | null, threadUrl: string | null = null, audit: { pollsUsed?: number } = {}): Classification {
     const s = this.deps.settings.getAll();
     const now = this.now();
     const prospect = this.ensureProspect(connection);
@@ -571,11 +577,17 @@ export class ConnectionSyncService {
     this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONVERSATION_CLASSIFIED, `${connection.fullName || connection.linkedinProfileUrl}: ${classification.state} - ${classification.reason}`, {
       entityType: 'prospect',
       entityId: String(prospect.id),
-      metadata: { connectionId: connection.id, prospectId: prospect.id, state: classification.state, nextAction: classification.nextAction, stage, messageCount: classification.messageCount, timingUncertain: classification.timingUncertain, displayTimeZone: messages.find((m) => m.timing?.displayTimeZone)?.timing?.displayTimeZone ?? null }
+      metadata: { connectionId: connection.id, prospectId: prospect.id, state: classification.state, nextAction: classification.nextAction, stage, messageCount: classification.messageCount, timingUncertain: classification.timingUncertain, pollsUsed: audit.pollsUsed ?? null, displayTimeZone: messages.find((m) => m.timing?.displayTimeZone)?.timing?.displayTimeZone ?? null }
     });
 
     if (classification.state === 'OUTBOUND_NO_REPLY') {
-      this.deps.followUps.createFromClassification(prospect, connection.id, conversation.id, classification, summariseThread(messages));
+      // Re-read the prospect: the gates above (stage, review flag, status) were just written and the follow-up
+      // policy reads requiresReview from the record. Passing the pre-update record turned a decisive
+      // OUTBOUND_NO_REPLY re-classification of a parked prospect into a REQUIRES_REVIEW candidate ("history is
+      // unclear") although the history had just been found. Approval gating is unaffected: a candidate is
+      // still drafted and approved by the operator before any follow-up is sent.
+      const current = this.deps.prospects.get(prospect.id) ?? prospect;
+      this.deps.followUps.createFromClassification(current, connection.id, conversation.id, classification, summariseThread(messages));
     }
     return classification;
   }

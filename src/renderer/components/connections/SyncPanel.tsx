@@ -63,6 +63,7 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
   };
 
   const running = status?.status === 'running';
+  const toReverify = (stats?.unverifiedNeverContacted ?? 0) + (stats?.historyUnsettled ?? 0);
   const kind = status?.status === 'running' ? 'success' : status?.status === 'paused' || status?.status === 'error' ? 'warning' : status?.status === 'completed' ? 'info' : 'neutral';
 
   return (
@@ -104,7 +105,7 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
         <div className="stat-card">
           <div className="label">Opted out / unclear</div>
           <div className="value">{stats ? `${stats.optedOut} / ${stats.unclear}` : '-'}</div>
-          <div className="hint">{stats ? `${stats.doNotContact} do-not-contact` : ''}</div>
+          <div className="hint">{stats ? `${stats.doNotContact} do-not-contact${stats.historyUnsettled ? ` · ${stats.historyUnsettled} unsettled history` : ''}` : ''}</div>
         </div>
       </div>
 
@@ -115,9 +116,9 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
         <button className="btn primary" onClick={() => void control('history')} disabled={busy || running || status?.batchInProgress || (stats?.pendingHistory ?? 0) === 0}>
           Check next batch ({status?.historyBatchSize ?? '…'})
         </button>
-        {(stats?.unverifiedNeverContacted ?? 0) > 0 && (
+        {toReverify > 0 && (
           <button className="btn" onClick={() => void control('reverify')} disabled={busy || running || status?.batchInProgress}>
-            Re-verify unsettled history ({Math.min(stats?.unverifiedNeverContacted ?? 0, status?.historyBatchSize ?? 0)})
+            Re-verify unsettled history ({Math.min(toReverify, status?.historyBatchSize ?? 0)})
           </button>
         )}
         <span className="dim">Syncing, history checking and re-verification are read-only. No messages are sent from this screen.</span>

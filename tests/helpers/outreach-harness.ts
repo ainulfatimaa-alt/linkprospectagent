@@ -118,7 +118,7 @@ export class FakeLinkedInProvider implements LinkedInProvider {
     if (failure) return { ok: false, code: failure, accountState: this.state, message: `fake ${failure}` };
     const messages = this.histories[slug] ?? [];
     const settled = messages.length > 0 || (this.historySettled[slug] ?? true);
-    return { ok: true, found: messages.length > 0, settled, threadUrl: messages.length ? `https://www.linkedin.com/messaging/thread/${slug}/` : null, participantName: target.expectedFullName, messages, displayTimeZone: 'Asia/Dubai', accountState: this.state };
+    return { ok: true, found: messages.length > 0, settled, pollsUsed: messages.length > 0 ? 1 : settled ? 2 : 7, threadUrl: messages.length ? `https://www.linkedin.com/messaging/thread/${slug}/` : null, participantName: target.expectedFullName, messages, displayTimeZone: 'Asia/Dubai', accountState: this.state };
   }
   async getNewReplies(): Promise<never> {
     throw new PhaseNotAvailableError('x', 'Phase 4');

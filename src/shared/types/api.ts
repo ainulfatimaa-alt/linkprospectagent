@@ -120,7 +120,7 @@ export interface LinkProspectApi {
     runDiscoveryBatch(batchSize?: number): Promise<IpcResult<ConnectionSyncStatus>>;
     /** One explicit read-only history-check batch (1-25, default = setting). */
     runHistoryBatch(batchSize?: number): Promise<IpcResult<ConnectionSyncStatus>>;
-    /** One explicit read-only re-verification batch (1-25, default = setting): re-reads pre-fix NEVER_CONTACTED rows through the settled history reader. */
+    /** One explicit read-only re-verification batch (1-25, default = setting): re-reads pre-fix NEVER_CONTACTED rows and unsettled-history UNCLEAR rows through the settled history reader. */
     runReverifyBatch(batchSize?: number): Promise<IpcResult<ConnectionSyncStatus>>;
     getStats(): Promise<IpcResult<ConnectionStats>>;
     list(query?: { limit?: number; offset?: number; state?: ConversationState; nextAction?: ConnectionNextAction; search?: string }): Promise<IpcResult<ConnectionListResult>>;

@@ -79,6 +79,8 @@ export interface ConnectionStats {
   doNotContact: number;
   /** NEVER_CONTACTED connections classified by the pre-fix racy reader; unsafe to treat as Stage-0 eligible until re-verified. */
   unverifiedNeverContacted: number;
+  /** UNCLEAR only because an empty read never settled (HISTORY_UNSETTLED_REASON); eligible for a deliberate settled re-read. */
+  historyUnsettled: number;
 }
 
 export type SyncStatusValue = 'idle' | 'running' | 'paused' | 'completed' | 'error';
