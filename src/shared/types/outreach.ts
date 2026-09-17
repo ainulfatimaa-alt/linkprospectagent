@@ -61,6 +61,10 @@ export type SendBlockReason =
   | 'EXISTING_CONVERSATION'
   | 'NO_EXISTING_CONVERSATION'
   | 'CONVERSATION_MISMATCH'
+  /** FOLLOW_UP only: the contact sent a newer message after the draft was generated - a reply to handle, never an automated follow-up. The stale draft/candidate is expired and the thread re-classified. */
+  | 'INBOUND_SINCE_DRAFT'
+  /** FOLLOW_UP only: a newer outbound message (sent outside the app) is already the last message; the stale draft/candidate is expired and the thread re-classified. */
+  | 'CONVERSATION_ADVANCED'
   /** The composer already contained text that is not the exact draft; nothing was typed or sent. */
   | 'COMPOSER_NOT_EMPTY'
   /** The thread's message history could not be settled to a stable result (empty-or-not) within the bounded poll window; never treated as proof of an empty thread. Transient: retryable. */

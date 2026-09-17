@@ -47,6 +47,7 @@ import {
 import { linkedInProfileSlug } from '../../shared/utils/linkedin-url';
 import { isValidTimeZone } from '../../shared/utils/time';
 import { settleThreadHistory, type SettledThreadHistory, type ThreadReadOutcome } from './thread-settle';
+import { checkFollowUpThread } from './followup-thread-check';
 
 export interface LinkedInBrowserLaunchConfig {
   /** Installed browser channel to use. 'auto' tries Chrome then Edge. */
@@ -310,10 +311,12 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       return this.blockedResult('EXISTING_CONVERSATION', `The LinkedIn thread already contains ${existing.length} message(s); a first message is not appropriate.`, state.state);
     }
     if (options.mode === 'FOLLOW_UP') {
-      if (existing.length === 0) return this.blockedResult('NO_EXISTING_CONVERSATION', 'A follow-up requires an existing conversation, but the thread is empty.', state.state);
-      const expected = options.expectedLastOutboundText?.trim();
-      if (expected && !existing.some((t) => messageTextMatches(t, expected))) {
-        return this.blockedResult('CONVERSATION_MISMATCH', 'The open thread does not contain the previous outbound message this follow-up continues.', state.state);
+      // The live settled thread is authoritative: it must still END with the outbound message this follow-up continues.
+      const check = checkFollowUpThread(settled.messages, options.expectedLastOutboundText);
+      if (!check.ok) {
+        tracer.record('5b:followup-thread-block', page, { code: check.code, messages: settled.messages.length, lastDirection: settled.messages[settled.messages.length - 1]?.direction ?? null });
+        await this.clearComposer(page, composer);
+        return { outcome: 'BLOCKED', code: check.code, accountState: state.state, message: check.message, observedThread: settled.messages, threadUrl: settled.threadUrl };
       }
     }
 

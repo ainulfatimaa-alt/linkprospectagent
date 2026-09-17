@@ -84,7 +84,7 @@ export interface NewCampaign {
   requireApprovalAfterFirstMessage: boolean;
 }
 
-export type CampaignPatch = Partial<Pick<NewCampaign, 'name' | 'businessTimezone' | 'activeHoursStart' | 'activeHoursEnd' | 'rampEnabled' | 'rampStartLimit' | 'rampDailyIncrement' | 'rampMaximum' | 'rampStartDate' | 'autoSendFirstMessage'>> & {
+export type CampaignPatch = Partial<Pick<NewCampaign, 'name' | 'businessTimezone' | 'activeHoursStart' | 'activeHoursEnd' | 'rampEnabled' | 'rampStartLimit' | 'rampDailyIncrement' | 'rampMaximum' | 'rampStartDate' | 'autoSendFirstMessage' | 'requireApprovalAfterFirstMessage'>> & {
   status?: CampaignStatus;
   startedAt?: string | null;
   pausedAt?: string | null;
@@ -103,6 +103,7 @@ const PATCH_COLUMNS: Record<keyof CampaignPatch, string> = {
   rampMaximum: 'ramp_maximum',
   rampStartDate: 'ramp_start_date',
   autoSendFirstMessage: 'auto_send_first_message',
+  requireApprovalAfterFirstMessage: 'require_approval_after_first_message',
   status: 'status',
   startedAt: 'started_at',
   pausedAt: 'paused_at',

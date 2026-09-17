@@ -41,6 +41,12 @@ export interface FollowUpServiceDeps {
   groq: GroqService;
   activity: ActivityService;
   now?: () => Date;
+  /**
+   * Whether Message 2+ needs operator approval for this prospect: the live campaign's
+   * requireApprovalAfterFirstMessage when the prospect belongs to one, else the global
+   * followUpRequireApproval setting. Wired after construction (campaigns depend on this service).
+   */
+  approvalRequiredFor?: (prospectId: number) => boolean | null;
 }
 
 /**
@@ -171,6 +177,66 @@ export class FollowUpService {
     };
   }
 
+  /**
+   * Campaign sweep (scheduler, every cycle; DB only): make sure a follow-up
+   * candidate exists for members the app itself messaged (stage >= 1) once
+   * the follow-up timing allows. Classification creates candidates only for
+   * imported history, so app-sent first messages had no path into the
+   * follow-up queue. Skips anything with a live candidate, do-not-contact,
+   * review flag, an unanswered inbound, an UNCERTAIN/in-flight send, a
+   * replied/active/opted-out classification, or a last outbound younger than
+   * followUpMinimumHoursAfterOutbound. Returns how many were created.
+   */
+  ensureDueCandidates(prospects: ProspectRecord[], limit = 25): number {
+    const s = this.deps.settings.getAll();
+    if (!s.followUpEnabled) return 0;
+    let created = 0;
+    for (const p of prospects) {
+      if (created >= limit) break;
+      if (p.conversationStage < 1 || p.doNotContact || p.requiresReview) continue;
+      if (this.deps.candidates.liveForProspect(p.id)) continue;
+      if (this.deps.candidates.hasUncertain(p.id) || this.deps.messages.hasOutboundInSendPath(p.id)) continue;
+      const connection = p.connectionId ? this.deps.connections.get(p.connectionId) : this.deps.connections.getByProspect(p.id);
+      if (connection && (connection.doNotContact || connection.conversationState !== 'OUTBOUND_NO_REPLY')) continue;
+      const lastOut = this.deps.messages.lastConfirmedOutbound(p.id);
+      if (!lastOut?.sentAt) continue;
+      const lastIn = this.deps.messages.lastInbound(p.id);
+      if (lastIn && Date.parse(lastIn.sentAt ?? lastIn.createdAt) > Date.parse(lastOut.sentAt)) continue;
+      if (Date.parse(lastOut.sentAt) + s.followUpMinimumHoursAfterOutbound * 3_600_000 > this.now().getTime()) continue;
+      if (this.deps.candidates.sentCount(p.id) >= s.followUpMaximumAttempts) continue;
+      if (this.ensureCandidate(p, connection?.id ?? null, `Follow-up due: ${s.followUpMinimumHoursAfterOutbound} h since the last outbound message with no reply.`)) created++;
+    }
+    return created;
+  }
+
+  /** CANDIDATE rows (due, not yet drafted) for prospects the predicate accepts, oldest first. Scheduler drafting input. */
+  listDueForDrafting(accept: (prospectId: number) => boolean, limit: number): FollowUpCandidate[] {
+    return this.deps.candidates
+      .list({ limit: 200, offset: 0, status: 'CANDIDATE' })
+      .items.filter((c) => accept(c.prospectId) && this.deps.messages.currentFollowUpDraft(c.id) === null)
+      .slice(0, limit);
+  }
+
+  /**
+   * DRAFTED candidates with a sendable draft whose prospect the predicate
+   * accepts and whose policy allows a scheduler send (approval off for that
+   * prospect, timing, max, no unanswered inbound...). Oldest draft first.
+   */
+  listSendableForScheduler(accept: (prospectId: number) => boolean, limit: number): FollowUpCandidate[] {
+    const out: FollowUpCandidate[] = [];
+    for (const c of this.deps.candidates.list({ limit: 200, offset: 0, status: 'DRAFTED' }).items) {
+      if (!accept(c.prospectId)) continue;
+      const prospect = this.deps.prospects.get(c.prospectId);
+      if (!prospect || prospect.doNotContact || prospect.requiresReview) continue;
+      const draft = this.deps.messages.currentFollowUpDraft(c.id);
+      if (!draft || draft.status !== 'draft') continue;
+      if (!this.evaluate(c, prospect, 'scheduler').eligible) continue;
+      out.push(c);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
   /** Re-evaluate timing for NOT_YET_ELIGIBLE candidates (called by the scheduler; never sends). */
   refreshEligibility(limit = 50): number {
     let changed = 0;
@@ -205,7 +271,7 @@ export class FollowUpService {
     const live = this.deps.candidates.liveForProspect(prospect.id);
     return evaluateFollowUp({
       followUpEnabled: s.followUpEnabled,
-      followUpRequireApproval: s.followUpRequireApproval,
+      followUpRequireApproval: this.approvalRequired(prospect.id),
       minimumHoursAfterOutbound: s.followUpMinimumHoursAfterOutbound,
       maximumAttempts: s.followUpMaximumAttempts,
       now: this.now(),
@@ -231,8 +297,19 @@ export class FollowUpService {
     return { minChars: Math.min(s.firstMessageMinChars, 40), maxChars: s.firstMessageMaxChars, maxParagraphs: s.firstMessageMaxParagraphs, allowEmoji: s.firstMessageAllowEmoji, prohibitedWording: persona.prohibitedWording };
   }
 
-  /** Generate (or regenerate) a follow-up draft for a candidate. Never sends. */
-  async draft(candidateId: number): Promise<MessageRecord> {
+  /** Effective Message 2+ approval requirement for a prospect (campaign setting first, global setting otherwise). */
+  approvalRequired(prospectId: number): boolean {
+    return this.deps.approvalRequiredFor?.(prospectId) ?? this.deps.settings.get('followUpRequireApproval');
+  }
+
+  /**
+   * Generate (or regenerate) a follow-up draft for a candidate. Never sends.
+   * Bounded like Stage-0: two deterministic validation attempts. For the
+   * scheduler trigger, exhaustion parks the prospect (requiresReview) and the
+   * candidate (REQUIRES_REVIEW) so Groq is not called for it every cycle; a
+   * Groq/network failure throws before that and stays retryable.
+   */
+  async draft(candidateId: number, options: { trigger?: 'manual' | 'scheduler' } = {}): Promise<MessageRecord> {
     const candidate = this.get(candidateId);
     const prospect = this.deps.prospects.get(candidate.prospectId);
     if (!prospect) throw new NotFoundError(`Prospect #${candidate.prospectId} was not found.`);
@@ -267,7 +344,19 @@ export class FollowUpService {
         this.logRejected(candidate, validation.problems.join(' '), attempts);
       }
     }
-    if (!generated) throw new AppError('DRAFT_REJECTED', 'The generated follow-up did not pass validation and was not saved.', { details: problems });
+    if (!generated) {
+      if (options.trigger === 'scheduler') {
+        const reason = `Follow-up draft generation rejected after ${attempts} attempt(s): ${problems.join(' ')}`;
+        this.deps.prospects.setRequiresReview(prospect.id, true, reason);
+        this.deps.candidates.setStatus(candidate.id, 'REQUIRES_REVIEW', reason);
+        this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.PROSPECT_FLAGGED_FOR_REVIEW, `${prospect.fullName || prospect.linkedinProfileUrl} flagged for manual review: follow-up draft generation failed validation ${attempts} time(s). It will not be retried automatically.`, {
+          entityType: 'prospect',
+          entityId: String(prospect.id),
+          metadata: { prospectId: prospect.id, candidateId: candidate.id, attempts, trigger: options.trigger }
+        });
+      }
+      throw new AppError('DRAFT_REJECTED', 'The generated follow-up did not pass validation and was not saved.', { details: problems });
+    }
 
     const messageText = generated.draft.message.replace(/\r\n?/g, '\n').trim();
     const stage = candidate.stage + 1;
@@ -284,7 +373,7 @@ export class FollowUpService {
     });
     this.deps.candidates.setDraft(candidate.id, record.id);
     this.deps.prospects.recordAction(prospect.id, OUTREACH_ACTIONS.FOLLOWUP_DRAFTED, this.now().toISOString());
-    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.FOLLOWUP_DRAFTED, `${isRegeneration ? 'Regenerated' : 'Drafted'} follow-up v${record.version} (stage ${stage}, ${generated.draft.followupStyle}) for ${prospect.fullName || prospect.linkedinProfileUrl}. Requires operator review before sending.`, {
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.FOLLOWUP_DRAFTED, `${isRegeneration ? 'Regenerated' : 'Drafted'} follow-up v${record.version} (stage ${stage}, ${generated.draft.followupStyle}) for ${prospect.fullName || prospect.linkedinProfileUrl}. ${this.approvalRequired(prospect.id) ? 'Requires operator review before sending.' : 'Queued for automatic paced sending after send-time verification.'}`, {
       entityType: 'prospect',
       entityId: String(prospect.id),
       metadata: { candidateId: candidate.id, messageId: record.id, version: record.version, stage, model: generated.model, attempts, chars: messageText.length }

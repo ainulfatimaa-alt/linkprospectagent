@@ -2,7 +2,7 @@ import type { ActivityService } from '../activity/activity.service';
 import type { SettingsService } from '../settings/settings.service';
 import type { LinkedInSessionService } from '../linkedin/linkedin-session.service';
 import type { DailyCounterService } from '../linkedin/daily-counter.service';
-import type { LinkedInProvider, LinkedInSendResult } from '../providers';
+import type { LinkedInProvider, LinkedInSendResult, LinkedInThreadMessage } from '../providers';
 import type { DailyCounterRepository } from '../database/repositories/daily-counter.repository';
 import type { MessageRepository } from '../database/repositories/message.repository';
 import type { ProspectRepository } from '../database/repositories/prospect.repository';
@@ -52,6 +52,10 @@ export interface OutboundSendDeps {
   campaignForProspect?: (prospectId: number) => { id: number; status: 'DRAFT' | 'RUNNING' | 'PAUSED' | 'COMPLETED' | 'STOPPED' | 'SAFETY_STOPPED' } | null;
   /** Attribute a confirmed send to the campaign it was made for. */
   assignMessageToCampaign?: (messageId: number, campaignId: number) => void;
+  /** Effective Message 2+ approval for the prospect (campaign flag first, else the global setting). */
+  approvalRequiredFor?: (prospectId: number) => boolean | null;
+  /** Re-classify a prospect's connection from a thread the send path just observed (settled), through the normal classification routing. */
+  reclassifyFromThread?: (prospectId: number, messages: LinkedInThreadMessage[], threadUrl: string | null) => void;
 }
 
 interface SendJob {
@@ -241,7 +245,7 @@ export class OutboundSendService {
       const connection = this.deps.connections.getByProspect(prospect.id);
       const decision = evaluateFollowUp({
         followUpEnabled: s.followUpEnabled,
-        followUpRequireApproval: s.followUpRequireApproval,
+        followUpRequireApproval: this.deps.approvalRequiredFor?.(prospect.id) ?? s.followUpRequireApproval,
         minimumHoursAfterOutbound: s.followUpMinimumHoursAfterOutbound,
         maximumAttempts: s.followUpMaximumAttempts,
         now,
@@ -364,6 +368,7 @@ export class OutboundSendService {
           metadata: meta
         });
         if (mode === 'FIRST_MESSAGE' && VERIFICATION_BLOCK_CODES.has(code)) this.flagForReview(prospect, code, result.message, trigger, mode);
+        if (mode === 'FOLLOW_UP' && candidate) this.handleFollowUpBlock(prospect, candidate, draft, code, result, trigger);
         return this.blocked(mode, prospect.id, draft.id, code, result.message, trigger, result.accountState, startedAt);
       }
     }
@@ -392,6 +397,46 @@ export class OutboundSendService {
     const connection = this.deps.connections.getByProspect(prospect.id);
     if (connection) this.deps.connections.setStateAndAction(connection.id, 'OUTBOUND_NO_REPLY', 'followup_candidate', `Outbound stage ${stage} confirmed by the app on ${businessDate}.`);
     return this.deps.dailyCounter.getStatus(this.now());
+  }
+
+  /**
+   * Follow-up specific handling of a browser-path block. The live settled
+   * thread is authoritative:
+   *  - INBOUND_SINCE_DRAFT / CONVERSATION_ADVANCED: the conversation moved on
+   *    after the draft (a reply, or a message the operator sent by hand). The
+   *    stale draft and candidate are expired - never sent later - and the
+   *    thread the provider observed is pushed through the normal
+   *    classification routing, so a reply lands in WAITING_FOR_APPROVAL and a
+   *    newer outbound becomes the new stage (a fresh candidate is created when
+   *    it is due). Nothing is flagged for review: this is routine.
+   *  - other deterministic verification contradictions (mismatch, empty
+   *    thread, foreign composer text, bad URL): parked exactly like a first
+   *    message - candidate REQUIRES_REVIEW and prospect requiresReview - so the
+   *    scheduler stops retrying it.
+   *  Transient blocks (state UNKNOWN, busy browser, pacing, hours, unsettled
+   *  history) stay retryable.
+   */
+  private handleFollowUpBlock(prospect: ProspectRecord, candidate: FollowUpCandidate, draft: MessageRecord, code: SendBlockReason, result: LinkedInSendResult, trigger: SendTrigger): void {
+    const who = prospect.fullName || prospect.linkedinProfileUrl;
+    if (code === 'INBOUND_SINCE_DRAFT' || code === 'CONVERSATION_ADVANCED') {
+      this.deps.messages.markSuperseded(draft.id);
+      this.deps.followUps.setStatus(candidate.id, 'SKIPPED', `${code}: ${result.message}`);
+      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.FOLLOWUP_SUPERSEDED, `Follow-up to ${who} withdrawn before sending (${code}): ${result.message}`, {
+        entityType: 'prospect',
+        entityId: String(prospect.id),
+        metadata: { prospectId: prospect.id, candidateId: candidate.id, messageId: draft.id, code, trigger, observedMessages: result.outcome === 'BLOCKED' ? (result.observedThread?.length ?? null) : null }
+      });
+      if (result.outcome === 'BLOCKED' && result.observedThread && this.deps.reclassifyFromThread) {
+        this.deps.reclassifyFromThread(prospect.id, result.observedThread, result.threadUrl ?? null);
+      }
+      return;
+    }
+    // Automated attempts are bounded: a deterministic contradiction parks the candidate and prospect so the scheduler
+    // does not retry it every cycle. A manual attempt keeps its per-attempt block code for the operator to act on.
+    if (trigger === 'scheduler' && VERIFICATION_BLOCK_CODES.has(code)) {
+      this.deps.followUps.setStatus(candidate.id, 'REQUIRES_REVIEW', `${code}: ${result.message}`);
+      this.flagForReview(prospect, code, result.message, trigger, 'FOLLOW_UP');
+    }
   }
 
   /**

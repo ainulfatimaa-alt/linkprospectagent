@@ -18,7 +18,8 @@ export const CampaignCreateSchema = z
     rampDailyIncrement: limit.optional(),
     rampMaximum: limit.optional(),
     rampStartDate: isoDate.nullable().optional(),
-    autoSendFirstMessage: z.boolean().optional()
+    autoSendFirstMessage: z.boolean().optional(),
+    autoSendFollowUps: z.boolean().optional()
   })
   .strict();
 
@@ -32,7 +33,8 @@ export const CampaignScheduleUpdateSchema = z
     rampStartLimit: limit.optional(),
     rampDailyIncrement: limit.optional(),
     rampMaximum: limit.optional(),
-    autoSendFirstMessage: z.boolean().optional()
+    autoSendFirstMessage: z.boolean().optional(),
+    autoSendFollowUps: z.boolean().optional()
   })
   .strict();
 

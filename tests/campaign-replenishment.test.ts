@@ -332,7 +332,7 @@ describe('automatic campaign replenishment (RUNNING campaign keeps itself suppli
     h.provider.historyCalls = [];
     await h.ctx.scheduler.runCycle();
     expect(h.provider.historyCalls).toEqual([]);
-    expect(summary()).toMatch(/backing off|Send to #/);
+    expect(summary()).toMatch(/backing off|Send #/);
     await h.ctx.scheduler.runCycle();
     expect(h.provider.historyCalls).toEqual([]);
     expect(summary()).toMatch(/backing off/);

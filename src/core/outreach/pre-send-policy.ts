@@ -89,6 +89,8 @@ export const BLOCK_MESSAGE: Record<SendBlockReason, string> = {
   COMPOSER_NOT_EMPTY: 'The LinkedIn composer already contains different text; it was left untouched and nothing was sent.',
   CONVERSATION_HISTORY_UNCLEAR: 'The conversation history did not settle to a stable result in time; it will not be treated as empty. Try again shortly.',
   CONVERSATION_MISMATCH: 'The open LinkedIn thread does not contain the previous message this follow-up continues.',
+  INBOUND_SINCE_DRAFT: 'The contact has sent a newer message since this follow-up was drafted; it needs a reply, not an automated follow-up.',
+  CONVERSATION_ADVANCED: 'A newer outbound message is already the last message in the thread; this follow-up no longer fits and was not sent.',
   DO_NOT_CONTACT: 'The contact is marked do-not-contact / opted out. Never message.',
   REQUIRES_REVIEW: 'The conversation history is unclear and must be reviewed by an operator first.',
   UNANSWERED_INBOUND: 'The contact has an unanswered message; a cold send is not appropriate.',

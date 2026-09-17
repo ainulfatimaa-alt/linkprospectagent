@@ -22,6 +22,8 @@ export interface MemberStateInput {
   unansweredInbound: boolean;
   /** Status of the live follow-up candidate, if any. */
   followUpCandidateStatus: string | null;
+  /** The campaign auto-sends no-reply follow-ups (requireApprovalAfterFirstMessage = false): a DRAFTED follow-up is QUEUED, not waiting for approval. */
+  followUpAutoSend: boolean;
   conversationStatus: 'open' | 'awaiting_reply' | 'awaiting_approval' | 'paused' | 'closed' | null;
 }
 
@@ -58,7 +60,9 @@ export function deriveMemberState(i: MemberStateInput): MemberStateResult {
   if (i.unansweredInbound || conn?.conversationState === 'INBOUND_REPLY' || conn?.conversationState === 'ACTIVE_CONVERSATION') {
     return { state: 'WAITING_FOR_APPROVAL', reason: 'The contact replied; respond manually.' };
   }
-  if (i.followUpCandidateStatus === 'DRAFTED') return { state: 'WAITING_FOR_APPROVAL', reason: 'A follow-up draft is waiting for approval.' };
+  if (i.followUpCandidateStatus === 'DRAFTED') {
+    return i.followUpAutoSend ? { state: 'QUEUED', reason: 'Follow-up draft ready; waiting for its paced turn.' } : { state: 'WAITING_FOR_APPROVAL', reason: 'A follow-up draft is waiting for approval.' };
+  }
   if (i.followUpCandidateStatus === 'REQUIRES_REVIEW') return { state: 'NEEDS_REVIEW', reason: 'The follow-up candidate needs review.' };
   return { state: 'WAITING_FOR_REPLY', reason: 'First message sent; waiting for a reply.' };
 }

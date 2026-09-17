@@ -95,6 +95,10 @@ export const OUTREACH_ACTIONS = {
   FOLLOWUP_DRAFT_REJECTED: 'FOLLOWUP_DRAFT_REJECTED',
   FOLLOWUP_SKIPPED: 'FOLLOWUP_SKIPPED',
   FOLLOWUP_BLOCKED: 'FOLLOWUP_BLOCKED',
+  /** A drafted follow-up was withdrawn at send time because the live thread had moved on (reply or newer outbound). */
+  FOLLOWUP_SUPERSEDED: 'FOLLOWUP_SUPERSEDED',
+  /** The scheduler created a follow-up candidate for an app-sent conversation whose follow-up timing came due. */
+  FOLLOWUP_CANDIDATES_ENSURED: 'FOLLOWUP_CANDIDATES_ENSURED',
   FOLLOWUP_SEND_STARTED: 'FOLLOWUP_SEND_STARTED',
   FOLLOWUP_SENT: 'FOLLOWUP_SENT',
   FOLLOWUP_FAILED: 'FOLLOWUP_FAILED',

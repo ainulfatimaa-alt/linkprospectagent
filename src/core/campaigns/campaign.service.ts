@@ -171,6 +171,8 @@ export class CampaignService {
       replies: this.replyCount(c.id),
       pendingApprovals: counts.WAITING_FOR_APPROVAL,
       queued: counts.QUEUED,
+      ...this.queueSplit(c.id),
+      autoSendFollowUps: !c.requireApprovalAfterFirstMessage,
       optedOut: counts.OPTED_OUT,
       needsReview: counts.NEEDS_REVIEW,
       lastSentAt: ramp.lastMessageSentAt,
@@ -222,8 +224,8 @@ export class CampaignService {
       rampMaximum: input.rampMaximum ?? LINKEDIN_HARD_DAILY_CEILING,
       rampStartDate: input.rampStartDate ?? null,
       autoSendFirstMessage: input.autoSendFirstMessage ?? false,
-      // Locked ON in v1: message 2+ is always an explicit operator send.
-      requireApprovalAfterFirstMessage: true
+      // Message 2+ approval stays ON unless the operator explicitly turns on "Auto-send no-reply follow-ups".
+      requireApprovalAfterFirstMessage: !(input.autoSendFollowUps ?? false)
     };
     const problems = this.validateSchedule(draft);
     if (problems.length > 0) throw new ValidationError('The campaign settings are not valid.', problems);
@@ -232,7 +234,7 @@ export class CampaignService {
     this.deps.activity.info('campaign', CAMPAIGN_ACTIONS.CAMPAIGN_CREATED, `Campaign "${created.name}" created with ${added} prospect(s). It will not send anything until it is started.`, {
       entityType: 'campaign',
       entityId: String(created.id),
-      metadata: { campaignId: created.id, audience: added, autoSendFirstMessage: created.autoSendFirstMessage }
+      metadata: { campaignId: created.id, audience: added, autoSendFirstMessage: created.autoSendFirstMessage, autoSendFollowUps: !created.requireApprovalAfterFirstMessage }
     });
     return this.deps.campaigns.get(created.id) as CampaignRecord;
   }
@@ -253,14 +255,17 @@ export class CampaignService {
       rampMaximum: update.rampMaximum ?? c.rampMaximum,
       rampStartDate: c.rampStartDate,
       autoSendFirstMessage: update.autoSendFirstMessage ?? c.autoSendFirstMessage,
-      requireApprovalAfterFirstMessage: true
+      requireApprovalAfterFirstMessage: update.autoSendFollowUps === undefined ? c.requireApprovalAfterFirstMessage : !update.autoSendFollowUps
     };
     const problems = this.validateSchedule(merged);
     if (problems.length > 0) throw new ValidationError('The schedule is not valid.', problems);
-    const changed = Object.entries(update).filter(([k, v]) => v !== undefined && (c as unknown as Record<string, unknown>)[k] !== v);
+    const { autoSendFollowUps, ...rest } = update;
+    const changed = Object.entries(rest).filter(([k, v]) => v !== undefined && (c as unknown as Record<string, unknown>)[k] !== v);
+    if (autoSendFollowUps !== undefined && merged.requireApprovalAfterFirstMessage !== c.requireApprovalAfterFirstMessage) changed.push(['requireApprovalAfterFirstMessage', merged.requireApprovalAfterFirstMessage]);
     if (changed.length === 0) return c;
     const updated = this.deps.campaigns.update(id, Object.fromEntries(changed));
-    this.deps.activity.info('campaign', CAMPAIGN_ACTIONS.CAMPAIGN_UPDATED, `Campaign "${updated.name}" ${c.status === 'RUNNING' ? 'schedule changed while running; the change affects future sends only' : 'settings changed'}: ${changed.map(([k, v]) => `${k}=${String(v)}`).join(', ')}.`, {
+    const describe = ([k, v]: [string, unknown]): string => (k === 'requireApprovalAfterFirstMessage' ? `Auto-send no-reply follow-ups: ${v ? 'OFF (follow-up drafts require approval before sending)' : 'ON (eligible follow-ups to contacts who have not replied are sent automatically; replies still require handling)'}` : `${k}=${String(v)}`);
+    this.deps.activity.info('campaign', CAMPAIGN_ACTIONS.CAMPAIGN_UPDATED, `Campaign "${updated.name}" ${c.status === 'RUNNING' ? 'schedule changed while running; the change affects future sends only' : 'settings changed'}: ${changed.map(describe).join(', ')}.`, {
       entityType: 'campaign',
       entityId: String(id),
       metadata: { campaignId: id, status: c.status, changed: Object.fromEntries(changed) }
@@ -410,6 +415,15 @@ export class CampaignService {
     return this.deps.campaigns.stateCounts(id);
   }
 
+  /** Every member's prospect record (scheduler sweeps). */
+  memberProspects(id: number): ProspectRecord[] {
+    return this.deps.campaigns.memberProspects(id);
+  }
+
+  isMember(id: number, prospectId: number): boolean {
+    return this.deps.campaigns.member(id, prospectId) !== null;
+  }
+
   // ---- member states -----------------------------------------------------------
 
   /** Recompute every member's campaign state from the underlying records. Cheap enough to run per scheduler cycle. */
@@ -429,13 +443,42 @@ export class CampaignService {
         hasUncertainOutbound: this.deps.messages.hasUncertainFirstMessage(p.id) || this.deps.followUps.hasUncertain(p.id),
         unansweredInbound,
         followUpCandidateStatus: this.deps.followUps.liveForProspect(p.id)?.status ?? null,
+        followUpAutoSend: !this.get(id).requireApprovalAfterFirstMessage,
         conversationStatus: (conversation?.status as 'open' | 'awaiting_reply' | 'awaiting_approval' | 'paused' | 'closed' | undefined) ?? null
       });
       this.deps.campaigns.setMemberState(id, p.id, result.state, result.reason);
     }
   }
 
+  /**
+   * Effective Message 2+ approval for a prospect: its live campaign's flag when
+   * it belongs to one (RUNNING / PAUSED / SAFETY_STOPPED), else null so the
+   * caller falls back to the global setting.
+   */
+  approvalRequiredFor(prospectId: number): boolean | null {
+    const c = this.liveCampaignForProspect(prospectId);
+    return c ? c.requireApprovalAfterFirstMessage : null;
+  }
+
   // ---- helpers -----------------------------------------------------------------
+
+  /** Truthful queue counts: first-message drafts vs. follow-up drafts vs. follow-ups awaiting approval. */
+  private queueSplit(campaignId: number): { queuedFirstMessages: number; queuedFollowUps: number; followUpsAwaitingApproval: number } {
+    let queuedFirstMessages = 0;
+    let queuedFollowUps = 0;
+    let followUpsAwaitingApproval = 0;
+    for (const m of this.deps.campaigns.members(campaignId)) {
+      const p = this.deps.prospects.get(m.prospectId);
+      if (!p) continue;
+      if (m.state === 'QUEUED') {
+        if (p.conversationStage === 0) queuedFirstMessages++;
+        else queuedFollowUps++;
+      } else if (m.state === 'WAITING_FOR_APPROVAL' && p.conversationStage > 0 && this.deps.followUps.liveForProspect(p.id)?.status === 'DRAFTED') {
+        followUpsAwaitingApproval++;
+      }
+    }
+    return { queuedFirstMessages, queuedFollowUps, followUpsAwaitingApproval };
+  }
 
   private replyCount(campaignId: number): number {
     let n = 0;

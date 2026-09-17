@@ -38,6 +38,8 @@ export interface OutreachSchedulerDeps {
 
 /** Drafts per cycle are capped so a big CSV import never floods Groq. */
 const MAX_DRAFTS_PER_CYCLE = 2;
+/** Follow-up drafts per cycle (only for campaigns that auto-send follow-ups); bounded like first messages. */
+const MAX_FOLLOWUP_DRAFTS_PER_CYCLE = 2;
 /** After this many consecutive FAILED sends the scheduler halts auto-sending until the operator clears it. */
 const MAX_CONSECUTIVE_FAILURES = 2;
 
@@ -53,8 +55,13 @@ const MAX_CONSECUTIVE_FAILURES = 2;
  * over the remaining active window). The daily cap it respects is the
  * GLOBAL outbound count (first messages + follow-ups + replies).
  *
- * Phase 3.5: it also refreshes follow-up candidate eligibility, but it
- * never sends a follow-up - those are operator actions only.
+ * Follow-ups: every cycle it makes sure app-sent conversations that fell
+ * silent get a follow-up candidate once the timing allows, re-evaluates
+ * timing, and - ONLY for a campaign with "Auto-send no-reply follow-ups" on
+ * (requireApprovalAfterFirstMessage = false) - drafts a bounded number of due
+ * candidates and may send one through the same guarded path as a first
+ * message (which re-reads the live thread and withdraws a stale draft). With
+ * approval on, follow-ups remain operator actions only.
  *
  * After the outbound step of each cycle it gives CampaignReplenishmentService
  * one slot for a bounded read-only LinkedIn operation (classify / discover /
@@ -185,10 +192,16 @@ export class OutreachSchedulerService implements SchedulerService {
 
       this.deps.campaigns.refreshMemberStates(campaign.id);
       const drafted = await this.draftMissing(campaign.id, s.autoDraftFirstMessages);
+      // Follow-ups: candidates for app-sent conversations whose timing came due (DB only), timing refresh, bounded drafting.
+      const ensured = this.deps.followUps.ensureDueCandidates(this.deps.campaigns.memberProspects(campaign.id));
+      if (ensured > 0) {
+        this.deps.activity.info('scheduler', OUTREACH_ACTIONS.FOLLOWUP_CANDIDATES_ENSURED, `${ensured} follow-up candidate(s) created for campaign "${campaign.name}" members whose first message has had no reply for the minimum follow-up interval.`, { metadata: { campaignId: campaign.id, ensured } });
+      }
       this.deps.followUps.refreshEligibility();
-      if (drafted > 0) this.deps.campaigns.refreshMemberStates(campaign.id);
+      const followUpsDrafted = await this.draftFollowUps(campaign, s.autoDraftFirstMessages);
+      if (drafted + followUpsDrafted + ensured > 0) this.deps.campaigns.refreshMemberStates(campaign.id);
 
-      const outbound = await this.outboundStep(campaign, session, drafted);
+      const outbound = await this.outboundStep(campaign, session, drafted + followUpsDrafted);
       if (!outbound.replenishAllowed) return this.summarise(outbound.summary);
       // Replenishment gets the cycle's single browser slot only when no send used it. It is read-only and bounded.
       const replenishment = await this.deps.replenishment.step(campaign, { hasSendable: outbound.hasSendable, sendDueAt: outbound.sendDueAt, withinActiveHours: outbound.withinActiveHours });
@@ -216,19 +229,24 @@ export class OutreachSchedulerService implements SchedulerService {
     }
     const ramp = this.deps.dailyCounter.getStatus(this.now());
     if (!ramp.withinActiveHours) return no(`${drafted} drafted. Outside active hours.`);
-    const hasSendable = this.deps.campaigns.listSendable(campaign.id, 1).length > 0;
+    const isMember = (prospectId: number): boolean => this.deps.campaigns.isMember(campaign.id, prospectId);
+    const followUpsAuto = !campaign.requireApprovalAfterFirstMessage;
+    const firstMessageCandidate = campaign.autoSendFirstMessage ? this.deps.campaigns.listSendable(campaign.id, 1)[0] ?? null : null;
+    const followUpCandidate = followUpsAuto ? this.deps.followUps.listSendableForScheduler(isMember, 1)[0] ?? null : null;
+    const hasSendable = firstMessageCandidate !== null || followUpCandidate !== null;
     const sendDueAt = ramp.nextEligibleSendAt;
-    if (!campaign.autoSendFirstMessage) return yes(`${drafted} drafted. Campaign "${campaign.name}" has auto-send off: drafts wait for manual Send Now.`);
+    if (!campaign.autoSendFirstMessage && !followUpsAuto) return yes(`${drafted} drafted. Campaign "${campaign.name}" has auto-send off: drafts wait for manual Send Now.`);
     if (ramp.remainingMessagesToday <= 0) return yes(`${drafted} drafted. Daily limit reached (${ramp.messagesSentToday}/${ramp.dailyMessageLimit}).`);
     if (sendDueAt && Date.parse(sendDueAt) > this.now().getTime()) {
       return yes(`${drafted} drafted. Pacing: next send eligible at ${sendDueAt}.`, { hasSendable, sendDueAt });
     }
     if (this.deps.sending.sendInProgress) return no('A send is already in progress.');
 
-    const [candidate] = this.deps.campaigns.listSendable(campaign.id, 1);
-    if (!candidate) return yes(`${drafted} drafted. No sendable drafts in campaign "${campaign.name}".`);
-
-    const result = await this.deps.sending.sendFirstMessage(candidate.id, 'scheduler');
+    // ONE send per cycle: a first message to a never-contacted member first, else one due follow-up (auto-send campaigns only).
+    if (!firstMessageCandidate && !followUpCandidate) return yes(`${drafted} drafted. No sendable drafts in campaign "${campaign.name}".`);
+    const what = firstMessageCandidate ? `#${firstMessageCandidate.id}` : `follow-up #${followUpCandidate!.id} to #${followUpCandidate!.prospectId}`;
+    const result = firstMessageCandidate ? await this.deps.sending.sendFirstMessage(firstMessageCandidate.id, 'scheduler') : await this.deps.sending.sendFollowUp(followUpCandidate!.id, 'scheduler');
+    const candidate = { id: firstMessageCandidate?.id ?? followUpCandidate!.prospectId };
     this.lastSendOutcome = result.outcome;
     this.lastSendAt = result.at;
     switch (result.outcome) {
@@ -255,7 +273,29 @@ export class OutreachSchedulerService implements SchedulerService {
         break;
     }
     // The browser slot was used by the send attempt: no background read in the same cycle.
-    return no(`${drafted} drafted. Send to #${candidate.id}: ${result.outcome} (${result.code}).`);
+    return no(`${drafted} drafted. Send ${what}: ${result.outcome} (${result.code}).`);
+  }
+
+  /**
+   * Bounded follow-up drafting, only for a campaign that auto-sends follow-ups
+   * (with approval on, drafting stays an operator action so the approval queue
+   * is never filled behind their back). Deterministic rejection parks the
+   * candidate (inside FollowUpService.draft); a Groq outage ends the step.
+   */
+  private async draftFollowUps(campaign: CampaignRecord, enabled: boolean): Promise<number> {
+    if (!enabled || campaign.requireApprovalAfterFirstMessage || !this.deps.groq.isConfigured()) return 0;
+    let drafted = 0;
+    for (const candidate of this.deps.followUps.listDueForDrafting((prospectId) => this.deps.campaigns.isMember(campaign.id, prospectId), MAX_FOLLOWUP_DRAFTS_PER_CYCLE)) {
+      try {
+        await this.deps.followUps.draft(candidate.id, { trigger: 'scheduler' });
+        drafted++;
+        this.draftsThisSession++;
+      } catch (err) {
+        if (err instanceof AppError && (err.code === 'CONFIGURATION_ERROR' || err.code === 'GROQ_ERROR')) break;
+        // DRAFT_REJECTED (already parked), REQUIRES_REVIEW, DO_NOT_CONTACT: move on.
+      }
+    }
+    return drafted;
   }
 
   private async draftMissing(campaignId: number, enabled: boolean): Promise<number> {

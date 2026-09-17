@@ -67,7 +67,8 @@ export function CampaignDetail(): JSX.Element {
       rampStartLimit: campaign.rampStartLimit,
       rampDailyIncrement: campaign.rampDailyIncrement,
       rampMaximum: campaign.rampMaximum,
-      autoSendFirstMessage: campaign.autoSendFirstMessage
+      autoSendFirstMessage: campaign.autoSendFirstMessage,
+      autoSendFollowUps: !campaign.requireApprovalAfterFirstMessage
     });
     setAction('schedule');
   };
@@ -191,7 +192,9 @@ export function CampaignDetail(): JSX.Element {
         <StatCard label="Sent today" value={`${metrics.sentToday} / ${metrics.dailyLimit}`} hint={`${metrics.remainingToday} remaining · ramp day ${metrics.currentRampDay}`} />
         <StatCard label="First messages today" value={metrics.firstMessagesSentToday} hint={`${metrics.followUpsSentToday} follow-ups today`} />
         <StatCard label="Replies" value={metrics.replies} hint={`${metrics.pendingApprovals} waiting for you`} />
-        <StatCard label="Queued" value={metrics.queued} hint={`${metrics.states.ELIGIBLE} eligible, not drafted yet`} />
+        <StatCard label="Queued" value={metrics.queued} hint={`${metrics.queuedFirstMessages} first message${metrics.queuedFirstMessages === 1 ? '' : 's'} · ${metrics.queuedFollowUps} follow-up${metrics.queuedFollowUps === 1 ? '' : 's'} · ${metrics.states.ELIGIBLE} eligible, not drafted yet`} />
+        <StatCard label="Waiting for approval" value={metrics.states.WAITING_FOR_APPROVAL} hint={`${metrics.followUpsAwaitingApproval} follow-up draft${metrics.followUpsAwaitingApproval === 1 ? '' : 's'} · ${metrics.states.WAITING_FOR_APPROVAL - metrics.followUpsAwaitingApproval} replies to handle`} />
+        <StatCard label="Waiting for reply" value={metrics.states.WAITING_FOR_REPLY} hint={metrics.autoSendFollowUps ? 'Auto-send no-reply follow-ups: ON' : 'Auto-send no-reply follow-ups: OFF'} />
         <StatCard label="Opted out" value={metrics.optedOut} hint="Never contacted again" />
         <StatCard label="Needs review" value={metrics.needsReview} />
         <StatCard label="Last sent" value={fmtTime(metrics.lastSentAt)} />
@@ -258,6 +261,7 @@ export function CampaignDetail(): JSX.Element {
         <p>
           LinkedIn is checked first. If it is connected and healthy, <strong>{campaign.name}</strong> begins at Day 1 of its ramp ({campaign.rampEnabled ? campaign.rampStartLimit : campaign.rampMaximum} per day) and sends gradually within {campaign.activeHoursStart}–{campaign.activeHoursEnd} {campaign.businessTimezone}.
           {campaign.autoSendFirstMessage ? ' First messages are sent automatically.' : ' Auto-send is off: drafts wait for you to press Send Now.'}
+          {campaign.requireApprovalAfterFirstMessage ? ' Follow-up drafts require your approval.' : ' Eligible no-reply follow-ups are sent automatically.'}
         </p>
       </ConfirmDialog>
       <ConfirmDialog open={action === 'pause'} title="Pause campaign?" confirmLabel="Pause" busy={busy} onConfirm={() => void run()} onCancel={() => setAction(null)}>
@@ -300,6 +304,15 @@ export function CampaignDetail(): JSX.Element {
               </Field>
               <Field label="Sending" span2>
                 <Toggle id="s-auto" label="Send first messages automatically" checked={schedule.autoSendFirstMessage} onChange={(v) => setSchedule({ ...schedule, autoSendFirstMessage: v })} />
+              </Field>
+              <Field label="Auto-send no-reply follow-ups" span2>
+                <Toggle
+                  id="s-auto-followups"
+                  label={schedule.autoSendFollowUps ? 'ON' : 'OFF'}
+                  checked={schedule.autoSendFollowUps}
+                  onChange={(v) => setSchedule({ ...schedule, autoSendFollowUps: v })}
+                  help={schedule.autoSendFollowUps ? 'Automatically sends eligible follow-ups to contacts who have not replied. Replies still require handling. Only contacts you messaged who never answered are followed up, at most 2 times, 72 h apart, after a live re-check of the conversation.' : 'Follow-up drafts require approval before sending.'}
+                />
               </Field>
             </div>
             {scheduleProblems.length > 0 && <Alert kind="warning" message={scheduleProblems.join(' ')} />}

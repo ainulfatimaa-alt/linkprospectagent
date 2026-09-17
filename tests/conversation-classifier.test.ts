@@ -204,9 +204,14 @@ describe('follow-up policy', () => {
     ['duplicate stage candidate', { duplicateStageCandidate: true }, 'SKIPPED', 'FOLLOWUP_NOT_ELIGIBLE'],
     ['unknown last outbound time', { lastOutboundAt: null }, 'REQUIRES_REVIEW', 'FOLLOWUP_NOT_ELIGIBLE'],
     ['too soon', { lastOutboundAt: ago(10) }, 'NOT_YET_ELIGIBLE', 'FOLLOWUP_TOO_SOON'],
-    ['scheduler never auto-sends (approval required)', { trigger: 'scheduler' }, 'CANDIDATE', 'FOLLOWUP_NOT_ELIGIBLE'],
-    ['scheduler never auto-sends (even without approval requirement)', { trigger: 'scheduler', followUpRequireApproval: false }, 'CANDIDATE', 'FOLLOWUP_NOT_ELIGIBLE']
+    ['scheduler never auto-sends while approval is required', { trigger: 'scheduler' }, 'CANDIDATE', 'FOLLOWUP_NOT_ELIGIBLE']
   ];
+  it('allows: the scheduler may send when approval is not required for the prospect (auto-send no-reply follow-ups)', () => {
+    const d = run({ trigger: 'scheduler', followUpRequireApproval: false });
+    expect(d.eligible).toBe(true);
+    expect(d.status).toBe('CANDIDATE');
+    expect(d.message).toMatch(/automatic follow-up/);
+  });
   for (const [label, o, status, reason] of blocks) {
     it(`blocks: ${label}`, () => {
       const d = run(o);

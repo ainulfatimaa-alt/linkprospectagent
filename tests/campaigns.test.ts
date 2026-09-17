@@ -128,7 +128,7 @@ describe('campaign creation and audience', () => {
 });
 
 describe('deriveMemberState (pure)', () => {
-  const base = { prospect: { status: 'new' as const, conversationStage: 0, doNotContact: false, requiresReview: false }, connection: null, firstMessageStatus: null, hasOutboundInSendPath: false, hasUncertainOutbound: false, unansweredInbound: false, followUpCandidateStatus: null, conversationStatus: null };
+  const base = { prospect: { status: 'new' as const, conversationStage: 0, doNotContact: false, requiresReview: false }, connection: null, firstMessageStatus: null, hasOutboundInSendPath: false, hasUncertainOutbound: false, unansweredInbound: false, followUpCandidateStatus: null, followUpAutoSend: false, conversationStatus: null };
   it('covers every branch', () => {
     expect(deriveMemberState(base).state).toBe('ELIGIBLE');
     expect(deriveMemberState({ ...base, firstMessageStatus: 'draft' }).state).toBe('QUEUED');

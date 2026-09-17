@@ -161,7 +161,8 @@ export class AppContext {
       settings: this.settings,
       groq: this.groq,
       activity: this.activity,
-      now
+      now,
+      approvalRequiredFor: (prospectId) => campaignsRef?.approvalRequiredFor(prospectId) ?? null
     });
     this.sendLock = new SendLock();
     this.campaignRepo = new CampaignRepository(db);
@@ -181,6 +182,7 @@ export class AppContext {
     });
     campaignsRef = this.campaigns;
     let schedulerRef: OutreachSchedulerService | null = null;
+    let connectionSyncRef: ConnectionSyncService | null = null;
     this.sending = new OutboundSendService({
       provider: this.linkedinProvider,
       session: this.linkedinSession,
@@ -197,6 +199,8 @@ export class AppContext {
       now,
       isSchedulerHalted: () => schedulerRef?.isHalted() ?? false,
       campaignForProspect: (prospectId) => this.campaigns.liveCampaignForProspect(prospectId),
+      approvalRequiredFor: (prospectId) => this.campaigns.approvalRequiredFor(prospectId),
+      reclassifyFromThread: (prospectId, messages, threadUrl) => void connectionSyncRef?.classifyObservedThread(prospectId, messages, threadUrl),
       assignMessageToCampaign: (messageId, campaignId) => this.campaignRepo.assignMessage(messageId, campaignId)
     });
     this.connectionSync = new ConnectionSyncService({
@@ -216,6 +220,7 @@ export class AppContext {
       clearTimeoutFn: opts.timers?.clearTimeoutFn,
       waitFn: opts.timers?.waitFn
     });
+    connectionSyncRef = this.connectionSync;
     this.replenishment = new CampaignReplenishmentService({
       campaigns: this.campaigns,
       connectionSync: this.connectionSync,

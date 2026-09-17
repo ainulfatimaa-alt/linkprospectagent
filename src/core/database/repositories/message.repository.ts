@@ -382,6 +382,11 @@ export class MessageRepository {
     return result.changes === 1;
   }
 
+  /** A draft that must never be sent (the conversation moved on after it was generated). Only a draft/failed row can be superseded. */
+  markSuperseded(id: number): void {
+    this.db.prepare(`UPDATE linkedin_messages SET send_status = 'superseded', ${TOUCH} WHERE id = @id AND send_status IN ('draft','failed')`).run({ id });
+  }
+
   markFailed(id: number, code: string, summary: string): void {
     this.db
       .prepare(`UPDATE linkedin_messages SET send_status = 'failed', error_code = @code, error_summary = @summary, ${TOUCH} WHERE id = @id`)

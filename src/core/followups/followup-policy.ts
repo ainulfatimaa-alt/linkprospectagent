@@ -67,10 +67,12 @@ export function evaluateFollowUp(i: FollowUpPolicyInput): FollowUpPolicyDecision
     return no('NOT_YET_ELIGIBLE', 'FOLLOWUP_TOO_SOON', `Only ${Math.floor((i.now.getTime() - lastOut) / 3_600_000)} h since the last outbound; eligible in ${hours} h.`, eligibleAt.toISOString());
   }
 
-  // Phase 3.5: follow-ups are never auto-sent. The scheduler is refused even when approval is not required.
-  if (i.trigger === 'scheduler') {
-    return no('CANDIDATE', 'FOLLOWUP_NOT_ELIGIBLE', i.followUpRequireApproval ? 'Follow-ups require operator approval; the scheduler does not send them.' : 'Automatic follow-up sending is not enabled in this phase; send manually after review.', eligibleAt.toISOString());
+  // Approval mode: with approval required (the default), the scheduler may draft but never send - only the
+  // operator's Send does. With "Auto-send no-reply follow-ups" on for the prospect's campaign, the scheduler
+  // may send an OUTBOUND_NO_REPLY follow-up; every guard above (reply, opt-out, review, timing, max) still applies.
+  if (i.trigger === 'scheduler' && i.followUpRequireApproval) {
+    return no('CANDIDATE', 'FOLLOWUP_NOT_ELIGIBLE', 'Follow-ups require operator approval; the scheduler does not send them.', eligibleAt.toISOString());
   }
 
-  return { eligible: true, status: 'CANDIDATE', reason: null, message: 'Eligible for a follow-up (operator action required to send).', eligibleAt: eligibleAt.toISOString() };
+  return { eligible: true, status: 'CANDIDATE', reason: null, message: i.followUpRequireApproval ? 'Eligible for a follow-up (operator action required to send).' : 'Eligible for an automatic follow-up.', eligibleAt: eligibleAt.toISOString() };
 }

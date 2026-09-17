@@ -75,7 +75,7 @@ export type LinkedInSendResult =
   | ({ outcome: 'CONFIRMED'; code: 'CONFIRMED'; accountState: LinkedInAccountState; threadUrl: string | null; submittedAt: string; confirmedAt: string; message: string } & SendResultTrace)
   | ({ outcome: 'FAILED'; code: SendFailureCode; accountState: LinkedInAccountState; message: string } & SendResultTrace)
   | ({ outcome: 'UNCERTAIN'; code: SendUncertainCode; accountState: LinkedInAccountState; submittedAt: string; message: string } & SendResultTrace)
-  | ({ outcome: 'BLOCKED'; code: SendBlockReason; accountState: LinkedInAccountState; message: string } & SendResultTrace);
+  | ({ outcome: 'BLOCKED'; code: SendBlockReason; accountState: LinkedInAccountState; message: string; /** FOLLOW_UP blocks decided from the settled live thread carry it, so the caller can re-classify without another browser read. */ observedThread?: LinkedInThreadMessage[]; threadUrl?: string | null } & SendResultTrace);
 
 /** One existing 1st-degree connection as listed by LinkedIn. */
 export interface LinkedInConnectionRecord {

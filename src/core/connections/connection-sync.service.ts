@@ -657,6 +657,19 @@ export class ConnectionSyncService {
     return classification;
   }
 
+  /**
+   * Re-classify a prospect's connection from a settled thread the send path
+   * just observed (a follow-up withdrawn because the contact replied or the
+   * operator sent something newer). Same routing as every classification:
+   * imported history rows, stage, review/status gates, follow-up candidates,
+   * campaign state on the next refresh. No browser access here.
+   */
+  classifyObservedThread(prospectId: number, messages: LinkedInThreadMessage[], threadUrl: string | null): Classification | null {
+    const connection = this.deps.connections.getByProspect(prospectId);
+    if (!connection) return null;
+    return this.persistClassification(connection, messages, false, null, threadUrl, { pollsUsed: 1 });
+  }
+
   /** Test seam: classify a thread for a connection without touching the browser. */
   classifyAndPersist(connectionId: number, messages: LinkedInThreadMessage[], unavailable = false): Classification {
     const c = this.deps.connections.get(connectionId);

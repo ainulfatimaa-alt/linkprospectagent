@@ -74,6 +74,13 @@ export interface CampaignMetrics {
   replies: number;
   pendingApprovals: number;
   queued: number;
+  /** QUEUED members split: first-message drafts (stage 0) vs. follow-up drafts (stage >= 1, auto-send campaigns only). */
+  queuedFirstMessages: number;
+  queuedFollowUps: number;
+  /** Members whose follow-up draft waits for operator approval (approval-mode campaigns). */
+  followUpsAwaitingApproval: number;
+  /** requireApprovalAfterFirstMessage === false. */
+  autoSendFollowUps: boolean;
   optedOut: number;
   needsReview: number;
   lastSentAt: string | null;
@@ -122,6 +129,8 @@ export interface CampaignCreateInput {
   rampMaximum?: number;
   rampStartDate?: string | null;
   autoSendFirstMessage?: boolean;
+  /** "Auto-send no-reply follow-ups": stored as requireApprovalAfterFirstMessage = !autoSendFollowUps. Default false (approval required). */
+  autoSendFollowUps?: boolean;
 }
 
 export interface CampaignScheduleUpdate {
@@ -133,6 +142,8 @@ export interface CampaignScheduleUpdate {
   rampDailyIncrement?: number;
   rampMaximum?: number;
   autoSendFirstMessage?: boolean;
+  /** "Auto-send no-reply follow-ups" (explicit operator decision, audit logged). */
+  autoSendFollowUps?: boolean;
   name?: string;
 }
 

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AppContext } from '../../src/core/app-context';
 import { PhaseNotAvailableError } from '../../src/core/errors';
+import { checkFollowUpThread } from '../../src/core/linkedin/followup-thread-check';
 import type {
   LinkedInConnectionsCursor,
   LinkedInConnectionsPage,
@@ -93,9 +94,8 @@ export class FakeLinkedInProvider implements LinkedInProvider {
       if (!settled) return { outcome: 'BLOCKED', code: 'CONVERSATION_HISTORY_UNCLEAR', accountState: this.state, message: 'fake unsettled history' };
       if (options.mode === 'FIRST_MESSAGE' && thread.length > 0) return this.blocked('EXISTING_CONVERSATION');
       if (options.mode === 'FOLLOW_UP') {
-        if (thread.length === 0) return { outcome: 'BLOCKED', code: 'NO_EXISTING_CONVERSATION', accountState: this.state, message: 'fake empty thread' };
-        const expected = options.expectedLastOutboundText?.trim();
-        if (expected && !thread.some((m) => m.text.trim() === expected)) return { outcome: 'BLOCKED', code: 'CONVERSATION_MISMATCH', accountState: this.state, message: 'fake mismatch' };
+        const check = checkFollowUpThread(thread, options.expectedLastOutboundText);
+        if (!check.ok) return { outcome: 'BLOCKED', code: check.code, accountState: this.state, message: `fake ${check.code}`, observedThread: thread, threadUrl: `https://www.linkedin.com/messaging/thread/${slug}/` };
       }
     }
     return this.sendScript({ target, body, fingerprint, options });

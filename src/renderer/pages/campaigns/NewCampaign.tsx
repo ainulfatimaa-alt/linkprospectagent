@@ -26,6 +26,7 @@ interface WizardForm {
   rampDailyIncrement: number;
   rampMaximum: number;
   autoSendFirstMessage: boolean;
+  autoSendFollowUps: boolean;
 }
 
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -53,7 +54,8 @@ export function NewCampaign(): JSX.Element {
     rampStartLimit: 50,
     rampDailyIncrement: 10,
     rampMaximum: LINKEDIN_HARD_DAILY_CEILING,
-    autoSendFirstMessage: false
+    autoSendFirstMessage: false,
+    autoSendFollowUps: false
   });
   const [audience, setAudience] = useState<CampaignAudiencePreview | null>(null);
   const [audienceError, setAudienceError] = useState<string | null>(null);
@@ -101,7 +103,8 @@ export function NewCampaign(): JSX.Element {
           rampStartLimit: form.rampStartLimit,
           rampDailyIncrement: form.rampDailyIncrement,
           rampMaximum: form.rampMaximum,
-          autoSendFirstMessage: form.autoSendFirstMessage
+          autoSendFirstMessage: form.autoSendFirstMessage,
+          autoSendFollowUps: form.autoSendFollowUps
         })
       );
       navigate(`/campaigns/${created.id}`);
@@ -215,8 +218,8 @@ export function NewCampaign(): JSX.Element {
             <Field label="Sending" span2>
               <Toggle id="autosend" label="Send first messages automatically while the campaign is running" checked={form.autoSendFirstMessage} onChange={(v) => set('autoSendFirstMessage', v)} help="Off: drafts wait for you to press Send Now. On: the campaign sends them gradually within the active hours, one at a time, never above the daily allowance." />
             </Field>
-            <Field label="After the first message" span2>
-              <Toggle id="approval" label="Every later message needs your approval" checked disabled onChange={() => undefined} help="Locked on. Replies and follow-ups are always reviewed by you before they are sent." />
+            <Field label="Auto-send no-reply follow-ups" span2>
+              <Toggle id="autofollowups" label={form.autoSendFollowUps ? 'ON' : 'OFF'} checked={form.autoSendFollowUps} onChange={(v) => set('autoSendFollowUps', v)} help={form.autoSendFollowUps ? 'Automatically sends eligible follow-ups to contacts who have not replied. Replies still require handling.' : 'Follow-up drafts require approval before sending. Replies are always handled by you.'} />
             </Field>
           </div>
         </Panel>
@@ -245,8 +248,8 @@ export function NewCampaign(): JSX.Element {
             <dd>{form.rampEnabled ? `Day 1: ${form.rampStartLimit}, +${form.rampDailyIncrement}/day, up to ${form.rampMaximum}` : `Ramp off · up to ${form.rampMaximum} per day`}</dd>
             <dt>Auto-send first messages</dt>
             <dd>{form.autoSendFirstMessage ? 'On - gradual, within active hours' : 'Off - drafts wait for Send Now'}</dd>
-            <dt>Approval policy</dt>
-            <dd>Every message after the first needs your approval</dd>
+            <dt>Auto-send no-reply follow-ups</dt>
+            <dd>{form.autoSendFollowUps ? 'On - eligible follow-ups to contacts who have not replied are sent automatically; replies still require handling' : 'Off - follow-up drafts require approval before sending'}</dd>
           </dl>
         </Panel>
       )}
