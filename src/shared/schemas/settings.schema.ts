@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { DEFAULT_BUSINESS_TIMEZONE, DEFAULT_GROQ_MODEL, LINKEDIN_HARD_DAILY_CEILING } from '../constants/app';
+import { validateActiveWindow } from '../utils/active-hours';
 
 const timeHHMM = z
   .string()
@@ -89,9 +90,9 @@ export const DEFAULT_SETTINGS: AppSettings = AppSettingsSchema.parse({});
 /** Cross-field validation that Zod's per-field rules cannot express. */
 export function validateSettingsInvariants(settings: AppSettings): string[] {
   const problems: string[] = [];
-  if (settings.activeHoursStart >= settings.activeHoursEnd) {
-    problems.push('Active hours start must be earlier than active hours end.');
-  }
+  // Overnight windows (start > end) are valid; only a zero-length window is refused.
+  const windowProblem = validateActiveWindow(settings.activeHoursStart, settings.activeHoursEnd);
+  if (windowProblem) problems.push(windowProblem);
   if (settings.messageRampStartLimit > settings.messageRampMaximum) {
     problems.push('Ramp start limit cannot exceed the ramp maximum.');
   }

@@ -14,6 +14,7 @@ import { getApi, unwrap, errorMessage } from '../../api/client';
 import type { CampaignMetrics, CampaignProspectRecord, CampaignProspectState, CampaignRecord, CampaignScheduleUpdate } from '../../../shared/types/campaigns';
 import type { ProspectRecord } from '../../../shared/types/prospect';
 import { LINKEDIN_HARD_DAILY_CEILING } from '../../../shared/constants/app';
+import { describeActiveWindow, isOvernightWindow, validateActiveWindow } from '../../../shared/utils/active-hours';
 import { CAMPAIGN_STATUS_LABEL, campaignStatusKind, fmtTime, linkedinKind, PROSPECT_STATE_LABEL, prospectStateKind, TIMEZONE_OPTIONS } from '../../components/campaigns/campaign-labels';
 
 type Action = 'start' | 'pause' | 'resume' | 'schedule' | null;
@@ -81,7 +82,7 @@ export function CampaignDetail(): JSX.Element {
       const api = getApi().campaigns;
       if (action === 'start' || action === 'resume') {
         const r = await unwrap(action === 'start' ? api.start(campaign.id) : api.resume(campaign.id));
-        if (r.ok) setNotice({ kind: 'success', message: `${campaign.name} is running. Messages go out gradually within ${campaign.activeHoursStart}–${campaign.activeHoursEnd} (${campaign.businessTimezone}).` });
+        if (r.ok) setNotice({ kind: 'success', message: `${campaign.name} is running. Messages go out gradually within ${describeActiveWindow(campaign.activeHoursStart, campaign.activeHoursEnd, campaign.businessTimezone)}.` });
         else setNotice({ kind: 'warning', message: `Not ${action === 'start' ? 'started' : 'resumed'}: ${r.problems.join(' ')}` });
       } else if (action === 'pause') {
         await unwrap(api.pause(campaign.id));
@@ -126,7 +127,8 @@ export function CampaignDetail(): JSX.Element {
   const safetyOk = metrics.linkedinState === 'CONNECTED' && !metrics.linkedinSessionPaused && !metrics.automationPaused;
   const scheduleProblems: string[] = [];
   if (schedule) {
-    if (schedule.activeHoursStart >= schedule.activeHoursEnd) scheduleProblems.push('The active window must start before it ends.');
+    const windowProblem = validateActiveWindow(schedule.activeHoursStart, schedule.activeHoursEnd);
+    if (windowProblem) scheduleProblems.push(windowProblem);
     if (schedule.rampStartLimit > schedule.rampMaximum) scheduleProblems.push('The Day 1 limit cannot exceed the maximum.');
     if (schedule.rampMaximum < 1 || schedule.rampMaximum > LINKEDIN_HARD_DAILY_CEILING) scheduleProblems.push(`The maximum must be between 1 and ${LINKEDIN_HARD_DAILY_CEILING}.`);
   }
@@ -135,7 +137,7 @@ export function CampaignDetail(): JSX.Element {
     <>
       <PageHeader
         title={campaign.name}
-        description={`Existing LinkedIn connections · conversation-first · ${campaign.activeHoursStart}–${campaign.activeHoursEnd} ${campaign.businessTimezone}`}
+        description={`Existing LinkedIn connections · conversation-first · ${describeActiveWindow(campaign.activeHoursStart, campaign.activeHoursEnd, campaign.businessTimezone)}`}
         actions={
           <div className="btn-row">
             <Link to="/campaigns" className="btn small">
@@ -169,7 +171,7 @@ export function CampaignDetail(): JSX.Element {
         <div className="campaign-banner-status">
           <Badge kind={campaignStatusKind(campaign.status)}>{CAMPAIGN_STATUS_LABEL[campaign.status].toUpperCase()}</Badge>
           <span className="muted">
-            {campaign.status === 'RUNNING' && (metrics.withinActiveHours ? 'Inside active hours - sending at a natural pace.' : 'Outside active hours - waiting for the next window.')}
+            {campaign.status === 'RUNNING' && (metrics.withinActiveHours ? 'Inside active hours - sending at a natural pace.' : `Outside active hours - next window opens ${metrics.nextEligibleSendAt ? fmtTime(metrics.nextEligibleSendAt) : 'later'}.`)}
             {campaign.status === 'PAUSED' && `Paused ${fmtTime(campaign.pausedAt)}. Nothing is sent while paused.`}
             {campaign.status === 'DRAFT' && 'Not started yet. Nothing is sent until you press Start.'}
             {campaign.status === 'SAFETY_STOPPED' && 'Stopped automatically to protect the LinkedIn account.'}
@@ -198,7 +200,7 @@ export function CampaignDetail(): JSX.Element {
         <StatCard label="Opted out" value={metrics.optedOut} hint="Never contacted again" />
         <StatCard label="Needs review" value={metrics.needsReview} />
         <StatCard label="Last sent" value={fmtTime(metrics.lastSentAt)} />
-        <StatCard label="Next eligible send" value={campaign.status === 'RUNNING' ? fmtTime(metrics.nextEligibleSendAt) : '—'} hint={`${campaign.activeHoursStart}–${campaign.activeHoursEnd} ${campaign.businessTimezone}`} />
+        <StatCard label="Next eligible send" value={campaign.status === 'RUNNING' ? fmtTime(metrics.nextEligibleSendAt) : '—'} hint={describeActiveWindow(campaign.activeHoursStart, campaign.activeHoursEnd, campaign.businessTimezone)} />
       </div>
 
       <Panel
@@ -259,7 +261,7 @@ export function CampaignDetail(): JSX.Element {
 
       <ConfirmDialog open={action === 'start'} title="Start campaign?" confirmLabel="Start campaign" busy={busy} onConfirm={() => void run()} onCancel={() => setAction(null)}>
         <p>
-          LinkedIn is checked first. If it is connected and healthy, <strong>{campaign.name}</strong> begins at Day 1 of its ramp ({campaign.rampEnabled ? campaign.rampStartLimit : campaign.rampMaximum} per day) and sends gradually within {campaign.activeHoursStart}–{campaign.activeHoursEnd} {campaign.businessTimezone}.
+          LinkedIn is checked first. If it is connected and healthy, <strong>{campaign.name}</strong> begins at Day 1 of its ramp ({campaign.rampEnabled ? campaign.rampStartLimit : campaign.rampMaximum} per day) and sends gradually within {describeActiveWindow(campaign.activeHoursStart, campaign.activeHoursEnd, campaign.businessTimezone)}.
           {campaign.autoSendFirstMessage ? ' First messages are sent automatically.' : ' Auto-send is off: drafts wait for you to press Send Now.'}
           {campaign.requireApprovalAfterFirstMessage ? ' Follow-up drafts require your approval.' : ' Eligible no-reply follow-ups are sent automatically.'}
         </p>
@@ -287,7 +289,7 @@ export function CampaignDetail(): JSX.Element {
               <Field label="Active hours start" htmlFor="s-start">
                 <TextInput id="s-start" type="time" value={schedule.activeHoursStart} onChange={(v) => setSchedule({ ...schedule, activeHoursStart: v })} />
               </Field>
-              <Field label="Active hours end" htmlFor="s-end">
+              <Field label="Active hours end" htmlFor="s-end" help={isOvernightWindow(schedule.activeHoursStart, schedule.activeHoursEnd) ? `Overnight window: active from ${schedule.activeHoursStart} until ${schedule.activeHoursEnd} the next day (${schedule.businessTimezone}).` : 'An end earlier than the start makes an overnight window (e.g. 18:00 to 01:00).'}>
                 <TextInput id="s-end" type="time" value={schedule.activeHoursEnd} onChange={(v) => setSchedule({ ...schedule, activeHoursEnd: v })} />
               </Field>
               <Field label="Daily ramp" span2>

@@ -93,7 +93,8 @@ describe('SettingsService', () => {
       }
       throw new Error('expected a ValidationError');
     };
-    expect(detailsOf(() => ctx.settings.update({ activeHoursStart: '19:00', activeHoursEnd: '18:00' }))).toMatch(/earlier/);
+    expect(detailsOf(() => ctx.settings.update({ activeHoursStart: '18:00', activeHoursEnd: '18:00' }))).toMatch(/zero-length/);
+    expect(() => ctx.settings.update({ activeHoursStart: '19:00', activeHoursEnd: '02:00' })).not.toThrow(); // overnight windows are valid
     expect(detailsOf(() => ctx.settings.update({ messageRampStartLimit: 90, messageRampMaximum: 80 }))).toMatch(/ramp/i);
     expect(detailsOf(() => ctx.settings.update({ businessTimezone: 'Mars/Olympus' }))).toMatch(/timezone/i);
   });

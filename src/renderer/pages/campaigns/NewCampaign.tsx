@@ -13,6 +13,7 @@ import { getApi, unwrap, errorMessage } from '../../api/client';
 import type { CampaignAudiencePreview } from '../../../shared/types/campaigns';
 import { LINKEDIN_HARD_DAILY_CEILING } from '../../../shared/constants/app';
 import { fmtTime, TIMEZONE_OPTIONS } from '../../components/campaigns/campaign-labels';
+import { describeActiveWindow, isOvernightWindow, validateActiveWindow } from '../../../shared/utils/active-hours';
 
 const STEPS = ['Details', 'Audience', 'Schedule', 'Outreach rules', 'Review'] as const;
 
@@ -33,8 +34,8 @@ const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 function scheduleProblems(f: WizardForm): string[] {
   const problems: string[] = [];
-  if (!HHMM.test(f.activeHoursStart) || !HHMM.test(f.activeHoursEnd)) problems.push('Active hours must be HH:MM times.');
-  else if (f.activeHoursStart >= f.activeHoursEnd) problems.push('The active window must start before it ends.');
+  const windowProblem = validateActiveWindow(f.activeHoursStart, f.activeHoursEnd);
+  if (windowProblem) problems.push(windowProblem);
   if (!f.businessTimezone.trim()) problems.push('A business timezone is required.');
   if (f.rampStartLimit > f.rampMaximum) problems.push('The Day 1 limit cannot exceed the maximum.');
   if (f.rampMaximum < 1 || f.rampMaximum > LINKEDIN_HARD_DAILY_CEILING) problems.push(`The maximum must be between 1 and ${LINKEDIN_HARD_DAILY_CEILING}.`);
@@ -184,7 +185,7 @@ export function NewCampaign(): JSX.Element {
             <Field label="Active hours start" htmlFor="start">
               <TextInput id="start" type="time" value={form.activeHoursStart} onChange={(v) => set('activeHoursStart', v)} />
             </Field>
-            <Field label="Active hours end" htmlFor="end">
+            <Field label="Active hours end" htmlFor="end" help={HHMM.test(form.activeHoursStart) && HHMM.test(form.activeHoursEnd) && isOvernightWindow(form.activeHoursStart, form.activeHoursEnd) ? `Overnight window: active from ${form.activeHoursStart} until ${form.activeHoursEnd} the next day.` : 'An end earlier than the start makes an overnight window (e.g. 18:00 to 01:00).'}>
               <TextInput id="end" type="time" value={form.activeHoursEnd} onChange={(v) => set('activeHoursEnd', v)} />
             </Field>
             <Field label="Daily ramp" span2>
@@ -242,7 +243,7 @@ export function NewCampaign(): JSX.Element {
             </dd>
             <dt>Timezone & hours</dt>
             <dd>
-              {form.businessTimezone} · {form.activeHoursStart}–{form.activeHoursEnd}
+              {describeActiveWindow(form.activeHoursStart, form.activeHoursEnd, form.businessTimezone)}
             </dd>
             <dt>Daily ramp</dt>
             <dd>{form.rampEnabled ? `Day 1: ${form.rampStartLimit}, +${form.rampDailyIncrement}/day, up to ${form.rampMaximum}` : `Ramp off · up to ${form.rampMaximum} per day`}</dd>

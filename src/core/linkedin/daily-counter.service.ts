@@ -74,6 +74,7 @@ export class DailyCounterService {
       nowMinutes: minutesOfDay(now, tz),
       activeStartMinutes: parseHHMM(campaign?.activeHoursStart ?? s.activeHoursStart),
       activeEndMinutes: parseHHMM(campaign?.activeHoursEnd ?? s.activeHoursEnd),
+      activeWindow: { start: campaign?.activeHoursStart ?? s.activeHoursStart, end: campaign?.activeHoursEnd ?? s.activeHoursEnd, timeZone: tz },
       minimumDelaySeconds: s.minimumDelayBetweenMessages,
       paused: s.pauseAutomation,
       lastMessageSentAt: lastAttemptAt,

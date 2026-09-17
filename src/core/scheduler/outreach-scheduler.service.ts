@@ -228,7 +228,7 @@ export class OutreachSchedulerService implements SchedulerService {
       return no(`${drafted} drafted. LinkedIn not ready for automation (${session.state}${session.browserOpen ? '' : ', browser closed'}); waiting for the health check.`);
     }
     const ramp = this.deps.dailyCounter.getStatus(this.now());
-    if (!ramp.withinActiveHours) return no(`${drafted} drafted. Outside active hours.`);
+    if (!ramp.withinActiveHours) return no(`${drafted} drafted. Outside active hours${ramp.nextEligibleSendAt ? ` (window opens ${ramp.nextEligibleSendAt})` : ''}.`);
     const isMember = (prospectId: number): boolean => this.deps.campaigns.isMember(campaign.id, prospectId);
     const followUpsAuto = !campaign.requireApprovalAfterFirstMessage;
     const firstMessageCandidate = campaign.autoSendFirstMessage ? this.deps.campaigns.listSendable(campaign.id, 1)[0] ?? null : null;

@@ -1,3 +1,5 @@
+import { isWithinActiveWindow, nextWindowOpening, remainingActiveMinutes } from '../../shared/utils/active-hours';
+
 /**
  * Pure functions for the LinkedIn daily message ramp and all-day pacing.
  * No I/O, no side effects — the scheduler in Phase 2 will call these.
@@ -38,8 +40,11 @@ export interface PacingInput {
   messagesSentToday: number;
   /** Minutes since midnight (business timezone). */
   nowMinutes: number;
+  /** Window bounds in minutes; start > end means an overnight window that crosses midnight. */
   activeStartMinutes: number;
   activeEndMinutes: number;
+  /** Wall-clock window + timezone, used only to compute the next opening while outside the window. */
+  activeWindow?: { start: string; end: string; timeZone: string };
   minimumDelaySeconds: number;
   paused: boolean;
   /** ISO timestamp of the last confirmed send, if any. */
@@ -54,7 +59,12 @@ export interface PacingResult {
   remainingActiveSeconds: number;
   /** Seconds between sends needed to spread remaining messages over the remaining window (>= minimumDelay). */
   pacingIntervalSeconds: number | null;
-  /** Earliest instant a send may be considered, or null if sending is not possible today. */
+  /**
+   * Earliest instant a send may be considered. Inside the window: now or the pacing floor after the last
+   * attempt. Outside the window (and not paused / capped): the next opening of the window in the business
+   * timezone - for an overnight window that is today's start when it is still ahead, otherwise tomorrow's.
+   * Null when sending is not possible at all today (paused, daily limit reached).
+   */
   nextEligibleSendAt: Date | null;
   /** Human-readable reason when nextEligibleSendAt is null. */
   blockedReason: string | null;
@@ -67,8 +77,9 @@ export interface PacingResult {
  */
 export function computePacing(input: PacingInput): PacingResult {
   const remainingMessages = Math.max(0, input.dailyLimit - input.messagesSentToday);
-  const withinActiveHours = input.nowMinutes >= input.activeStartMinutes && input.nowMinutes < input.activeEndMinutes;
-  const remainingActiveSeconds = withinActiveHours ? (input.activeEndMinutes - input.nowMinutes) * 60 : 0;
+  // Same-day (start < end) or overnight (start > end, crossing midnight) windows; start == end is never active.
+  const withinActiveHours = isWithinActiveWindow(input.nowMinutes, input.activeStartMinutes, input.activeEndMinutes);
+  const remainingActiveSeconds = remainingActiveMinutes(input.nowMinutes, input.activeStartMinutes, input.activeEndMinutes) * 60;
 
   const base: PacingResult = {
     remainingMessages,
@@ -81,7 +92,10 @@ export function computePacing(input: PacingInput): PacingResult {
 
   if (input.paused) return { ...base, blockedReason: 'Automation is paused.' };
   if (remainingMessages === 0) return { ...base, blockedReason: 'Daily limit reached.' };
-  if (!withinActiveHours) return { ...base, blockedReason: 'Outside active hours.' };
+  if (!withinActiveHours) {
+    const opensAt = input.activeWindow ? nextWindowOpening(input.now, input.activeWindow.start, input.activeWindow.end, input.activeWindow.timeZone) : null;
+    return { ...base, nextEligibleSendAt: opensAt, blockedReason: 'Outside active hours.' };
+  }
 
   // Spread remaining messages evenly over the remaining window; never faster than the minimum delay.
   const evenInterval = Math.floor(remainingActiveSeconds / remainingMessages);

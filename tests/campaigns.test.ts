@@ -68,7 +68,8 @@ describe('campaign creation and audience', () => {
     expect(h.groq.calls).toHaveLength(0);
     expect(acts()).toEqual(['CAMPAIGN_CREATED']);
 
-    expect(() => h.ctx.campaigns.create({ name: 'bad', activeHoursStart: '18:00', activeHoursEnd: '09:00' })).toThrow(ValidationError);
+    expect(() => h.ctx.campaigns.create({ name: 'bad', activeHoursStart: '18:00', activeHoursEnd: '18:00' })).toThrow(ValidationError); // zero-length window
+    expect(() => h.ctx.campaigns.create({ name: 'night', activeHoursStart: '18:00', activeHoursEnd: '01:00' })).not.toThrow(); // overnight window
     const details = (fn: () => unknown): string[] => {
       try {
         fn();
@@ -79,7 +80,7 @@ describe('campaign creation and audience', () => {
     };
     expect(details(() => h.ctx.campaigns.create({ name: 'bad', rampStartLimit: 80, rampMaximum: 60 })).join(' ')).toMatch(/Day 1 limit/);
     expect(details(() => h.ctx.campaigns.create({ name: 'bad', businessTimezone: 'Mars/Olympus' })).join(' ')).toMatch(/timezone/);
-    expect(h.ctx.campaignRepo.list()).toHaveLength(1); // nothing invalid was stored
+    expect(h.ctx.campaignRepo.list()).toHaveLength(2); // nothing invalid was stored (the valid overnight campaign was)
   });
 
   it('audience preview uses local classified data only (no LinkedIn call); refresh audience adds newly classified connections', async () => {
@@ -294,11 +295,11 @@ describe('campaign lifecycle: start / pause / resume / restart / safety stop', (
     expect(h.provider.sendCalls).toHaveLength(0);
     expect(h.ctx.campaigns.get(c.id).status).toBe('RUNNING');
     expect(h.ctx.campaigns.metrics(c.id).withinActiveHours).toBe(false);
-    expect(h.ctx.campaigns.metrics(c.id).nextEligibleSendAt).toBeNull();
+    expect(h.ctx.campaigns.metrics(c.id).nextEligibleSendAt).toBe('2026-09-14T09:00:00.000Z'); // the next opening: 13:00 Dubai today
     h.clock.set('2026-09-14T09:30:00.000Z'); // 13:30 Dubai
     await h.ctx.scheduler.runCycle();
     expect(h.provider.sendCalls).toHaveLength(1);
-    expect(() => h.ctx.campaigns.updateSchedule(c.id, { activeHoursStart: '15:00', activeHoursEnd: '14:00' })).toThrow(ValidationError);
+    expect(() => h.ctx.campaigns.updateSchedule(c.id, { activeHoursStart: '15:00', activeHoursEnd: '15:00' })).toThrow(ValidationError);
     expect(() => h.ctx.campaigns.updateSchedule(c.id, { rampMaximum: 500 })).toThrow(ValidationError);
     h.ctx.campaigns.updateSchedule(c.id, { businessTimezone: 'Asia/Karachi' });
     expect(h.ctx.dailyCounter.getStatus(h.clock.now).businessTimezone).toBe('Asia/Karachi');

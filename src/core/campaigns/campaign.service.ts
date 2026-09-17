@@ -27,6 +27,7 @@ import type { DailyRampStatus } from '../../shared/types/ramp';
 import { LINKEDIN_CHALLENGE_STATES } from '../../shared/types/linkedin';
 import { LINKEDIN_HARD_DAILY_CEILING } from '../../shared/constants/app';
 import { isValidTimeZone, toBusinessDate } from '../../shared/utils/time';
+import { describeActiveWindow, validateActiveWindow } from '../../shared/utils/active-hours';
 import { AppError, ValidationError } from '../errors';
 import { deriveMemberState } from './campaign-state';
 
@@ -321,7 +322,7 @@ export class CampaignService {
     const nowIso = this.now().toISOString();
     const rampStartDate = c.rampStartDate ?? toBusinessDate(this.now(), c.businessTimezone);
     const updated = this.deps.campaigns.update(id, { status: 'RUNNING', startedAt: nowIso, pausedAt: null, safetyStopReason: null, rampStartDate });
-    this.deps.activity.info('campaign', CAMPAIGN_ACTIONS.CAMPAIGN_STARTED, `Campaign "${c.name}" started. Ramp Day 1 = ${rampStartDate} (${c.businessTimezone}), ${counts.ELIGIBLE + counts.QUEUED} eligible prospect(s). Sends are paced within ${c.activeHoursStart}-${c.activeHoursEnd}.`, {
+    this.deps.activity.info('campaign', CAMPAIGN_ACTIONS.CAMPAIGN_STARTED, `Campaign "${c.name}" started. Ramp Day 1 = ${rampStartDate} (${c.businessTimezone}), ${counts.ELIGIBLE + counts.QUEUED} eligible prospect(s). Sends are paced within ${describeActiveWindow(c.activeHoursStart, c.activeHoursEnd)}.`, {
       entityType: 'campaign',
       entityId: String(id),
       metadata: { campaignId: id, rampStartDate, eligible: counts.ELIGIBLE + counts.QUEUED, autoSendFirstMessage: c.autoSendFirstMessage }
@@ -517,8 +518,9 @@ export class CampaignService {
   private validateSchedule(c: Pick<NewCampaign, 'businessTimezone' | 'activeHoursStart' | 'activeHoursEnd' | 'rampEnabled' | 'rampStartLimit' | 'rampDailyIncrement' | 'rampMaximum'>): string[] {
     const problems: string[] = [];
     if (!isValidTimeZone(c.businessTimezone)) problems.push(`"${c.businessTimezone}" is not a valid IANA timezone.`);
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(c.activeHoursStart) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(c.activeHoursEnd)) problems.push('Active hours must be HH:MM times.');
-    else if (c.activeHoursStart >= c.activeHoursEnd) problems.push('Active hours start must be earlier than the end.');
+    // Same-day (09:00-23:00) and overnight (18:00-01:00, crossing midnight) windows are both valid; start == end is not.
+    const windowProblem = validateActiveWindow(c.activeHoursStart, c.activeHoursEnd);
+    if (windowProblem) problems.push(windowProblem);
     if (c.rampStartLimit > c.rampMaximum) problems.push('The Day 1 limit cannot exceed the maximum.');
     if (c.rampMaximum > LINKEDIN_HARD_DAILY_CEILING) problems.push(`The maximum cannot exceed the hard daily ceiling of ${LINKEDIN_HARD_DAILY_CEILING}.`);
     if (c.rampMaximum <= 0) problems.push('The maximum must be at least 1.');
