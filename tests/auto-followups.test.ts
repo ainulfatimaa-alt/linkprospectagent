@@ -165,6 +165,7 @@ describe('automatic no-reply follow-ups (approval OFF)', () => {
     expect(acts('scheduler')).not.toContain('FOLLOWUP_CANDIDATES_ENSURED');
 
     h.clock.advance(70 * 3_600_000); // seed's first message is now ~73 h old; the imported ones ~83 h
+    h.groq.queue.push(followUpDraft('Jane'), followUpDraft('Jane'), followUpDraft('Jane')); // one per due candidate (drafting is bounded to 2 per cycle)
     await h.ctx.scheduler.runCycle();
     expect(acts('scheduler')).toContain('FOLLOWUP_CANDIDATES_ENSURED'); // 20. app-sent Stage-1 got its candidate when due
     const seedCand = h.ctx.followUpRepo.liveForProspect(seed.id)!;

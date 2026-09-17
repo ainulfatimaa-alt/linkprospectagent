@@ -209,11 +209,12 @@ export class FollowUpService {
     return created;
   }
 
-  /** CANDIDATE rows (due, not yet drafted) for prospects the predicate accepts, oldest first. Scheduler drafting input. */
+  /** CANDIDATE rows (due, not yet drafted) for prospects the predicate accepts, oldest candidate first (deterministic). Scheduler drafting input. */
   listDueForDrafting(accept: (prospectId: number) => boolean, limit: number): FollowUpCandidate[] {
     return this.deps.candidates
       .list({ limit: 200, offset: 0, status: 'CANDIDATE' })
       .items.filter((c) => accept(c.prospectId) && this.deps.messages.currentFollowUpDraft(c.id) === null)
+      .sort((a, b) => a.id - b.id)
       .slice(0, limit);
   }
 
@@ -224,7 +225,7 @@ export class FollowUpService {
    */
   listSendableForScheduler(accept: (prospectId: number) => boolean, limit: number): FollowUpCandidate[] {
     const out: FollowUpCandidate[] = [];
-    for (const c of this.deps.candidates.list({ limit: 200, offset: 0, status: 'DRAFTED' }).items) {
+    for (const c of [...this.deps.candidates.list({ limit: 200, offset: 0, status: 'DRAFTED' }).items].sort((a, b) => a.id - b.id)) {
       if (!accept(c.prospectId)) continue;
       const prospect = this.deps.prospects.get(c.prospectId);
       if (!prospect || prospect.doNotContact || prospect.requiresReview) continue;
