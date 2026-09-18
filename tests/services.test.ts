@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { AppContext } from '../src/core/app-context';
 import { DEFAULT_SETTINGS } from '../src/shared/schemas/settings.schema';
 import { ValidationError } from '../src/core/errors';
+import { migrations } from '../src/core/database/migrations';
 
 const EXPECTED_TABLES = [
   'settings',
@@ -55,7 +56,11 @@ describe('database + migrations', () => {
     ctx.close();
     ctx = create();
     const v = ctx.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get() as { v: number };
-    expect(v.v).toBe(8);
+    // The whole registered set is applied, once - tracked from the list itself so adding a migration cannot
+    // leave this assertion behind (it is the count of applied migrations that matters, not a literal).
+    expect(v.v).toBe(Math.max(...migrations.map((m) => m.version)));
+    const applied = ctx.db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number };
+    expect(applied.n).toBe(migrations.length);
   });
 });
 

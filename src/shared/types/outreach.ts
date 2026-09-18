@@ -212,8 +212,15 @@ export interface SchedulerStatus {
   lastSendAt: string | null;
   draftsThisSession: number;
   confirmedSendsThisSession: number;
-  /** Set when the scheduler stopped auto-sending after an UNCERTAIN or repeated FAILED outcome; cleared by the user. */
+  /**
+   * Set when the scheduler stopped auto-sending after an UNCERTAIN or repeated
+   * FAILED outcome; cleared only by the operator. Persisted (see
+   * `scheduler_halt_state`), so a restart or a crash restores it rather than
+   * silently resuming auto-sending.
+   */
   haltedReason: string | null;
+  /** When the halt currently in force was decided; null when not halted. */
+  haltedAt: string | null;
   /** True when a send is currently inside the browser send path. */
   sendInProgress: boolean;
   /** Automatic audience replenishment for the running campaign (null when no campaign is running). */

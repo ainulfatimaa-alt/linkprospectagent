@@ -99,6 +99,8 @@ export const OUTREACH_ACTIONS = {
   FOLLOWUP_SUPERSEDED: 'FOLLOWUP_SUPERSEDED',
   /** The scheduler created a follow-up candidate for an app-sent conversation whose follow-up timing came due. */
   FOLLOWUP_CANDIDATES_ENSURED: 'FOLLOWUP_CANDIDATES_ENSURED',
+  /** One-off reviewed maintenance: a historical send the app had recorded as failed was verified delivered and repaired to a confirmed send. */
+  HISTORICAL_SEND_REPAIRED: 'HISTORICAL_SEND_REPAIRED',
   FOLLOWUP_SEND_STARTED: 'FOLLOWUP_SEND_STARTED',
   FOLLOWUP_SENT: 'FOLLOWUP_SENT',
   FOLLOWUP_FAILED: 'FOLLOWUP_FAILED',

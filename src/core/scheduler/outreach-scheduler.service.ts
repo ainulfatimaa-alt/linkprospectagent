@@ -4,6 +4,7 @@ import type { LinkedInSessionService } from '../linkedin/linkedin-session.servic
 import type { DailyCounterService } from '../linkedin/daily-counter.service';
 import type { GroqService } from '../groq/groq.service';
 import type { ProspectRepository } from '../database/repositories/prospect.repository';
+import type { SchedulerHaltRepository } from '../database/repositories/scheduler-halt.repository';
 import type { FirstMessageService } from '../outreach/first-message.service';
 import type { OutboundSendService } from '../outreach/first-message-send.service';
 import type { FollowUpService } from '../followups/followup.service';
@@ -28,6 +29,8 @@ export interface OutreachSchedulerDeps {
   followUps: FollowUpService;
   /** Campaign lifecycle: the scheduler only ever works for the RUNNING campaign. */
   campaigns: CampaignService;
+  /** Persisted auto-send halt, so the brake survives a restart or a crash. */
+  haltState: SchedulerHaltRepository;
   /** Keeps the running campaign supplied with prospects (read-only LinkedIn work, after the outbound step). */
   replenishment: CampaignReplenishmentService;
   activity: ActivityService;
@@ -82,6 +85,7 @@ export class OutreachSchedulerService implements SchedulerService {
   private confirmedSendsThisSession = 0;
   private consecutiveFailures = 0;
   private haltedReason: string | null = null;
+  private haltedAt: string | null = null;
   private readonly now: () => Date;
   private readonly setTimeoutFn: typeof setTimeout;
   private readonly clearTimeoutFn: typeof clearTimeout;
@@ -90,6 +94,12 @@ export class OutreachSchedulerService implements SchedulerService {
     this.now = deps.now ?? (() => new Date());
     this.setTimeoutFn = deps.setTimeoutFn ?? setTimeout;
     this.clearTimeoutFn = deps.clearTimeoutFn ?? clearTimeout;
+    // A halt outlives the process that decided it: starting the app restores the brake instead of erasing it.
+    const persisted = this.deps.haltState.get();
+    if (persisted.halted) {
+      this.haltedReason = persisted.reason;
+      this.haltedAt = persisted.haltedAt;
+    }
   }
 
   isRunning(): boolean {
@@ -117,6 +127,7 @@ export class OutreachSchedulerService implements SchedulerService {
       draftsThisSession: this.draftsThisSession,
       confirmedSendsThisSession: this.confirmedSendsThisSession,
       haltedReason: this.haltedReason,
+      haltedAt: this.haltedAt,
       sendInProgress: this.deps.sending.sendInProgress,
       replenishment: this.deps.replenishment.getStatus(running)
     };
@@ -140,13 +151,27 @@ export class OutreachSchedulerService implements SchedulerService {
     this.deps.activity.info('scheduler', OUTREACH_ACTIONS.SCHEDULER_STOPPED, 'Outreach scheduler stopped.');
   }
 
-  /** Operator acknowledged the halt (after reviewing UNCERTAIN / failed sends). */
+  /**
+   * Operator acknowledged the halt (after reviewing UNCERTAIN / failed sends).
+   * The ONLY way a persisted halt is cleared. It clears the brake and nothing
+   * else: a PAUSED campaign stays paused, `schedulerEnabled` is not touched,
+   * and no queued message is sent as a side effect - the next cycle simply
+   * becomes allowed to consider one again. Always audited, including the halt
+   * it acknowledged and how long it had stood.
+   */
   clearHalt(): void {
-    if (!this.haltedReason) return;
+    const persisted = this.deps.haltState.get();
+    if (!this.haltedReason && !persisted.halted) return;
+    const acknowledged = this.haltedReason ?? persisted.reason;
+    const since = this.haltedAt ?? persisted.haltedAt;
     this.haltedReason = null;
+    this.haltedAt = null;
     this.consecutiveFailures = 0;
+    this.deps.haltState.clear(this.now().toISOString());
     this.deps.replenishment.clearHalt();
-    this.deps.activity.info('scheduler', OUTREACH_ACTIONS.SCHEDULER_RESUMED, 'Scheduler halt cleared by the operator; auto-sending may resume.');
+    this.deps.activity.info('scheduler', OUTREACH_ACTIONS.SCHEDULER_RESUMED, `Scheduler halt cleared by the operator; auto-sending may resume. Acknowledged halt: ${acknowledged ?? 'unknown'}${since ? ` (in force since ${since})` : ''}.`, {
+      metadata: { acknowledgedReason: acknowledged, haltedAt: since, clearedAt: this.now().toISOString() }
+    });
   }
 
   /** Run one cycle now (still fully guarded). Used by the UI "Run now" and by tests. */
@@ -314,9 +339,21 @@ export class OutreachSchedulerService implements SchedulerService {
     return drafted;
   }
 
+  /**
+   * Stop auto-sending. Persisted immediately, in the same call that decides it,
+   * so a crash or a restart cannot erase the brake (live incident 2026-09-18:
+   * the halt after two failed sends existed only in memory and was lost when
+   * the machine went down). An existing persisted reason is kept: the first
+   * halt is the one an operator was asked to review.
+   */
   private halt(reason: string): void {
+    const at = this.now().toISOString();
     this.haltedReason = reason;
-    this.deps.activity.warning('scheduler', OUTREACH_ACTIONS.SCHEDULER_HALTED, `Auto-sending halted: ${reason}`);
+    this.haltedAt ??= at;
+    const state = this.deps.haltState.setHalt(reason, at);
+    this.haltedReason = state.reason ?? reason;
+    this.haltedAt = state.haltedAt ?? at;
+    this.deps.activity.warning('scheduler', OUTREACH_ACTIONS.SCHEDULER_HALTED, `Auto-sending halted: ${reason}`, { metadata: { reason, haltedAt: this.haltedAt, persisted: true } });
   }
 
   private summarise(text: string): void {

@@ -9,6 +9,7 @@ import { MessageRepository } from './database/repositories/message.repository';
 import { ConversationRepository } from './database/repositories/conversation.repository';
 import { ConnectionRepository } from './database/repositories/connection.repository';
 import { SyncStateRepository } from './database/repositories/sync-state.repository';
+import { SchedulerHaltRepository } from './database/repositories/scheduler-halt.repository';
 import { FollowUpRepository } from './database/repositories/followup.repository';
 import { ActivityService } from './activity/activity.service';
 import { SettingsService } from './settings/settings.service';
@@ -76,6 +77,7 @@ export class AppContext {
   // Phase 3.5
   readonly connectionRepo: ConnectionRepository;
   readonly syncStateRepo: SyncStateRepository;
+  readonly schedulerHaltRepo: SchedulerHaltRepository;
   readonly followUpRepo: FollowUpRepository;
   readonly followUps: FollowUpService;
   readonly connectionSync: ConnectionSyncService;
@@ -151,6 +153,7 @@ export class AppContext {
     });
     // Phase 3.5: existing connections, follow-ups. One browser lock is shared by sends and sync batches.
     this.syncStateRepo = new SyncStateRepository(db);
+    this.schedulerHaltRepo = new SchedulerHaltRepository(db);
     this.followUpRepo = new FollowUpRepository(db);
     this.followUps = new FollowUpService({
       candidates: this.followUpRepo,
@@ -240,6 +243,7 @@ export class AppContext {
       sending: this.sending,
       followUps: this.followUps,
       campaigns: this.campaigns,
+      haltState: this.schedulerHaltRepo,
       replenishment: this.replenishment,
       activity: this.activity,
       now,

@@ -7,6 +7,7 @@ import { migration005 } from './005_message_timing';
 import { migration006 } from './006_message_rejected_status';
 import { migration007 } from './007_campaigns';
 import { migration008 } from './008_settled_history_reverify';
+import { migration009 } from './009_scheduler_halt_state';
 
 /** Ordered list of all migrations. Add new migrations at the end. */
-export const migrations: Migration[] = [migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008];
+export const migrations: Migration[] = [migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008, migration009];
