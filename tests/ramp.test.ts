@@ -45,12 +45,12 @@ describe('computePacing', () => {
     now: new Date('2026-09-14T05:00:00.000Z')
   };
 
-  it('spreads the full allowance across the active window', () => {
+  it('uses the configured interval, NOT the allowance spread over the active window', () => {
     const r = computePacing(base);
     expect(r.remainingMessages).toBe(100);
     expect(r.withinActiveHours).toBe(true);
-    // 9 hours = 32400s / 100 messages = 324s per message
-    expect(r.pacingIntervalSeconds).toBe(324);
+    // The old behaviour divided 9 h by 100 messages and waited 324 s; the configured 60 s is now authoritative.
+    expect(r.pacingIntervalSeconds).toBe(60);
     expect(r.nextEligibleSendAt).toEqual(base.now);
   });
 
@@ -79,10 +79,13 @@ describe('computePacing', () => {
     expect(r.pacingIntervalSeconds).toBeNull();
   });
 
-  it('waits for the pacing interval after the last send', () => {
-    const last = new Date(base.now.getTime() - 100_000).toISOString();
-    const r = computePacing({ ...base, lastMessageSentAt: last });
-    expect(r.nextEligibleSendAt!.getTime()).toBe(base.now.getTime() - 100_000 + 324_000);
+  it('waits exactly the configured interval after the last send', () => {
+    // A send 30 s ago with a 60 s interval: eligible 30 s from now, i.e. last + 60 s.
+    const last = new Date(base.now.getTime() - 30_000).toISOString();
+    expect(computePacing({ ...base, lastMessageSentAt: last }).nextEligibleSendAt!.getTime()).toBe(base.now.getTime() - 30_000 + 60_000);
+    // A send longer ago than the interval: already eligible, never earlier than now.
+    const older = new Date(base.now.getTime() - 100_000).toISOString();
+    expect(computePacing({ ...base, lastMessageSentAt: older }).nextEligibleSendAt!.getTime()).toBe(base.now.getTime());
   });
 });
 

@@ -91,13 +91,13 @@ describe('next window opening in Asia/Dubai (18:00 -> 01:00)', () => {
     expect(nextWindowOpening(dubai('08:00'), '09:00', '23:00', TZ)?.toISOString()).toBe(dubai('09:00').toISOString());
   });
 
-  it('computePacing: overnight windows pace over the remaining minutes through midnight and report the next opening while outside', () => {
+  it('computePacing: overnight windows use the configured interval through midnight and report the next opening while outside', () => {
     const base = { dailyLimit: 70, messagesSentToday: 0, activeStartMinutes: m('18:00'), activeEndMinutes: m('01:00'), minimumDelaySeconds: 60, paused: false, lastMessageSentAt: null };
     const at = (t: string, nextDay = false) => computePacing({ ...base, nowMinutes: m(t), now: dubai(t, nextDay), activeWindow: { start: '18:00', end: '01:00', timeZone: TZ } });
     const late = at('23:30');
     expect(late.withinActiveHours).toBe(true);
     expect(late.remainingActiveSeconds).toBe(90 * 60);
-    expect(late.pacingIntervalSeconds).toBe(Math.max(60, Math.floor((90 * 60) / 70)));
+    expect(late.pacingIntervalSeconds).toBe(60); // the configured minimum delay, never the allowance spread over the window
     expect(late.nextEligibleSendAt?.toISOString()).toBe(dubai('23:30').toISOString());
     const early = at('00:30', true);
     expect(early.withinActiveHours).toBe(true);

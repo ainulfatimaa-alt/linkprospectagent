@@ -1,11 +1,17 @@
 import { isWithinActiveWindow, nextWindowOpening, remainingActiveMinutes } from '../../shared/utils/active-hours';
+import { minutesOfDay } from '../../shared/utils/time';
 
 /**
  * Pure functions for the LinkedIn daily message ramp and all-day pacing.
- * No I/O, no side effects — the scheduler in Phase 2 will call these.
+ * No I/O, no side effects.
  *
- * IMPORTANT: the daily limit is a MAXIMUM, never a target. Pacing only
- * spreads sends across the active window; it never accelerates to "catch up".
+ * IMPORTANT: the daily limit is a CEILING, never a target. Normal spacing is
+ * the configured minimum delay between messages and nothing else - the
+ * allowance is never "spread" over the remaining window, because that made a
+ * large allowance behave like a slower interval (live 2026-09-18: a 300 s
+ * setting produced a 978 s wait because 79 remaining messages were divided
+ * over ~21.5 h of remaining window). Pacing never accelerates to catch up
+ * either: a shortfall at the end of the day is simply left unsent.
  */
 
 export interface RampConfig {
@@ -56,8 +62,9 @@ export interface PacingInput {
 export interface PacingResult {
   remainingMessages: number;
   withinActiveHours: boolean;
+  /** Informational only (shown in the ramp view); it no longer influences the interval. */
   remainingActiveSeconds: number;
-  /** Seconds between sends needed to spread remaining messages over the remaining window (>= minimumDelay). */
+  /** The authoritative interval between outbound sends: exactly the configured minimum delay. */
   pacingIntervalSeconds: number | null;
   /**
    * Earliest instant a send may be considered. Inside the window: now or the pacing floor after the last
@@ -71,9 +78,12 @@ export interface PacingResult {
 }
 
 /**
- * Compute how the remaining allowance should be spread across the rest of the
- * active window. The interval is never below the minimum delay, and a
- * shortfall at the end of the day is simply left unsent.
+ * The one outbound pacing clock, shared by every kind of outbound message
+ * (first messages, no-reply follow-ups, automatic inbound replies and any
+ * future approved reply): the next send is eligible exactly
+ * `minimumDelaySeconds` after the last send attempt that may have reached
+ * LinkedIn. Only the daily ceiling, the active window and the operator's
+ * brakes can push it further out.
  */
 export function computePacing(input: PacingInput): PacingResult {
   const remainingMessages = Math.max(0, input.dailyLimit - input.messagesSentToday);
@@ -97,9 +107,8 @@ export function computePacing(input: PacingInput): PacingResult {
     return { ...base, nextEligibleSendAt: opensAt, blockedReason: 'Outside active hours.' };
   }
 
-  // Spread remaining messages evenly over the remaining window; never faster than the minimum delay.
-  const evenInterval = Math.floor(remainingActiveSeconds / remainingMessages);
-  const pacingIntervalSeconds = Math.max(input.minimumDelaySeconds, evenInterval);
+  // The configured interval IS the interval. The remaining allowance is a ceiling, not something to spread out.
+  const pacingIntervalSeconds = Math.max(0, Math.floor(input.minimumDelaySeconds));
 
   let nextEligible = input.now;
   if (input.lastMessageSentAt) {
@@ -108,6 +117,13 @@ export function computePacing(input: PacingInput): PacingResult {
       const earliest = last + pacingIntervalSeconds * 1000;
       if (earliest > nextEligible.getTime()) nextEligible = new Date(earliest);
     }
+  }
+
+  // The eligibility point can land past the end of today's window (e.g. a send two minutes before closing with a
+  // five-minute interval). Nothing may be sent outside the window, so it rolls forward to the next opening.
+  if (input.activeWindow && !isWithinActiveWindow(minutesOfDay(nextEligible, input.activeWindow.timeZone), input.activeStartMinutes, input.activeEndMinutes)) {
+    const opensAt = nextWindowOpening(nextEligible, input.activeWindow.start, input.activeWindow.end, input.activeWindow.timeZone);
+    if (opensAt) return { ...base, pacingIntervalSeconds, nextEligibleSendAt: opensAt, blockedReason: 'Interval falls outside active hours; rolled to the next opening.' };
   }
 
   return { ...base, pacingIntervalSeconds, nextEligibleSendAt: nextEligible };
