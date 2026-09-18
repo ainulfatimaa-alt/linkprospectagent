@@ -30,11 +30,8 @@ import {
   THREAD_SELECTORS,
   attributeThreadMessages,
   composeUrlFromControl,
-  composerReadbackDiff,
-  decideComposerPrefill,
   isUsableComposerFrame,
   decideEndOfList,
-  messageTextMatches,
   pageNameMatches,
   parseConnectionCards,
   readThreadUrl,
@@ -48,6 +45,7 @@ import { linkedInProfileSlug } from '../../shared/utils/linkedin-url';
 import { isValidTimeZone } from '../../shared/utils/time';
 import { settleThreadHistory, type SettledThreadHistory, type ThreadReadOutcome } from './thread-settle';
 import { checkFollowUpThread } from './followup-thread-check';
+import { runComposerSend, type ComposerSurface } from './outbound-composer';
 
 export interface LinkedInBrowserLaunchConfig {
   /** Installed browser channel to use. 'auto' tries Chrome then Edge. */
@@ -286,7 +284,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     const opened = await this.openVerifiedConversation(target, tracer);
     if (!opened.ok) return opened.result;
     const { page, scope, composer, container } = opened;
-    let state = opened.state;
+    const state = opened.state;
     tracer.record('5b:thread-check', page, { scope: scope === page ? 'page' : `frame:${traceUrl((scope as Frame).url())}`, mode: options.mode });
 
     // 5b. explicit mode check against the SETTLED thread contents (never inferred from a single, possibly-racy read;
@@ -320,65 +318,128 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       }
     }
 
-    // 6. type the exact message and read it back. A blocked / interrupted attempt can leave the exact draft in
-    //    the composer: then it is already prepared and is NOT typed again; any other pre-existing text blocks.
-    const prefill = decideComposerPrefill(await composer.innerText().catch(() => ''), body);
-    tracer.record('6:composer-prefill', page, { prefill, existingMessages: existing.length });
-    if (prefill === 'mismatch') {
-      return this.blockedResult('COMPOSER_NOT_EMPTY', 'The composer already contains text that is not this draft; it was left untouched and nothing was sent.', state.state);
-    }
-    if (prefill === 'empty') {
-      let last: Record<string, unknown> = {};
-      const typed = await this.typeIntoComposer(page, composer, body, (detail) => {
-        last = detail;
-        tracer.record('6:typed', page, detail);
-      });
-      if (!typed) {
-        await this.clearComposer(page, composer);
-        const why = last.error ? `typing was not possible (${String(last.error)})` : `after typing the composer held ${String(last.category ?? 'different')} text (${String(last.canonicalActualLength ?? '?')}/${String(last.canonicalExpectedLength ?? '?')} chars)`;
-        return this.failedResult('COMPOSER_TEXT_MISMATCH', `The composer did not contain the exact message: ${why}; nothing was sent.`, (await this.safeInspect(page)).state);
+    // 6-8. LinkedIn hydrates the compose route AFTER the thread attaches and may replace the composer and the Send
+    // control (live defect 2026-09-17: a Send click hung on a pre-hydration button; the next attempt typed into a
+    // composer that had just been replaced). From here on nothing captured above is trusted: the sequence settles
+    // the composer on the live DOM, re-resolves it before filling, verifies the exact text on whatever composer
+    // exists after filling, re-resolves the Send control right before the single click, and treats a click that
+    // may have reached LinkedIn as something to CONFIRM or leave UNCERTAIN - never as a clean failure.
+    const slug = linkedInProfileSlug(target.profileUrl) ?? '';
+    const surface = this.composerSurface(page, target, slug, tracer);
+    const sent = await runComposerSend(surface, body, { wait: (ms) => this.pause(ms) });
+    switch (sent.outcome) {
+      case 'CONFIRMED': {
+        const current = surface.current();
+        const threadUrl = current ? await this.threadUrl(page, current.scope, current.container) : null;
+        return { outcome: 'CONFIRMED', code: 'CONFIRMED', accountState: sent.accountState.state, threadUrl, submittedAt: sent.submittedAt, confirmedAt: sent.confirmedAt, message: sent.message };
       }
+      case 'UNCERTAIN':
+        if (sent.code === 'BROWSER_LOST_AFTER_SUBMIT') this.context = null;
+        return { outcome: 'UNCERTAIN', code: sent.code, accountState: sent.accountState.state, submittedAt: sent.submittedAt, message: sent.message };
+      case 'FAILED':
+        return this.failedResult(sent.code, sent.message, sent.accountState.state);
+      case 'BLOCKED':
+      default:
+        return this.blockedResult(sent.code, sent.message, sent.accountState.state);
     }
-    if (!messageTextMatches(await composer.innerText().catch(() => ''), body)) {
-      tracer.record('6:composer-mismatch', page);
-      return this.failedResult('COMPOSER_TEXT_MISMATCH', 'The composer does not contain exactly one copy of the message; nothing was sent.', (await this.safeInspect(page)).state);
-    }
-    tracer.record('6:composer-ready', page, { composerScope: scope === page ? 'page' : 'frame', composerVisible: await composer.isVisible().catch(() => false) });
+  }
 
-    // 7. re-verify right before submission. The messaging app may have just been navigated into (full-page
-    //    compose route) and its header hydrates after the composer: give it the settle window before deciding.
-    state = await this.safeInspectSettled(page, tracer, '7:pre-submit-state');
-    if (state.state !== 'CONNECTED') {
-      tracer.record('7:blocked', page, { state: state.state, reason: state.reason });
-      await this.clearComposer(page, composer);
-      return this.blockedForState(state, 'right before submission');
-    }
-    const recheck = await this.verifyConversationHeader(scope, container, target, linkedInProfileSlug(target.profileUrl) ?? '');
-    tracer.record('7:recipient-recheck', page, { ok: recheck.ok, shownName: recheck.shownName, isNew: recheck.isNew });
-    if (!recheck.ok) {
-      await this.clearComposer(page, composer);
-      return this.blockedResult('RECIPIENT_MISMATCH', recheck.message, state.state);
-    }
-    const sendButton = await this.findSendButton(composer);
-    if (!sendButton) {
-      await this.clearComposer(page, composer);
-      return this.failedResult('SEND_CONTROL_UNAVAILABLE', 'The Send control was not available or was disabled.', state.state);
-    }
+  /**
+   * Binds the pure send sequence (outbound-composer.ts) to Playwright. Every
+   * call re-resolves the composer with the semantic selectors in
+   * LINKEDIN_SELECTORS.composer and identifies the node with a token stamped
+   * on the element itself, so a replacement by LinkedIn's hydration shows up
+   * as a new identity. Locators resolved by the latest `resolveComposer()` /
+   * `resolveSendButton()` are used by the immediately following action and
+   * nothing else; no ElementHandle is held across reads.
+   */
+  private composerSurface(page: Page, target: LinkedInSendTarget, slug: string, tracer: SendTracer): ComposerSurface & { current(): { scope: Scope; composer: Locator; container: Locator | null } | null } {
+    let current: { scope: Scope; composer: Locator; container: Locator | null } | null = null;
+    let sendButton: Locator | null = null;
+    // Arrow properties throughout: each one closes over this provider instance, so the surface needs no `this` of
+    // its own and cannot be broken by being passed around as a plain object.
+    return {
+      current: () => current,
+      trace: (step, detail) => tracer.record(step, page, detail),
+      accountState: () => this.safeInspect(page),
+      resolveComposer: async () => {
+        const found = await this.findComposerOnce(page);
+        if (!found) {
+          current = null;
+          return null;
+        }
+        const container = await this.conversationContainerFor(found.composer);
+        current = { scope: found.scope, composer: found.composer, container };
+        const identity = await this.composerIdentity(page, found.scope, found.composer);
+        const editable = await found.composer.isEditable().catch(() => false);
+        const text = await found.composer.innerText().catch(() => '');
+        return { identity, editable, text };
+      },
+      verifyRecipient: async () => {
+        if (!current) return { ok: false as const, message: 'No conversation is open.' };
+        const header = await this.verifyConversationHeader(current.scope, current.container, target, slug);
+        return header.ok ? { ok: true as const } : { ok: false as const, message: header.message };
+      },
+      fill: async (text) => {
+        if (!current) throw new Error('composer not resolved');
+        await current.composer.focus({ timeout: 5_000 });
+        await current.composer.fill(text, { timeout: 10_000 });
+        await this.pause(300);
+      },
+      typeFallback: async (text) => {
+        if (!current) throw new Error('composer not resolved');
+        await current.composer.focus({ timeout: 5_000 });
+        const lines = text.replace(/\r\n?/g, '\n').split('\n');
+        for (let i = 0; i < lines.length; i++) {
+          if (i > 0) await page.keyboard.press('Shift+Enter');
+          if (lines[i]) await page.keyboard.type(lines[i], { delay: 8 });
+        }
+        await this.pause(300);
+      },
+      clear: async () => {
+        if (current) await this.clearComposer(page, current.composer);
+      },
+      resolveSendButton: async () => {
+        if (!current) return null;
+        sendButton = await this.findSendButton(current.composer);
+        if (!sendButton) return null;
+        return { visible: await sendButton.isVisible().catch(() => false), enabled: await sendButton.isEnabled().catch(() => false) };
+      },
+      clickSend: async () => {
+        if (!sendButton) throw new Error('send button not resolved');
+        await sendButton.click({ timeout: 5_000 });
+      },
+      threadBodies: async () => {
+        if (!current) return [];
+        return this.threadMessageBodies(current.scope, current.container);
+      },
+      sendFailureVisible: async () => {
+        const root = current ? (current.container ?? current.scope.locator('body')) : page.locator('body');
+        for (const selector of LINKEDIN_SELECTORS.sendFailure) {
+          if ((await root.locator(selector).filter({ visible: true }).first().count().catch(() => 0)) > 0) return true;
+        }
+        return false;
+      }
+    };
+  }
 
-    const submittedAt = new Date().toISOString();
-    tracer.record('7:send-click', page);
-    try {
-      await sendButton.click({ timeout: 5_000 });
-    } catch (err) {
-      // A click that did not go through is the last moment we can call this a clean failure.
-      const detail = describeError(err);
-      if (/closed/i.test(detail)) return { outcome: 'UNCERTAIN', code: 'BROWSER_LOST_AFTER_SUBMIT', accountState: 'DISCONNECTED', submittedAt, message: 'The browser closed while clicking Send.' };
-      await this.clearComposer(page, composer);
-      return this.failedResult('SEND_CONTROL_UNAVAILABLE', `Send could not be clicked: ${detail}`, (await this.safeInspect(page)).state);
-    }
-
-    // 8. wait for outbound evidence of the exact message
-    return this.awaitConfirmation(page, scope, container, composer, body, submittedAt);
+  /**
+   * Identity of the composer node currently resolved by a locator. A token is
+   * stamped on the element the first time it is seen; a node LinkedIn
+   * replaced has no stamp and therefore gets a new token, so the settler sees
+   * the replacement. The stamp is a harmless data attribute; the element
+   * handle used to write it is released immediately.
+   */
+  private async composerIdentity(page: Page, scope: Scope, composer: Locator): Promise<string> {
+    const scopeKey = scope === page ? 'page' : `frame:${traceUrl((scope as Frame).url()) ?? '?'}`;
+    const token = await composer
+      .evaluate((el) => {
+        const node = el as HTMLElement;
+        if (!node.dataset.lpComposerToken) node.dataset.lpComposerToken = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        return node.dataset.lpComposerToken;
+      })
+      .catch(() => null);
+    return `${scopeKey}#${token ?? `unresolved-${Date.now()}`}`;
   }
 
   // ---------------------------------------------------------------------------
@@ -978,24 +1039,31 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
   private async findComposer(page: Page, timeoutMs: number): Promise<{ scope: Scope; composer: Locator } | null> {
     const deadline = Date.now() + timeoutMs;
     do {
-      const frames: Frame[] = [];
-      for (const f of page.frames()) {
-        if (f === page.mainFrame() || !/linkedin\.com/i.test(f.url())) continue;
-        // Only frames a person could see and click. LinkedIn's hidden /preload/ backing frame (opacity 0, z-index -1)
-        // hosts a working messaging app, but nothing typed there is visible or pointer-reachable.
-        if (await this.isFrameUsable(f)) frames.push(f);
-      }
-      const scopes: Scope[] = [page, ...frames];
-      // Prefer a (visible) messaging overlay frame when present.
-      scopes.sort((a, b) => Number(isOverlayFrame(b)) - Number(isOverlayFrame(a)));
-      for (const scope of scopes) {
-        for (const selector of LINKEDIN_SELECTORS.composer) {
-          const loc = scope.locator(selector).filter({ visible: true }).first();
-          if ((await loc.count().catch(() => 0)) > 0 && (await loc.isVisible().catch(() => false))) return { scope, composer: loc };
-        }
-      }
+      const found = await this.findComposerOnce(page);
+      if (found) return found;
       await this.pause(500);
     } while (Date.now() < deadline);
+    return null;
+  }
+
+  /** One pass over the visible document and usable frames: the composer as it exists RIGHT NOW, or null. Never waits. */
+  private async findComposerOnce(page: Page): Promise<{ scope: Scope; composer: Locator } | null> {
+    const frames: Frame[] = [];
+    for (const f of page.frames()) {
+      if (f === page.mainFrame() || !/linkedin\.com/i.test(f.url())) continue;
+      // Only frames a person could see and click. LinkedIn's hidden /preload/ backing frame (opacity 0, z-index -1)
+      // hosts a working messaging app, but nothing typed there is visible or pointer-reachable.
+      if (await this.isFrameUsable(f)) frames.push(f);
+    }
+    const scopes: Scope[] = [page, ...frames];
+    // Prefer a (visible) messaging overlay frame when present.
+    scopes.sort((a, b) => Number(isOverlayFrame(b)) - Number(isOverlayFrame(a)));
+    for (const scope of scopes) {
+      for (const selector of LINKEDIN_SELECTORS.composer) {
+        const loc = scope.locator(selector).filter({ visible: true }).first();
+        if ((await loc.count().catch(() => 0)) > 0 && (await loc.isVisible().catch(() => false))) return { scope, composer: loc };
+      }
+    }
     return null;
   }
 
@@ -1076,49 +1144,6 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     return events.map((e) => e.text).filter((t) => t.trim().length > 0);
   }
 
-  /**
-   * Type the exact message. First attempt: Playwright `fill` on the
-   * contenteditable. If the read-back differs (e.g. paragraph breaks were
-   * lost) clear and type line by line with Shift+Enter - never Enter, which
-   * can submit in LinkedIn's "press Enter to send" mode.
-   */
-  /**
-   * Put the exact message into the composer and read it back. Focus is
-   * given programmatically (a pointer click is not required to type and
-   * can be intercepted by LinkedIn's typeahead / stacking); `fill` first,
-   * keyboard entry as fallback. The read-back is compared canonically and
-   * the (redacted) outcome is reported through `onResult` for the trace.
-   */
-  private async typeIntoComposer(page: Page, composer: Locator, body: string, onResult?: (detail: Record<string, unknown>) => void): Promise<boolean> {
-    const lines = body.replace(/\r\n?/g, '\n').split('\n');
-    const readback = async (method: string): Promise<boolean> => {
-      await this.pause(300);
-      const shown = await composer.innerText().catch(() => '');
-      const diff = composerReadbackDiff(shown, body);
-      onResult?.({ method, ...diff });
-      return diff.matches;
-    };
-    try {
-      await composer.focus({ timeout: 5_000 });
-      await composer.fill(body, { timeout: 10_000 });
-      if (await readback('fill')) return true;
-    } catch (err) {
-      onResult?.({ method: 'fill', error: describeError(err).replace(/\s+/g, ' ').slice(0, 160) });
-    }
-    try {
-      await this.clearComposer(page, composer);
-      await composer.focus({ timeout: 5_000 });
-      for (let i = 0; i < lines.length; i++) {
-        if (i > 0) await page.keyboard.press('Shift+Enter');
-        if (lines[i]) await page.keyboard.type(lines[i], { delay: 8 });
-      }
-      return await readback('keyboard');
-    } catch (err) {
-      onResult?.({ method: 'keyboard', error: describeError(err).replace(/\s+/g, ' ').slice(0, 160) });
-      return false;
-    }
-  }
-
   private async clearComposer(page: Page, composer: Locator): Promise<void> {
     try {
       await composer.fill('', { timeout: 3_000 });
@@ -1152,50 +1177,6 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       }
     }
     return null;
-  }
-
-  /** After the single Send click: CONFIRMED only on exact evidence; explicit failure UI -> FAILED; otherwise UNCERTAIN. */
-  private async awaitConfirmation(page: Page, scope: Scope, container: Locator | null, composer: Locator, body: string, submittedAt: string): Promise<LinkedInSendResult> {
-    const deadline = Date.now() + 25_000;
-    let composerEmptied = false;
-    try {
-      while (Date.now() < deadline) {
-        const bodies = await this.threadMessageBodies(scope, container);
-        if (bodies.some((t) => messageTextMatches(t, body))) {
-          const confirmedAt = new Date().toISOString();
-          const threadUrl = await this.threadUrl(page, scope, container);
-          const state = await this.safeInspect(page);
-          return { outcome: 'CONFIRMED', code: 'CONFIRMED', accountState: state.state, threadUrl, submittedAt, confirmedAt, message: 'The exact message is visible in the conversation.' };
-        }
-        for (const selector of LINKEDIN_SELECTORS.sendFailure) {
-          const failure = (container ?? scope.locator('body')).locator(selector).filter({ visible: true }).first();
-          if ((await failure.count().catch(() => 0)) > 0) {
-            const state = await this.safeInspect(page);
-            return { outcome: 'FAILED', code: 'SEND_REJECTED', accountState: state.state, message: 'LinkedIn reported the message was not sent.' };
-          }
-        }
-        if (!composerEmptied) composerEmptied = !(await composer.innerText().catch(() => body)).trim();
-        await this.pause(500);
-      }
-    } catch (err) {
-      if (/closed/i.test(describeError(err))) {
-        this.context = null;
-        return { outcome: 'UNCERTAIN', code: 'BROWSER_LOST_AFTER_SUBMIT', accountState: 'DISCONNECTED', submittedAt, message: 'The browser closed after Send was clicked; delivery could not be verified.' };
-      }
-    }
-    const state = await this.safeInspect(page);
-    if (state.state !== 'CONNECTED') {
-      return { outcome: 'UNCERTAIN', code: 'STATE_CHANGED_AFTER_SUBMIT', accountState: state.state, submittedAt, message: `LinkedIn switched to ${state.state} after Send was clicked; delivery could not be verified.` };
-    }
-    return {
-      outcome: 'UNCERTAIN',
-      code: composerEmptied ? 'EVIDENCE_AMBIGUOUS' : 'CONFIRMATION_TIMEOUT',
-      accountState: state.state,
-      submittedAt,
-      message: composerEmptied
-        ? 'The composer emptied after Send but the message could not be found in the thread within 25 s. Check LinkedIn manually.'
-        : 'No evidence of the message appeared in the thread within 25 s after Send. Check LinkedIn manually.'
-    };
   }
 
   /**

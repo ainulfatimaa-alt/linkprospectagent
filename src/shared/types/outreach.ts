@@ -67,6 +67,8 @@ export type SendBlockReason =
   | 'CONVERSATION_ADVANCED'
   /** The composer already contained text that is not the exact draft; nothing was typed or sent. */
   | 'COMPOSER_NOT_EMPTY'
+  /** LinkedIn kept replacing the composer while the page finished loading; nothing was typed or sent. Transient: retried on a later cycle, never counted as a failed send. */
+  | 'COMPOSER_UNSTABLE'
   /** The thread's message history could not be settled to a stable result (empty-or-not) within the bounded poll window; never treated as proof of an empty thread. Transient: retryable. */
   | 'CONVERSATION_HISTORY_UNCLEAR'
   | 'DO_NOT_CONTACT'
