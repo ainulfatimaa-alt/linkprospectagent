@@ -63,6 +63,19 @@ export const AppSettingsSchema = z.object({
   followUpRequireApproval: z.boolean().default(true),
   /** A reply inside this window counts as an active conversation (no cold follow-up). */
   activeConversationWindowHours: z.number().int().min(1).max(24 * 30).default(72),
+  /**
+   * Automatic replies to inbound LinkedIn messages. OFF by default: when it is
+   * off, inbound messages are still detected, reconciled and (where the
+   * existing behaviour does so) drafted, but nothing is ever sent
+   * automatically. Only inbound messages that pass every eligibility and
+   * safety check can auto-send when it is on; anything uncertain, sensitive or
+   * unsupported is routed to review instead.
+   */
+  autoReplyToInbound: z.boolean().default(false),
+  /** Bounded regeneration: after this many drafts fail validation the reply is parked for review, never retried forever. */
+  autoReplyMaxDraftAttempts: z.number().int().min(1).max(5).default(2),
+  /** How much recent settled conversation the reply model is given, newest last. */
+  autoReplyHistoryMessages: z.number().int().min(2).max(40).default(12),
   connectionSyncBatchSize: z.number().int().min(5).max(100).default(25),
   conversationSyncBatchSize: z.number().int().min(1).max(25).default(8),
   connectionSyncBatchDelaySeconds: z.number().int().min(10).max(3600).default(30),

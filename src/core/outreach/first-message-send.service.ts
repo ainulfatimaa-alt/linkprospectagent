@@ -8,6 +8,8 @@ import type { MessageRepository } from '../database/repositories/message.reposit
 import type { ProspectRepository } from '../database/repositories/prospect.repository';
 import type { ConversationRepository } from '../database/repositories/conversation.repository';
 import type { FollowUpRepository } from '../database/repositories/followup.repository';
+import type { ReplyCandidateRepository } from '../database/repositories/reply-candidate.repository';
+import type { ReplyCandidate } from '../../shared/types/replies';
 import type { ConnectionRepository } from '../database/repositories/connection.repository';
 import type { FirstMessageSendResult, MessageRecord, SendBlockReason, SendMode, SendTrigger } from '../../shared/types/outreach';
 import type { FollowUpCandidate } from '../../shared/types/connections';
@@ -41,6 +43,8 @@ export interface OutboundSendDeps {
   messages: MessageRepository;
   conversations: ConversationRepository;
   followUps: FollowUpRepository;
+  /** Durable inbound -> reply linkage (REPLY mode). */
+  replies: ReplyCandidateRepository;
   connections: ConnectionRepository;
   activity: ActivityService;
   /** Shared browser lock: sends and connection-sync batches never overlap. */
@@ -63,9 +67,13 @@ interface SendJob {
   prospect: ProspectRecord;
   message: MessageRecord;
   candidate: FollowUpCandidate | null;
+  /** REPLY mode: the inbound message this send answers. */
+  replyCandidate?: ReplyCandidate | null;
 }
 
-type LoadedJob = { job: { mode: SendMode; prospect: ProspectRecord; message: MessageRecord | null; candidate: FollowUpCandidate | null } } | { error: FirstMessageSendResult };
+type LoadedJob =
+  | { job: { mode: SendMode; prospect: ProspectRecord; message: MessageRecord | null; candidate: FollowUpCandidate | null; replyCandidate?: ReplyCandidate | null } }
+  | { error: FirstMessageSendResult };
 
 /**
  * THE guarded send path for every outbound LinkedIn message. Manual "Send
@@ -122,6 +130,23 @@ export class OutboundSendService {
   }
 
   /**
+   * Send the drafted automatic reply for one inbound message, through exactly
+   * the same guarded path as a first message or a follow-up: same lock, same
+   * pre-send policy, same stabilised composer, same CONFIRMED / BLOCKED /
+   * FAILED / UNCERTAIN semantics. There is no reply-specific click path.
+   */
+  async sendReply(replyCandidateId: number, trigger: SendTrigger): Promise<FirstMessageSendResult> {
+    return this.run('REPLY', trigger, (): LoadedJob => {
+      const replyCandidate = this.deps.replies.get(replyCandidateId);
+      if (!replyCandidate) return { error: this.blocked('REPLY', 0, null, 'PROSPECT_NOT_FOUND', 'Reply candidate not found.', trigger, null) };
+      const prospect = this.deps.prospects.get(replyCandidate.prospectId);
+      if (!prospect) return { error: this.blocked('REPLY', replyCandidate.prospectId, null, 'PROSPECT_NOT_FOUND', BLOCK_MESSAGE.PROSPECT_NOT_FOUND, trigger, null) };
+      const draft = replyCandidate.draftMessageId ? this.deps.messages.get(replyCandidate.draftMessageId) : null;
+      return { job: { mode: 'REPLY', prospect, message: draft, candidate: null, replyCandidate } };
+    });
+  }
+
+  /**
    * Manual review of an UNCERTAIN send. 'sent' = the operator saw the
    * message in LinkedIn (it becomes CONFIRMED and counts today);
    * 'not_sent' = it is not there (becomes FAILED so it may be sent again).
@@ -171,11 +196,12 @@ export class OutboundSendService {
       const loaded = load();
       if ('error' in loaded) return loaded.error;
       const { prospect, candidate } = loaded.job;
+      const replyCandidate = loaded.job.replyCandidate ?? null;
       const draft = loaded.job.message;
 
       // Live LinkedIn re-check (never opens the browser; applies the pause policy on challenges).
       const session = await this.deps.session.verifyForAutomation();
-      const decision = this.evaluate(mode, prospect, draft, candidate, trigger, session, true);
+      const decision = this.evaluate(mode, prospect, draft, candidate, trigger, session, true, replyCandidate);
       if (!decision.allowed || !draft) {
         const reason = decision.reason ?? 'DRAFT_NOT_SENDABLE';
         if (draft) this.deps.messages.markBlocked(draft.id, reason, decision.message);
@@ -191,9 +217,11 @@ export class OutboundSendService {
         return this.blocked(mode, prospect.id, draft.id, 'DRAFT_NOT_SENDABLE', BLOCK_MESSAGE.DRAFT_NOT_SENDABLE, trigger, session.state, startedAt);
       }
 
-      const job: SendJob = { mode, prospect, message: draft, candidate };
+      const job: SendJob = { mode, prospect, message: draft, candidate, replyCandidate };
       const who = prospect.fullName || prospect.linkedinProfileUrl;
-      this.deps.activity.info('linkedin', mode === 'FOLLOW_UP' ? OUTREACH_ACTIONS.FOLLOWUP_SEND_STARTED : OUTREACH_ACTIONS.FIRST_MESSAGE_SEND_STARTED, `Sending ${mode === 'FOLLOW_UP' ? `follow-up (stage ${draft.stage})` : `first message v${draft.version}`} to ${who} (${trigger}).`, {
+      const startedAction = mode === 'FOLLOW_UP' ? OUTREACH_ACTIONS.FOLLOWUP_SEND_STARTED : mode === 'REPLY' ? OUTREACH_ACTIONS.REPLY_SEND_STARTED : OUTREACH_ACTIONS.FIRST_MESSAGE_SEND_STARTED;
+      const what = mode === 'FOLLOW_UP' ? `follow-up (stage ${draft.stage})` : mode === 'REPLY' ? 'automatic reply' : `first message v${draft.version}`;
+      this.deps.activity.info('linkedin', startedAction, `Sending ${what} to ${who} (${trigger}).`, {
         entityType: 'prospect',
         entityId: String(prospect.id),
         metadata: { prospectId: prospect.id, messageId: draft.id, candidateId: candidate?.id ?? null, trigger, mode, fingerprint: draft.sendFingerprint }
@@ -205,7 +233,12 @@ export class OutboundSendService {
           { profileUrl: urlCheck.value.url, expectedFullName: prospect.fullName, expectedFirstName: prospect.firstName },
           draft.messageText,
           draft.sendFingerprint ?? '',
-          { mode, expectedLastOutboundText: mode === 'FOLLOW_UP' ? (candidate?.lastOutboundText ?? this.deps.messages.lastConfirmedOutbound(prospect.id)?.messageText ?? null) : null }
+          {
+            mode,
+            expectedLastOutboundText: mode === 'FOLLOW_UP' ? (candidate?.lastOutboundText ?? this.deps.messages.lastConfirmedOutbound(prospect.id)?.messageText ?? null) : null,
+            // REPLY: the frozen inbound this draft answers. The provider refuses to send if it is no longer the last message.
+            expectedLastInboundText: mode === 'REPLY' ? (replyCandidate?.inboundText ?? null) : null
+          }
         );
       } catch (err) {
         // The provider contract says it never throws; if it does we cannot know whether a click happened.
@@ -229,7 +262,16 @@ export class OutboundSendService {
     }
   }
 
-  private evaluate(mode: SendMode, prospect: ProspectRecord | null, draft: MessageRecord | null, candidate: FollowUpCandidate | null, trigger: SendTrigger, session: ReturnType<LinkedInSessionService['getStatus']>, lockHeldByUs = false): PreSendDecision {
+  private evaluate(
+    mode: SendMode,
+    prospect: ProspectRecord | null,
+    draft: MessageRecord | null,
+    candidate: FollowUpCandidate | null,
+    trigger: SendTrigger,
+    session: ReturnType<LinkedInSessionService['getStatus']>,
+    lockHeldByUs = false,
+    replyCandidate: ReplyCandidate | null = null
+  ): PreSendDecision {
     const now = this.now();
     const ramp = this.deps.dailyCounter.getStatus(now);
     const counter = this.deps.counters.get(ramp.businessDate);
@@ -237,7 +279,20 @@ export class OutboundSendService {
     const lastAttempt = latestIso(counter?.last_send_attempt_at ?? null, counter?.last_message_sent_at ?? null);
 
     let followUp: PreSendDecision | null = null;
+    let reply: PreSendDecision | null = null;
     let unansweredInbound = false;
+    if (mode === 'REPLY' && prospect) {
+      // A reply needs a live unanswered inbound. The database view is checked here; the live thread is checked again
+      // inside the provider immediately before anything is typed.
+      const lastOut = this.deps.messages.lastConfirmedOutbound(prospect.id);
+      const lastIn = this.deps.messages.lastInbound(prospect.id);
+      unansweredInbound = Boolean(lastIn && (!lastOut || Date.parse(lastIn.sentAt ?? lastIn.createdAt) > Date.parse(lastOut.sentAt ?? lastOut.createdAt)));
+      if (!replyCandidate) reply = { allowed: false, reason: 'NO_DRAFT', message: 'No reply candidate.' };
+      else if (!['DRAFTED', 'FAILED'].includes(replyCandidate.status)) reply = { allowed: false, reason: 'DRAFT_NOT_SENDABLE', message: `The reply candidate is ${replyCandidate.status}; only a DRAFTED reply can be sent.` };
+      else if (replyCandidate.decisionMode !== 'AUTO_REPLY' && trigger === 'scheduler') reply = { allowed: false, reason: 'REQUIRES_REVIEW', message: 'This reply is marked for operator approval, not automatic sending.' };
+      else if (this.deps.replies.isHandled(prospect.id, replyCandidate.inboundFingerprint)) reply = { allowed: false, reason: 'INBOUND_ALREADY_ANSWERED', message: BLOCK_MESSAGE.INBOUND_ALREADY_ANSWERED };
+      else reply = { allowed: true, reason: null, message: 'Reply candidate is eligible.' };
+    }
     if (mode === 'FOLLOW_UP' && prospect) {
       const lastOut = this.deps.messages.lastConfirmedOutbound(prospect.id);
       const lastIn = this.deps.messages.lastInbound(prospect.id);
@@ -279,6 +334,8 @@ export class OutboundSendService {
       prospect: prospect ? { status: prospect.status, conversationStage: prospect.conversationStage, doNotContact: prospect.doNotContact, requiresReview: prospect.requiresReview } : null,
       unansweredInbound,
       followUp: followUp ? { eligible: followUp.allowed, reason: followUp.reason, message: followUp.message } : null,
+      autoReplyEnabled: s.autoReplyToInbound,
+      reply: reply ? { eligible: reply.allowed, reason: reply.reason, message: reply.message } : null,
       draft: draft ? { status: draft.status, fingerprint: draft.sendFingerprint } : null,
       hasConfirmedFirstMessage: prospect ? this.deps.messages.hasConfirmedFirstMessage(prospect.id) : false,
       hasUncertainFirstMessage: prospect ? this.deps.messages.hasOutboundInSendPath(prospect.id) && !(draft && draft.status === 'sending') : false,
@@ -291,11 +348,11 @@ export class OutboundSendService {
   }
 
   private persistOutcome(job: SendJob, result: LinkedInSendResult, trigger: SendTrigger, startedAt: string): FirstMessageSendResult {
-    const { mode, prospect, message: draft, candidate } = job;
+    const { mode, prospect, message: draft, candidate, replyCandidate } = job;
     const nowIso = this.now().toISOString();
     const base = { prospectId: prospect.id, messageId: draft.id, trigger, mode, at: nowIso, accountState: result.accountState } as const;
     const who = prospect.fullName || prospect.linkedinProfileUrl;
-    const label = mode === 'FOLLOW_UP' ? 'Follow-up' : 'First message';
+    const label = mode === 'FOLLOW_UP' ? 'Follow-up' : mode === 'REPLY' ? 'Automatic reply' : 'First message';
     const campaign = this.deps.campaignForProspect?.(prospect.id) ?? null;
     const meta = {
       prospectId: prospect.id,
@@ -315,7 +372,9 @@ export class OutboundSendService {
     const A = OUTREACH_ACTIONS;
     const actions = mode === 'FOLLOW_UP'
       ? { sent: A.FOLLOWUP_SENT, failed: A.FOLLOWUP_FAILED, uncertain: A.FOLLOWUP_UNCERTAIN }
-      : { sent: A.FIRST_MESSAGE_SENT, failed: A.FIRST_MESSAGE_FAILED, uncertain: A.FIRST_MESSAGE_UNCERTAIN };
+      : mode === 'REPLY'
+        ? { sent: A.REPLY_SENT, failed: A.REPLY_FAILED, uncertain: A.REPLY_UNCERTAIN }
+        : { sent: A.FIRST_MESSAGE_SENT, failed: A.FIRST_MESSAGE_FAILED, uncertain: A.FIRST_MESSAGE_UNCERTAIN };
 
     switch (result.outcome) {
       case 'CONFIRMED': {
@@ -335,6 +394,10 @@ export class OutboundSendService {
       case 'FAILED': {
         this.deps.messages.markFailed(draft.id, result.code, result.message);
         if (candidate) this.deps.followUps.setStatus(candidate.id, 'FAILED', `${result.code}: ${result.message}`);
+        if (replyCandidate) {
+          this.deps.replies.incrementAttempts(replyCandidate.id);
+          this.deps.replies.setStatus(replyCandidate.id, 'FAILED', `${result.code}: ${result.message}`);
+        }
         this.deps.prospects.recordAction(prospect.id, actions.failed, nowIso);
         this.deps.activity.error('linkedin', actions.failed, `${label} to ${who} failed (${result.code}): ${result.message}`, { entityType: 'prospect', entityId: String(prospect.id), metadata: meta });
         this.maybeLogSendPaused(result.accountState, who);
@@ -347,6 +410,11 @@ export class OutboundSendService {
         if (candidate) {
           this.deps.followUps.incrementAttempts(candidate.id);
           this.deps.followUps.setStatus(candidate.id, 'UNCERTAIN', `${result.code}: ${result.message}`);
+        }
+        if (replyCandidate) {
+          // Terminal: the reply may have been delivered, so it is never retried and never re-drafted.
+          this.deps.replies.incrementAttempts(replyCandidate.id);
+          this.deps.replies.setStatus(replyCandidate.id, 'UNCERTAIN', `${result.code}: ${result.message}`);
         }
         this.deps.prospects.recordAction(prospect.id, actions.uncertain, nowIso);
         this.deps.activity.warning('linkedin', actions.uncertain, `${label} to ${who} is UNCERTAIN (${result.code}): ${result.message} Check LinkedIn manually and resolve it; it will not be retried automatically.`, {
@@ -369,13 +437,14 @@ export class OutboundSendService {
         });
         if (mode === 'FIRST_MESSAGE' && VERIFICATION_BLOCK_CODES.has(code)) this.flagForReview(prospect, code, result.message, trigger, mode);
         if (mode === 'FOLLOW_UP' && candidate) this.handleFollowUpBlock(prospect, candidate, draft, code, result, trigger);
+        if (mode === 'REPLY' && replyCandidate) this.handleReplyBlock(prospect, replyCandidate, draft, code, result, trigger);
         return this.blocked(mode, prospect.id, draft.id, code, result.message, trigger, result.accountState, startedAt);
       }
     }
   }
 
   private applyConfirmed(job: SendJob, sentAt: string, confirmedAt: string, threadUrl: string | null): ReturnType<DailyCounterService['getStatus']> {
-    const { mode, prospect, message: draft, candidate } = job;
+    const { mode, prospect, message: draft, candidate, replyCandidate } = job;
     const ramp = this.deps.dailyCounter.getStatus(this.now());
     const businessDate = toBusinessDate(new Date(sentAt), ramp.businessTimezone);
     this.deps.messages.markSent(draft.id, { sentAt, confirmedAt, businessDate });
@@ -389,10 +458,17 @@ export class OutboundSendService {
     this.deps.conversations.markOutboundSent(conversation.id, stage, sentAt, threadUrl);
     this.deps.prospects.setStage(prospect.id, stage);
     this.deps.prospects.setStatus(prospect.id, 'messaged');
-    this.deps.prospects.recordAction(prospect.id, mode === 'FOLLOW_UP' ? OUTREACH_ACTIONS.FOLLOWUP_SENT : OUTREACH_ACTIONS.FIRST_MESSAGE_SENT, confirmedAt);
+    this.deps.prospects.recordAction(prospect.id, mode === 'FOLLOW_UP' ? OUTREACH_ACTIONS.FOLLOWUP_SENT : mode === 'REPLY' ? OUTREACH_ACTIONS.REPLY_SENT : OUTREACH_ACTIONS.FIRST_MESSAGE_SENT, confirmedAt);
     if (candidate) {
       this.deps.followUps.incrementAttempts(candidate.id);
       this.deps.followUps.setStatus(candidate.id, 'SENT', null);
+    }
+    if (replyCandidate) {
+      // The inbound is now answered: terminal SENT, so it can never collect a second automatic reply.
+      this.deps.replies.incrementAttempts(replyCandidate.id);
+      this.deps.replies.setStatus(replyCandidate.id, 'SENT', null);
+      // The conversation no longer has an unread reply waiting for the operator.
+      this.deps.conversations.applyHistory(conversation.id, { stage, lastMessageAt: sentAt, lastInboundAt: replyCandidate.inboundAt, unreadReply: false, status: 'awaiting_reply', threadId: threadUrl });
     }
     const connection = this.deps.connections.getByProspect(prospect.id);
     if (connection) this.deps.connections.setStateAndAction(connection.id, 'OUTBOUND_NO_REPLY', 'followup_candidate', `Outbound stage ${stage} confirmed by the app on ${businessDate}.`);
@@ -436,6 +512,49 @@ export class OutboundSendService {
     if (trigger === 'scheduler' && VERIFICATION_BLOCK_CODES.has(code)) {
       this.deps.followUps.setStatus(candidate.id, 'REQUIRES_REVIEW', `${code}: ${result.message}`);
       this.flagForReview(prospect, code, result.message, trigger, 'FOLLOW_UP');
+    }
+  }
+
+  /**
+   * Reply-specific handling of a browser-path block. The live settled thread is
+   * authoritative, exactly as for follow-ups:
+   *  - INBOUND_ALREADY_ANSWERED: the conversation ends with an outbound message,
+   *    so this inbound has been answered - typically because the operator
+   *    replied on LinkedIn by hand. This is THE reconciliation path for the
+   *    replies that were already waiting in the UI: the candidate is closed as
+   *    SKIPPED (handled), the observed thread is pushed through the normal
+   *    classification routing, nothing is sent and nothing is flagged.
+   *  - INBOUND_SUPERSEDED: a newer inbound arrived after drafting; the frozen
+   *    draft is withdrawn and a fresh candidate will be detected for the new
+   *    message on a later cycle.
+   *  - deterministic contradictions (recipient/thread mismatch, empty thread):
+   *    parked REQUIRES_REVIEW so nothing retries them automatically.
+   *  - transient blocks (unsettled history, composer instability, state
+   *    unknown, pacing) leave the candidate DRAFTED and retryable.
+   */
+  private handleReplyBlock(prospect: ProspectRecord, replyCandidate: ReplyCandidate, draft: MessageRecord, code: SendBlockReason, result: LinkedInSendResult, trigger: SendTrigger): void {
+    const who = prospect.fullName || prospect.linkedinProfileUrl;
+    const observed = result.outcome === 'BLOCKED' ? (result.observedThread ?? null) : null;
+    if (code === 'INBOUND_ALREADY_ANSWERED' || code === 'INBOUND_SUPERSEDED') {
+      this.deps.messages.markSuperseded(draft.id);
+      this.deps.replies.setStatus(replyCandidate.id, 'SKIPPED', `${code}: ${result.message}`);
+      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.REPLY_SKIPPED, `Automatic reply to ${who} withdrawn before sending (${code}): ${result.message}`, {
+        entityType: 'prospect',
+        entityId: String(prospect.id),
+        metadata: { prospectId: prospect.id, replyCandidateId: replyCandidate.id, messageId: draft.id, code, trigger, observedMessages: observed?.length ?? null }
+      });
+      if (observed && this.deps.reclassifyFromThread) {
+        this.deps.reclassifyFromThread(prospect.id, observed, result.outcome === 'BLOCKED' ? (result.threadUrl ?? null) : null);
+      }
+      return;
+    }
+    if (VERIFICATION_BLOCK_CODES.has(code)) {
+      this.deps.replies.setStatus(replyCandidate.id, 'REQUIRES_REVIEW', `${code}: ${result.message}`);
+      this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.REPLY_NEEDS_REVIEW, `Automatic reply to ${who} parked for review (${code}): ${result.message}`, {
+        entityType: 'prospect',
+        entityId: String(prospect.id),
+        metadata: { prospectId: prospect.id, replyCandidateId: replyCandidate.id, code, trigger }
+      });
     }
   }
 

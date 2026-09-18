@@ -128,7 +128,8 @@ describe('follow-up sending through the guarded path (FOLLOW_UP mode)', () => {
     expect(r.outcome).toBe('CONFIRMED');
     expect(r.mode).toBe('FOLLOW_UP');
     expect(h.provider.sendCalls).toHaveLength(1);
-    expect(h.provider.sendCalls[0].options).toEqual({ mode: 'FOLLOW_UP', expectedLastOutboundText: PRIOR });
+    // A follow-up continues a specific outbound message and carries no inbound expectation (that is the REPLY mode's).
+    expect(h.provider.sendCalls[0].options).toEqual({ mode: 'FOLLOW_UP', expectedLastOutboundText: PRIOR, expectedLastInboundText: null });
     expect(h.provider.sendCalls[0].target.expectedFullName).toBe('Jane Doe');
     const p = h.ctx.prospects.get(prospectId);
     expect(p.conversationStage).toBe(2);

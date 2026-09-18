@@ -25,7 +25,14 @@ export type MessageApproach = 'DIRECT' | 'INDIRECT';
 export type SendOutcome = 'CONFIRMED' | 'FAILED' | 'UNCERTAIN' | 'BLOCKED';
 
 /** Explicit send mode. Never inferred from the DOM. */
-export type SendMode = 'FIRST_MESSAGE' | 'FOLLOW_UP';
+/**
+ * FIRST_MESSAGE refuses a thread that already has messages; FOLLOW_UP requires
+ * a thread that still ENDS with the outbound it continues; REPLY answers one
+ * specific inbound message and requires that message to still be the LAST one
+ * in the thread (so a conversation the operator answered by hand is never
+ * answered again).
+ */
+export type SendMode = 'FIRST_MESSAGE' | 'FOLLOW_UP' | 'REPLY';
 
 /**
  * Every reason a send can be refused before the browser is touched (pre-send
@@ -65,6 +72,12 @@ export type SendBlockReason =
   | 'INBOUND_SINCE_DRAFT'
   /** FOLLOW_UP only: a newer outbound message (sent outside the app) is already the last message; the stale draft/candidate is expired and the thread re-classified. */
   | 'CONVERSATION_ADVANCED'
+  /** REPLY only: the thread already ends with an outbound message, so this inbound has been answered (by the operator on LinkedIn, or earlier). Nothing is sent; the row is reconciled as handled. */
+  | 'INBOUND_ALREADY_ANSWERED'
+  /** REPLY only: the contact sent something newer after the reply was drafted; the frozen draft no longer answers the conversation. */
+  | 'INBOUND_SUPERSEDED'
+  /** REPLY only: automatic replies are switched off in Settings. */
+  | 'AUTO_REPLY_DISABLED'
   /** The composer already contained text that is not the exact draft; nothing was typed or sent. */
   | 'COMPOSER_NOT_EMPTY'
   /** LinkedIn kept replacing the composer while the page finished loading; nothing was typed or sent. Transient: retried on a later cycle, never counted as a failed send. */

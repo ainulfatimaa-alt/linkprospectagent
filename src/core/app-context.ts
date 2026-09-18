@@ -10,6 +10,7 @@ import { ConversationRepository } from './database/repositories/conversation.rep
 import { ConnectionRepository } from './database/repositories/connection.repository';
 import { SyncStateRepository } from './database/repositories/sync-state.repository';
 import { SchedulerHaltRepository } from './database/repositories/scheduler-halt.repository';
+import { ReplyCandidateRepository } from './database/repositories/reply-candidate.repository';
 import { FollowUpRepository } from './database/repositories/followup.repository';
 import { ActivityService } from './activity/activity.service';
 import { SettingsService } from './settings/settings.service';
@@ -31,6 +32,7 @@ import { OutreachSchedulerService } from './scheduler/outreach-scheduler.service
 import { CampaignRepository } from './database/repositories/campaign.repository';
 import { CampaignService } from './campaigns/campaign.service';
 import { CampaignReplenishmentService } from './campaigns/replenishment.service';
+import { InboundReplyService } from './replies/inbound-reply.service';
 import { DEFAULT_GROQ_MODEL, OUTREACH_ACTIONS } from '../shared/constants/app';
 
 export interface AppContextOptions {
@@ -78,6 +80,7 @@ export class AppContext {
   readonly connectionRepo: ConnectionRepository;
   readonly syncStateRepo: SyncStateRepository;
   readonly schedulerHaltRepo: SchedulerHaltRepository;
+  readonly replyCandidateRepo: ReplyCandidateRepository;
   readonly followUpRepo: FollowUpRepository;
   readonly followUps: FollowUpService;
   readonly connectionSync: ConnectionSyncService;
@@ -85,6 +88,7 @@ export class AppContext {
   readonly campaignRepo: CampaignRepository;
   readonly campaigns: CampaignService;
   readonly replenishment: CampaignReplenishmentService;
+  readonly replies: InboundReplyService;
 
   private constructor(opts: AppContextOptions, db: AppDatabase) {
     const now = opts.now ?? (() => new Date());
@@ -154,6 +158,7 @@ export class AppContext {
     // Phase 3.5: existing connections, follow-ups. One browser lock is shared by sends and sync batches.
     this.syncStateRepo = new SyncStateRepository(db);
     this.schedulerHaltRepo = new SchedulerHaltRepository(db);
+    this.replyCandidateRepo = new ReplyCandidateRepository(db);
     this.followUpRepo = new FollowUpRepository(db);
     this.followUps = new FollowUpService({
       candidates: this.followUpRepo,
@@ -177,6 +182,7 @@ export class AppContext {
       conversations: this.conversationRepo,
       followUps: this.followUpRepo,
       syncState: this.syncStateRepo,
+      replies: this.replyCandidateRepo,
       settings: this.settings,
       session: this.linkedinSession,
       dailyCounter: this.dailyCounter,
@@ -196,6 +202,7 @@ export class AppContext {
       messages: this.messageRepo,
       conversations: this.conversationRepo,
       followUps: this.followUpRepo,
+      replies: this.replyCandidateRepo,
       connections: this.connectionRepo,
       activity: this.activity,
       lock: this.sendLock,
@@ -224,6 +231,19 @@ export class AppContext {
       waitFn: opts.timers?.waitFn
     });
     connectionSyncRef = this.connectionSync;
+    this.replies = new InboundReplyService({
+      replies: this.replyCandidateRepo,
+      messages: this.messageRepo,
+      prospects: this.prospectRepo,
+      conversations: this.conversationRepo,
+      connections: this.connectionRepo,
+      followUps: this.followUpRepo,
+      persona: this.persona,
+      settings: this.settings,
+      groq: this.groq,
+      activity: this.activity,
+      now
+    });
     this.replenishment = new CampaignReplenishmentService({
       campaigns: this.campaigns,
       connectionSync: this.connectionSync,
@@ -244,6 +264,7 @@ export class AppContext {
       followUps: this.followUps,
       campaigns: this.campaigns,
       haltState: this.schedulerHaltRepo,
+      replies: this.replies,
       replenishment: this.replenishment,
       activity: this.activity,
       now,

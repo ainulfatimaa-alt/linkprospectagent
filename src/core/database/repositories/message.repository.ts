@@ -122,6 +122,18 @@ export interface NewFollowUpDraft {
   sendFingerprint: string;
 }
 
+/** A drafted automatic reply. Linkage to the inbound lives on the reply candidate (draft_message_id). */
+export interface NewReplyDraft {
+  prospectId: number;
+  conversationId: number | null;
+  /** Stage this message would reach when confirmed. */
+  stage: number;
+  messageText: string;
+  reasoningSummary: string;
+  generation: DraftGenerationMeta;
+  sendFingerprint: string;
+}
+
 export interface ImportedHistoryMessage {
   prospectId: number;
   conversationId: number | null;
@@ -251,6 +263,35 @@ export class MessageRepository {
     });
     const id = run(draft);
     const created = this.get(id);
+    if (!created) throw new Error('Message row missing after insert');
+    return created;
+  }
+
+  /**
+   * Insert a drafted automatic reply (message_type 'reply'). The caller
+   * supersedes any previous draft for the same inbound first, so an inbound
+   * never has two live reply drafts.
+   */
+  insertReplyDraft(draft: NewReplyDraft): MessageRecord {
+    const result = this.db
+      .prepare(
+        `INSERT INTO linkedin_messages
+           (prospect_id, conversation_id, direction, message_type, stage, body, reasoning_summary,
+            generation_json, version, send_fingerprint, send_status, generated_by_ai)
+         VALUES
+           (@prospect_id, @conversation_id, 'outbound', 'reply', @stage, @body, @reasoning_summary,
+            @generation_json, 1, @send_fingerprint, 'draft', 1)`
+      )
+      .run({
+        prospect_id: draft.prospectId,
+        conversation_id: draft.conversationId,
+        stage: draft.stage,
+        body: draft.messageText,
+        reasoning_summary: draft.reasoningSummary,
+        generation_json: JSON.stringify(draft.generation),
+        send_fingerprint: draft.sendFingerprint
+      });
+    const created = this.get(Number(result.lastInsertRowid));
     if (!created) throw new Error('Message row missing after insert');
     return created;
   }

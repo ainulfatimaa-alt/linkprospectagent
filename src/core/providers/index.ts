@@ -33,6 +33,8 @@ export interface LinkedInSendTarget {
 export interface LinkedInSendOptions {
   mode: SendMode;
   expectedLastOutboundText?: string | null;
+  /** REPLY only: the inbound message being answered. The settled thread must still END with it. */
+  expectedLastInboundText?: string | null;
 }
 
 /**

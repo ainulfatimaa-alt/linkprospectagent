@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { AppContext } from '../../src/core/app-context';
 import { PhaseNotAvailableError } from '../../src/core/errors';
 import { checkFollowUpThread } from '../../src/core/linkedin/followup-thread-check';
+import { checkReplyThread } from '../../src/core/linkedin/reply-thread-check';
 import type {
   LinkedInConnectionsCursor,
   LinkedInConnectionsPage,
@@ -97,6 +98,11 @@ export class FakeLinkedInProvider implements LinkedInProvider {
         const check = checkFollowUpThread(thread, options.expectedLastOutboundText);
         if (!check.ok) return { outcome: 'BLOCKED', code: check.code, accountState: this.state, message: `fake ${check.code}`, observedThread: thread, threadUrl: `https://www.linkedin.com/messaging/thread/${slug}/` };
       }
+      if (options.mode === 'REPLY') {
+        // Same send-time rule the real provider applies: the inbound being answered must still be the last message.
+        const check = checkReplyThread(thread, options.expectedLastInboundText);
+        if (!check.ok) return { outcome: 'BLOCKED', code: check.code, accountState: this.state, message: `fake ${check.code}`, observedThread: thread, threadUrl: `https://www.linkedin.com/messaging/thread/${slug}/` };
+      }
     }
     return this.sendScript({ target, body, fingerprint, options });
   }
@@ -153,6 +159,11 @@ export class FakeGroq {
       inferredClaims: [],
       ...overrides
     };
+  }
+
+  /** A sensible reply draft: answers the contact, adds no facts, pushes no CTA. */
+  static goodReply(message = 'Happy to - the short version is that we help UAE teams keep their outbound consistent. What part is most useful for you?'): { message: string; reasoningSummary: string } {
+    return { message, reasoningSummary: 'Answers the question directly and asks one light follow-up; no new facts introduced.' };
   }
 
   fetch: typeof fetch = async (_url, init) => {

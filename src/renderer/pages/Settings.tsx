@@ -289,6 +289,29 @@ export function SettingsPage(): JSX.Element {
                 </div>
               </Panel>
 
+              <Panel
+                title="Replies to inbound messages"
+                hint="Separate from auto-send first messages and from auto-send no-reply follow-ups. Inbound messages are always detected and reconciled - if you have already replied on LinkedIn yourself, that conversation is closed and never answered again."
+              >
+                <div className="form-grid">
+                  <div className="span-2">
+                    <Toggle
+                      id="autoReplyToInbound"
+                      label="Auto-reply to inbound messages"
+                      checked={form.autoReplyToInbound}
+                      onChange={(v) => set('autoReplyToInbound', v)}
+                      help="When enabled, eligible inbound LinkedIn messages may be replied to automatically without approval. Only safe, clearly unanswered messages qualify: opt-outs stop outreach instead of being answered, and anything sensitive, ambiguous or needing facts that are not configured is routed to review. Replies share the same daily limit, active hours and send interval as all other outbound messages."
+                    />
+                  </div>
+                  <Field label="Max reply generation attempts" htmlFor="autoReplyMaxDraftAttempts">
+                    <NumberInput id="autoReplyMaxDraftAttempts" value={form.autoReplyMaxDraftAttempts} min={1} max={5} onChange={(v) => set('autoReplyMaxDraftAttempts', v)} />
+                  </Field>
+                  <Field label="Conversation messages given to the model" htmlFor="autoReplyHistoryMessages">
+                    <NumberInput id="autoReplyHistoryMessages" value={form.autoReplyHistoryMessages} min={2} max={40} onChange={(v) => set('autoReplyHistoryMessages', v)} />
+                  </Field>
+                </div>
+              </Panel>
+
               <Panel title="Follow-ups and existing connections" hint="Follow-ups are never sent automatically in this phase; these rules decide which candidates may be drafted and sent by you. The daily ramp below counts first messages AND follow-ups together.">
                 <div className="form-grid">
                   <div className="span-2">

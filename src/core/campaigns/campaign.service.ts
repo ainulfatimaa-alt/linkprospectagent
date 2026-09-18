@@ -8,6 +8,7 @@ import type { ProspectRepository } from '../database/repositories/prospect.repos
 import type { MessageRepository } from '../database/repositories/message.repository';
 import type { ConversationRepository } from '../database/repositories/conversation.repository';
 import type { FollowUpRepository } from '../database/repositories/followup.repository';
+import type { ReplyCandidateRepository } from '../database/repositories/reply-candidate.repository';
 import type { SyncStateRepository } from '../database/repositories/sync-state.repository';
 import type {
   CampaignActionResult,
@@ -66,6 +67,8 @@ export interface CampaignServiceDeps {
   messages: MessageRepository;
   conversations: ConversationRepository;
   followUps: FollowUpRepository;
+  /** Inbound reply queue counts for the campaign view (optional: wired after construction). */
+  replies?: ReplyCandidateRepository;
   syncState: SyncStateRepository;
   settings: SettingsService;
   session: LinkedInSessionService;
@@ -174,6 +177,8 @@ export class CampaignService {
       queued: counts.QUEUED,
       ...this.queueSplit(c.id),
       autoSendFollowUps: !c.requireApprovalAfterFirstMessage,
+      autoReplyToInbound: this.deps.settings.get('autoReplyToInbound'),
+      inboundReplies: this.deps.replies?.stats() ?? { waiting: 0, drafted: 0, autoReplied: 0, needsReview: 0, optedOut: 0 },
       optedOut: counts.OPTED_OUT,
       needsReview: counts.NEEDS_REVIEW,
       lastSentAt: ramp.lastMessageSentAt,

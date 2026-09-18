@@ -45,6 +45,7 @@ import { linkedInProfileSlug } from '../../shared/utils/linkedin-url';
 import { isValidTimeZone } from '../../shared/utils/time';
 import { settleThreadHistory, type SettledThreadHistory, type ThreadReadOutcome } from './thread-settle';
 import { checkFollowUpThread } from './followup-thread-check';
+import { checkReplyThread } from './reply-thread-check';
 import { runComposerSend, type ComposerSurface } from './outbound-composer';
 
 export interface LinkedInBrowserLaunchConfig {
@@ -313,6 +314,17 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       const check = checkFollowUpThread(settled.messages, options.expectedLastOutboundText);
       if (!check.ok) {
         tracer.record('5b:followup-thread-block', page, { code: check.code, messages: settled.messages.length, lastDirection: settled.messages[settled.messages.length - 1]?.direction ?? null });
+        await this.clearComposer(page, composer);
+        return { outcome: 'BLOCKED', code: check.code, accountState: state.state, message: check.message, observedThread: settled.messages, threadUrl: settled.threadUrl };
+      }
+    }
+    if (options.mode === 'REPLY') {
+      // Same authority for a reply: the inbound it answers must still be the LAST message. This is what makes a
+      // conversation the operator already answered on LinkedIn come back as INBOUND_ALREADY_ANSWERED instead of
+      // receiving a second answer.
+      const check = checkReplyThread(settled.messages, options.expectedLastInboundText);
+      if (!check.ok) {
+        tracer.record('5b:reply-thread-block', page, { code: check.code, messages: settled.messages.length, lastDirection: settled.messages[settled.messages.length - 1]?.direction ?? null });
         await this.clearComposer(page, composer);
         return { outcome: 'BLOCKED', code: check.code, accountState: state.state, message: check.message, observedThread: settled.messages, threadUrl: settled.threadUrl };
       }

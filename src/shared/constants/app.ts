@@ -101,6 +101,24 @@ export const OUTREACH_ACTIONS = {
   FOLLOWUP_CANDIDATES_ENSURED: 'FOLLOWUP_CANDIDATES_ENSURED',
   /** One-off reviewed maintenance: a historical send the app had recorded as failed was verified delivered and repaired to a confirmed send. */
   HISTORICAL_SEND_REPAIRED: 'HISTORICAL_SEND_REPAIRED',
+  // Automatic replies to inbound messages
+  /** An unanswered inbound message was detected and recorded as a reply candidate. */
+  REPLY_CANDIDATE_CREATED: 'REPLY_CANDIDATE_CREATED',
+  /** A reply was generated and passed validation. */
+  REPLY_DRAFTED: 'REPLY_DRAFTED',
+  /** A generated reply failed validation and was not sent. */
+  REPLY_DRAFT_REJECTED: 'REPLY_DRAFT_REJECTED',
+  REPLY_SEND_STARTED: 'REPLY_SEND_STARTED',
+  REPLY_SENT: 'REPLY_SENT',
+  REPLY_FAILED: 'REPLY_FAILED',
+  REPLY_UNCERTAIN: 'REPLY_UNCERTAIN',
+  REPLY_BLOCKED: 'REPLY_BLOCKED',
+  /** The conversation moved on (the operator answered by hand, or a newer message arrived): nothing was sent. */
+  REPLY_SKIPPED: 'REPLY_SKIPPED',
+  /** The inbound message needs a person; it will not be answered automatically. */
+  REPLY_NEEDS_REVIEW: 'REPLY_NEEDS_REVIEW',
+  /** A clear do-not-contact request: outreach stopped, nothing sent. */
+  REPLY_OPT_OUT: 'REPLY_OPT_OUT',
   FOLLOWUP_SEND_STARTED: 'FOLLOWUP_SEND_STARTED',
   FOLLOWUP_SENT: 'FOLLOWUP_SENT',
   FOLLOWUP_FAILED: 'FOLLOWUP_FAILED',

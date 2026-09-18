@@ -81,6 +81,13 @@ export interface CampaignMetrics {
   followUpsAwaitingApproval: number;
   /** requireApprovalAfterFirstMessage === false. */
   autoSendFollowUps: boolean;
+  /** The `autoReplyToInbound` setting, as it actually is right now. */
+  autoReplyToInbound: boolean;
+  /**
+   * Inbound replies, by what has really happened to them - never "replied"
+   * until a reply was CONFIRMED in the thread.
+   */
+  inboundReplies: { waiting: number; drafted: number; autoReplied: number; needsReview: number; optedOut: number };
   optedOut: number;
   needsReview: number;
   lastSentAt: string | null;
