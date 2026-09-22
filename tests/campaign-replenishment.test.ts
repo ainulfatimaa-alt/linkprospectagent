@@ -261,7 +261,9 @@ describe('automatic campaign replenishment (RUNNING campaign keeps itself suppli
     const k = counts(c);
     expect(k.WAITING_FOR_APPROVAL).toBe(0);
     expect(k.WAITING_FOR_REPLY).toBeGreaterThanOrEqual(1);
-    expect(h.ctx.followUps.list({ limit: 50, offset: 0 }).items.find((x) => x.prospectId === prospect.id)?.status).toBe('NOT_YET_ELIGIBLE'); // 1 h since the operator's reply
+    // The contact replied once, so the operator's answer must NOT restart the no-reply follow-up sequence: no candidate row at all (PROSPECT_HAS_REPLIED).
+    expect(h.ctx.followUps.list({ limit: 50, offset: 0 }).items.find((x) => x.prospectId === prospect.id)).toBeUndefined();
+    expect(h.ctx.messageRepo.countInbound(prospect.id)).toBe(1);
     expect(h.provider.sendCalls.map((s) => s.target.expectedFullName)).not.toContain(prospect.fullName);
     expect(h.ctx.messageRepo.listHistory(prospect.id).filter((m) => m.direction === 'outbound')).toHaveLength(2); // both outbound rows are imported history, none created by the app
     expect(h.ctx.connectionRepo.stats(h.clock.now).replyReconcilePending).toBe(0);

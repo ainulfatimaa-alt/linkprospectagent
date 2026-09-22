@@ -77,6 +77,16 @@ export class FollowUpService {
       conversationState: c.state,
       trigger: 'manual'
     });
+    // A contact who has replied is outside the no-reply sequence for good: no candidate row at all (SKIPPED rows are
+    // not "live", so every re-classification would otherwise insert another one). Logged once per attempt for the audit.
+    if (decision.reason === 'PROSPECT_HAS_REPLIED') {
+      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.FOLLOWUP_SKIPPED, `No follow-up candidate for ${prospect.fullName || prospect.linkedinProfileUrl} (stage ${stage}): ${decision.message}`, {
+        entityType: 'prospect',
+        entityId: String(prospect.id),
+        metadata: { prospectId: prospect.id, stage, reason: decision.reason }
+      });
+      return null;
+    }
     const status: FollowUpStatus = decision.eligible ? 'CANDIDATE' : decision.status === 'SKIPPED' && decision.reason === 'FOLLOWUP_MAX_ATTEMPTS' ? 'SKIPPED' : decision.status;
     try {
       const created = this.deps.candidates.insert({
@@ -183,7 +193,8 @@ export class FollowUpService {
    * the follow-up timing allows. Classification creates candidates only for
    * imported history, so app-sent first messages had no path into the
    * follow-up queue. Skips anything with a live candidate, do-not-contact,
-   * review flag, an unanswered inbound, an UNCERTAIN/in-flight send, a
+   * review flag, ANY inbound message ever (the no-reply sequence is only for
+   * contacts who never replied), an UNCERTAIN/in-flight send, a
    * replied/active/opted-out classification, or a last outbound younger than
    * followUpMinimumHoursAfterOutbound. Returns how many were created.
    */
@@ -194,6 +205,9 @@ export class FollowUpService {
     for (const p of prospects) {
       if (created >= limit) break;
       if (p.conversationStage < 1 || p.doNotContact || p.requiresReview) continue;
+      // Anyone who has ever replied is out of the no-reply sequence (our own reply being the last message does not
+      // bring them back in). Checked before the live-candidate lookup so no row and no activity is produced for them.
+      if (this.deps.messages.countInbound(p.id) > 0) continue;
       if (this.deps.candidates.liveForProspect(p.id)) continue;
       if (this.deps.candidates.hasUncertain(p.id) || this.deps.messages.hasOutboundInSendPath(p.id)) continue;
       const connection = p.connectionId ? this.deps.connections.get(p.connectionId) : this.deps.connections.getByProspect(p.id);
@@ -209,11 +223,15 @@ export class FollowUpService {
     return created;
   }
 
-  /** CANDIDATE rows (due, not yet drafted) for prospects the predicate accepts, oldest candidate first (deterministic). Scheduler drafting input. */
+  /**
+   * CANDIDATE rows (due, not yet drafted) for prospects the predicate accepts, oldest candidate first (deterministic).
+   * Scheduler drafting input. Rows whose prospect has replied are left out: the send path would refuse them anyway,
+   * so no model call is spent on them (existing rows are closed by the operator's reconciliation, not here).
+   */
   listDueForDrafting(accept: (prospectId: number) => boolean, limit: number): FollowUpCandidate[] {
     return this.deps.candidates
       .list({ limit: 200, offset: 0, status: 'CANDIDATE' })
-      .items.filter((c) => accept(c.prospectId) && this.deps.messages.currentFollowUpDraft(c.id) === null)
+      .items.filter((c) => accept(c.prospectId) && this.deps.messages.currentFollowUpDraft(c.id) === null && this.deps.messages.countInbound(c.prospectId) === 0)
       .sort((a, b) => a.id - b.id)
       .slice(0, limit);
   }
@@ -284,6 +302,7 @@ export class FollowUpService {
       sentFollowUps: this.deps.candidates.sentCount(prospect.id),
       duplicateStageCandidate: Boolean(live && live.id !== ctx.excludeCandidateId),
       uncertainPending: this.deps.candidates.hasUncertain(prospect.id) || this.deps.messages.hasOutboundInSendPath(prospect.id),
+      inboundMessageCount: this.deps.messages.countInbound(prospect.id),
       trigger: ctx.trigger
     });
   }

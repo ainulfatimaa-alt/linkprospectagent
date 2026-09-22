@@ -312,6 +312,8 @@ export class OutboundSendService {
         sentFollowUps: this.deps.followUps.sentCount(prospect.id),
         duplicateStageCandidate: false,
         uncertainPending: this.deps.followUps.hasUncertain(prospect.id),
+        // Manual "Send now" and the scheduler alike: a contact who has ever replied is never sent a no-reply follow-up.
+        inboundMessageCount: this.deps.messages.countInbound(prospect.id),
         trigger
       });
       followUp = { allowed: decision.eligible, reason: decision.reason, message: decision.message };
@@ -485,6 +487,11 @@ export class OutboundSendService {
    *    classification routing, so a reply lands in WAITING_FOR_APPROVAL and a
    *    newer outbound becomes the new stage (a fresh candidate is created when
    *    it is due). Nothing is flagged for review: this is routine.
+   *  - PROSPECT_HAS_REPLIED: the live thread holds an inbound message the
+   *    database did not know about yet (anywhere in the thread, not only at the
+   *    end). Same routing: the draft is withdrawn and the observed thread is
+   *    imported, after which the database-level gate keeps the contact out of
+   *    the no-reply sequence permanently.
    *  - other deterministic verification contradictions (mismatch, empty
    *    thread, foreign composer text, bad URL): parked exactly like a first
    *    message - candidate REQUIRES_REVIEW and prospect requiresReview - so the
@@ -494,7 +501,7 @@ export class OutboundSendService {
    */
   private handleFollowUpBlock(prospect: ProspectRecord, candidate: FollowUpCandidate, draft: MessageRecord, code: SendBlockReason, result: LinkedInSendResult, trigger: SendTrigger): void {
     const who = prospect.fullName || prospect.linkedinProfileUrl;
-    if (code === 'INBOUND_SINCE_DRAFT' || code === 'CONVERSATION_ADVANCED') {
+    if (code === 'INBOUND_SINCE_DRAFT' || code === 'CONVERSATION_ADVANCED' || code === 'PROSPECT_HAS_REPLIED') {
       this.deps.messages.markSuperseded(draft.id);
       this.deps.followUps.setStatus(candidate.id, 'SKIPPED', `${code}: ${result.message}`);
       this.deps.activity.info('linkedin', OUTREACH_ACTIONS.FOLLOWUP_SUPERSEDED, `Follow-up to ${who} withdrawn before sending (${code}): ${result.message}`, {

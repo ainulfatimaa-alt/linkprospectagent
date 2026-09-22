@@ -178,6 +178,7 @@ describe('follow-up policy', () => {
     sentFollowUps: 0,
     duplicateStageCandidate: false,
     uncertainPending: false,
+    inboundMessageCount: 0,
     trigger: 'manual'
   };
   const run = (o: Partial<FollowUpPolicyInput>) => evaluateFollowUp({ ...base, ...o });
@@ -204,7 +205,15 @@ describe('follow-up policy', () => {
     ['duplicate stage candidate', { duplicateStageCandidate: true }, 'SKIPPED', 'FOLLOWUP_NOT_ELIGIBLE'],
     ['unknown last outbound time', { lastOutboundAt: null }, 'REQUIRES_REVIEW', 'FOLLOWUP_NOT_ELIGIBLE'],
     ['too soon', { lastOutboundAt: ago(10) }, 'NOT_YET_ELIGIBLE', 'FOLLOWUP_TOO_SOON'],
-    ['scheduler never auto-sends while approval is required', { trigger: 'scheduler' }, 'CANDIDATE', 'FOLLOWUP_NOT_ELIGIBLE']
+    ['scheduler never auto-sends while approval is required', { trigger: 'scheduler' }, 'CANDIDATE', 'FOLLOWUP_NOT_ELIGIBLE'],
+    // The no-reply sequence is only for contacts who never replied: an old, answered inbound (our message is last,
+    // timing and attempts all fine) still blocks, for the manual and the scheduler trigger alike.
+    ['replied earlier, our outbound last (manual)', { inboundMessageCount: 1, lastInboundAt: ago(200) }, 'SKIPPED', 'PROSPECT_HAS_REPLIED'],
+    ['replied earlier, our outbound last (scheduler, approval off)', { inboundMessageCount: 3, lastInboundAt: ago(200), trigger: 'scheduler', followUpRequireApproval: false }, 'SKIPPED', 'PROSPECT_HAS_REPLIED'],
+    ['replied earlier without a recorded timestamp (untimed import)', { inboundMessageCount: 1, lastInboundAt: null }, 'SKIPPED', 'PROSPECT_HAS_REPLIED'],
+    // Ordering: the more specific gates keep their own reason when they apply.
+    ['unanswered inbound wins over the generic replied gate', { inboundMessageCount: 1, lastInboundAt: ago(50) }, 'REQUIRES_REVIEW', 'UNANSWERED_INBOUND'],
+    ['opt-out wins over the generic replied gate', { inboundMessageCount: 1, doNotContact: true }, 'OPTED_OUT', 'DO_NOT_CONTACT']
   ];
   it('allows: the scheduler may send when approval is not required for the prospect (auto-send no-reply follow-ups)', () => {
     const d = run({ trigger: 'scheduler', followUpRequireApproval: false });

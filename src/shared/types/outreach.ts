@@ -72,6 +72,8 @@ export type SendBlockReason =
   | 'INBOUND_SINCE_DRAFT'
   /** FOLLOW_UP only: a newer outbound message (sent outside the app) is already the last message; the stale draft/candidate is expired and the thread re-classified. */
   | 'CONVERSATION_ADVANCED'
+  /** FOLLOW_UP only: the contact has replied at some point in this conversation (any genuine inbound message, however old). The generic no-reply sequence never applies to them again; further contact goes through the reply workflow. */
+  | 'PROSPECT_HAS_REPLIED'
   /** REPLY only: the thread already ends with an outbound message, so this inbound has been answered (by the operator on LinkedIn, or earlier). Nothing is sent; the row is reconciled as handled. */
   | 'INBOUND_ALREADY_ANSWERED'
   /** REPLY only: the contact sent something newer after the reply was drafted; the frozen draft no longer answers the conversation. */

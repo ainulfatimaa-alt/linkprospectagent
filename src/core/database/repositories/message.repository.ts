@@ -377,6 +377,18 @@ export class MessageRepository {
     return row ? rowToRecord(row) : null;
   }
 
+  /**
+   * Genuine inbound messages recorded for this prospect: imported history and
+   * app-observed rows alike, whatever their status, with or without a
+   * timestamp (thread reads triggered from the send path import inbound rows
+   * without one). This is the authoritative "has the contact ever replied?"
+   * signal; connection/conversation `last_inbound_at` columns are NOT (they
+   * stay null for untimed imports).
+   */
+  countInbound(prospectId: number): number {
+    return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_messages WHERE prospect_id = ? AND direction = 'inbound'`).get(prospectId) as { c: number }).c;
+  }
+
   /** Any outbound row (first message or follow-up) currently in the send path for this prospect. */
   hasOutboundInSendPath(prospectId: number): boolean {
     return Boolean(

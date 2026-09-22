@@ -18,6 +18,13 @@ export interface FollowUpPolicyInput {
   duplicateStageCandidate: boolean;
   /** A previous follow-up for this prospect is UNCERTAIN. */
   uncertainPending: boolean;
+  /**
+   * Genuine inbound messages recorded for this prospect (imported history and
+   * app-observed alike; a missing timestamp still counts). Any value above zero
+   * means the contact has replied at some point and the generic no-reply
+   * sequence never applies to them again.
+   */
+  inboundMessageCount: number;
   /** 'manual' = operator clicked Send; 'scheduler' = automatic. */
   trigger: 'manual' | 'scheduler';
 }
@@ -51,6 +58,14 @@ export function evaluateFollowUp(i: FollowUpPolicyInput): FollowUpPolicyDecision
   if (i.conversationState === 'INBOUND_REPLY') return no('REQUIRES_REVIEW', 'UNANSWERED_INBOUND', 'The contact replied; this needs a reply, not a follow-up.');
   if (i.lastInboundAt && i.lastOutboundAt && Date.parse(i.lastInboundAt) > Date.parse(i.lastOutboundAt)) {
     return no('REQUIRES_REVIEW', 'UNANSWERED_INBOUND', 'There is an unanswered inbound message.');
+  }
+  // Invariant: the no-reply sequence is only for contacts who have NEVER replied. Once any genuine inbound message
+  // exists - however old, answered or not, imported or observed, timestamped or not - the contact is out of the
+  // sequence for good. Our own reply becoming the last message in the thread does not restart it (live 2026-09-21:
+  // an auto-reply to a 6-week-old greeting turned into a 72 h "no reply" chase). The more specific gates above keep
+  // their own reasons; this one catches everything they let through.
+  if (i.inboundMessageCount > 0) {
+    return no('SKIPPED', 'PROSPECT_HAS_REPLIED', 'The contact has replied in this conversation; the automatic no-reply follow-up sequence does not apply. Continue through the reply workflow.');
   }
   if (i.conversationState !== 'OUTBOUND_NO_REPLY') return no('SKIPPED', 'FOLLOWUP_NOT_ELIGIBLE', `Follow-ups only apply to OUTBOUND_NO_REPLY conversations (state is ${i.conversationState}).`);
   if (i.uncertainPending) return no('REQUIRES_REVIEW', 'UNCERTAIN_PENDING_REVIEW', 'A previous follow-up is UNCERTAIN and must be resolved first.');

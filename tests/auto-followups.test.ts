@@ -60,7 +60,9 @@ describe('checkFollowUpThread (send-time rule on the settled live thread)', () =
     expect(checkFollowUpThread([], prior.text)).toMatchObject({ ok: false, code: 'NO_EXISTING_CONVERSATION' });
     expect(checkFollowUpThread([out('something else', 50)], prior.text)).toMatchObject({ ok: false, code: 'CONVERSATION_MISMATCH' });
     expect(checkFollowUpThread([prior], prior.text)).toEqual({ ok: true });
-    expect(checkFollowUpThread([inb('hello', 300), prior], prior.text)).toEqual({ ok: true }); // an older inbound is fine
+    // Any inbound anywhere in the thread - even an old, answered one with our message last - takes the contact out of the no-reply sequence.
+    expect(checkFollowUpThread([inb('hello', 300), prior], prior.text)).toMatchObject({ ok: false, code: 'PROSPECT_HAS_REPLIED' });
+    expect(checkFollowUpThread([out('first', 400), inb('hello', 300), out('answer', 250), prior], prior.text)).toMatchObject({ ok: false, code: 'PROSPECT_HAS_REPLIED' });
     expect(checkFollowUpThread([prior, inb('Sure, tell me more', 10)], prior.text)).toMatchObject({ ok: false, code: 'INBOUND_SINCE_DRAFT' });
     expect(checkFollowUpThread([prior, out('Operator typed this by hand', 5)], prior.text)).toMatchObject({ ok: false, code: 'CONVERSATION_ADVANCED' });
     expect(checkFollowUpThread([prior, { direction: null, text: '???', sentAt: null }], prior.text)).toMatchObject({ ok: false, code: 'CONVERSATION_MISMATCH' });

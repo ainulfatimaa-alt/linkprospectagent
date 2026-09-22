@@ -96,6 +96,7 @@ export const BLOCK_MESSAGE: Record<SendBlockReason, string> = {
   CONVERSATION_MISMATCH: 'The open LinkedIn thread does not contain the previous message this follow-up continues.',
   INBOUND_SINCE_DRAFT: 'The contact has sent a newer message since this follow-up was drafted; it needs a reply, not an automated follow-up.',
   CONVERSATION_ADVANCED: 'A newer outbound message is already the last message in the thread; this follow-up no longer fits and was not sent.',
+  PROSPECT_HAS_REPLIED: 'The contact has replied in this conversation; the automatic no-reply follow-up sequence does not apply. Continue through the reply workflow.',
   INBOUND_ALREADY_ANSWERED: 'This message has already been answered (you replied on LinkedIn, or an earlier reply went out); nothing was sent and the conversation was reconciled.',
   INBOUND_SUPERSEDED: 'The contact sent a newer message after this reply was drafted; the draft no longer answers the conversation and was not sent.',
   AUTO_REPLY_DISABLED: 'Automatic replies to inbound messages are switched off in Settings.',
