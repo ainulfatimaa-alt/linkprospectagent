@@ -29,6 +29,8 @@ export const FollowUpDraftSchema = z
 export type FollowUpDraft = z.infer<typeof FollowUpDraftSchema>;
 
 const MAX_ATTEMPTS = 2;
+/** Candidate statuses that still represent unfinished generic follow-up work (same set as the one-time reconciliation). */
+const WITHDRAWABLE_STATUSES: readonly FollowUpStatus[] = ['CANDIDATE', 'NOT_YET_ELIGIBLE', 'DRAFTED', 'REQUIRES_REVIEW', 'FAILED'];
 const REPEAT_PATTERNS = [/\bjust (following|checking|circling|touching) (up|in|back)( again)?\b/i, /\bfollowing up again\b/i, /\bbumping this\b/i, /\bin case (you|this) (missed|got buried)\b/i];
 
 export interface FollowUpServiceDeps {
@@ -66,11 +68,20 @@ export class FollowUpService {
   // Candidates
   // ---------------------------------------------------------------------------
 
-  /** Called by the sync after an OUTBOUND_NO_REPLY classification. Idempotent per prospect + stage. */
-  createFromClassification(prospect: ProspectRecord, connectionId: number | null, conversationId: number | null, c: Classification, summary: string): FollowUpCandidate | null {
+  /**
+   * Called by the sync after an OUTBOUND_NO_REPLY classification. Idempotent per prospect + stage.
+   * `oncePerStage` (read-only refresh): when ANY row already exists for this prospect + stage - including a
+   * terminal SKIPPED / SENT one - it is returned and nothing is inserted, so repeated refreshes never add rows
+   * (e.g. a max-attempts SKIPPED row, which is not "live") and never revive a candidate the operator closed.
+   */
+  createFromClassification(prospect: ProspectRecord, connectionId: number | null, conversationId: number | null, c: Classification, summary: string, options: { oncePerStage?: boolean } = {}): FollowUpCandidate | null {
     const stage = Math.max(c.stage, prospect.conversationStage);
     const existing = this.deps.candidates.liveForProspect(prospect.id);
     if (existing && existing.stage === stage) return existing;
+    if (options.oncePerStage) {
+      const any = this.deps.candidates.latestForProspectStage(prospect.id, stage);
+      if (any) return any;
+    }
     const decision = this.policyFor(prospect, {
       lastOutboundAt: c.lastOutboundAt,
       lastInboundAt: c.lastInboundAt,
@@ -143,6 +154,33 @@ export class FollowUpService {
       },
       summary
     );
+  }
+
+  /**
+   * PROSPECT_HAS_REPLIED applied to rows that already exist: every unfinished generic (`no_reply`) candidate of a
+   * prospect with at least one inbound message is closed SKIPPED and its draft / failed message superseded, so
+   * nothing queued for them looks sendable any more. SENT / UNCERTAIN / SKIPPED / OPTED_OUT rows and manual
+   * candidates are never touched; markSuperseded itself refuses any message that is not draft/failed, so a sent
+   * or uncertain row cannot change. Idempotent: a second call finds nothing to close. Never sends.
+   */
+  withdrawForRepliedProspect(prospectId: number, context: string): FollowUpCandidate[] {
+    const inbound = this.deps.messages.countInbound(prospectId);
+    if (inbound === 0) return [];
+    const reason = `PROSPECT_HAS_REPLIED: the contact has replied (${inbound} inbound message${inbound === 1 ? '' : 's'} on record); the automatic no-reply follow-up sequence does not apply. ${context}`;
+    const closed: FollowUpCandidate[] = [];
+    for (const c of this.deps.candidates.listForProspect(prospectId)) {
+      if (c.followupType !== 'no_reply' || !WITHDRAWABLE_STATUSES.includes(c.status)) continue;
+      const draft = this.deps.messages.currentFollowUpDraft(c.id);
+      if (draft && (draft.status === 'draft' || draft.status === 'failed')) this.deps.messages.markSuperseded(draft.id);
+      this.deps.candidates.setStatus(c.id, 'SKIPPED', reason);
+      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.FOLLOWUP_SKIPPED, `Follow-up candidate #${c.id} (stage ${c.stage}) closed: ${reason}`, {
+        entityType: 'prospect',
+        entityId: String(prospectId),
+        metadata: { candidateId: c.id, prospectId, stage: c.stage, previousStatus: c.status, messageId: draft?.id ?? null, inboundCount: inbound, reason: 'PROSPECT_HAS_REPLIED' }
+      });
+      closed.push(c);
+    }
+    return closed;
   }
 
   cancelForProspect(prospectId: number, status: 'OPTED_OUT' | 'SKIPPED', reason: string): void {

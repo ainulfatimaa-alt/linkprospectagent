@@ -17,6 +17,7 @@ import type {
   ConnectionNextAction,
   ConnectionRecord,
   ConnectionStats,
+  StaleOutboundRefreshReport,
   ConnectionSyncStatus,
   ConversationState,
   ConversationSummary,
@@ -124,6 +125,8 @@ export interface LinkProspectApi {
     runReverifyBatch(batchSize?: number): Promise<IpcResult<ConnectionSyncStatus>>;
     /** One explicit read-only reconcile batch (1-25, default 2): re-reads replied conversations older than 24 h so a manual operator reply on LinkedIn is recorded. */
     runReconcileBatch(batchSize?: number): Promise<IpcResult<ConnectionSyncStatus>>;
+    /** Read-only refresh of stale OUTBOUND_NO_REPLY conversations (batch 1-25, default 10; threshold 0-720 h, default 24). Refuses while a campaign is RUNNING; never sends, drafts or resumes anything. */
+    runStaleOutboundRefresh(request?: { batchSize?: number; olderThanHours?: number }): Promise<IpcResult<StaleOutboundRefreshReport>>;
     getStats(): Promise<IpcResult<ConnectionStats>>;
     list(query?: { limit?: number; offset?: number; state?: ConversationState; nextAction?: ConnectionNextAction; search?: string }): Promise<IpcResult<ConnectionListResult>>;
     setDoNotContact(connectionId: number, on: boolean, reason: string | null): Promise<IpcResult<ConnectionRecord>>;

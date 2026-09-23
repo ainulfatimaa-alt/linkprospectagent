@@ -53,6 +53,14 @@ export const REPLENISH_MAX_CONSECUTIVE_FAILURES = 3;
  */
 export const REPLY_RECONCILE_AFTER_HOURS = 24;
 export const REPLY_RECONCILE_BATCH = 2;
+/**
+ * Stale OUTBOUND_NO_REPLY refresh: an explicit, read-only operator action that
+ * re-reads already-discovered no-reply conversations whose last history read
+ * is older than this (default; the operator may pass another threshold), so a
+ * reply that arrived since is recorded before a campaign is resumed.
+ */
+export const STALE_OUTBOUND_REFRESH_AFTER_HOURS = 24;
+export const STALE_OUTBOUND_REFRESH_BATCH = 10;
 
 /** Activity log action names for the Phase 3 outreach pipeline. */
 export const OUTREACH_ACTIONS = {
@@ -90,6 +98,10 @@ export const OUTREACH_ACTIONS = {
   REPLENISHMENT_EXHAUSTED: 'REPLENISHMENT_EXHAUSTED',
   REPLENISHMENT_HALTED: 'REPLENISHMENT_HALTED',
   REPLY_RECONCILED: 'REPLY_RECONCILED',
+  /** Read-only refresh of stale OUTBOUND_NO_REPLY conversations (one summary per batch). */
+  STALE_OUTBOUND_REFRESHED: 'STALE_OUTBOUND_REFRESHED',
+  /** The stale-outbound refresh found an inbound message the database did not know about. */
+  STALE_OUTBOUND_NEW_INBOUND: 'STALE_OUTBOUND_NEW_INBOUND',
   FOLLOWUP_CANDIDATE_CREATED: 'FOLLOWUP_CANDIDATE_CREATED',
   FOLLOWUP_DRAFTED: 'FOLLOWUP_DRAFTED',
   FOLLOWUP_DRAFT_REJECTED: 'FOLLOWUP_DRAFT_REJECTED',

@@ -27,6 +27,7 @@ import { FirstMessageService } from './outreach/first-message.service';
 import { OutboundSendService } from './outreach/first-message-send.service';
 import { FollowUpService } from './followups/followup.service';
 import { ConnectionSyncService } from './connections/connection-sync.service';
+import { StaleOutboundRefreshService } from './connections/stale-outbound-refresh.service';
 import { SendLock } from './outreach/send-lock';
 import { OutreachSchedulerService } from './scheduler/outreach-scheduler.service';
 import { CampaignRepository } from './database/repositories/campaign.repository';
@@ -84,6 +85,8 @@ export class AppContext {
   readonly followUpRepo: FollowUpRepository;
   readonly followUps: FollowUpService;
   readonly connectionSync: ConnectionSyncService;
+  /** Read-only refresh of stale OUTBOUND_NO_REPLY conversations (operator action; never sends). */
+  readonly staleOutboundRefresh: StaleOutboundRefreshService;
   // Campaigns
   readonly campaignRepo: CampaignRepository;
   readonly campaigns: CampaignService;
@@ -243,6 +246,33 @@ export class AppContext {
       groq: this.groq,
       activity: this.activity,
       now
+    });
+    // Deliberately narrow wiring: the only LinkedIn capability handed over is reading a thread (a closure, so the
+    // provider object itself - and its sendMessage - is unreachable), and no sending, drafting or campaign service.
+    const provider = this.linkedinProvider;
+    const connectionSync = this.connectionSync;
+    const followUps = this.followUps;
+    this.staleOutboundRefresh = new StaleOutboundRefreshService({
+      reader: { getConversationHistory: (target) => provider.getConversationHistory(target) },
+      session: {
+        verifyForAutomation: () => this.linkedinSession.verifyForAutomation(),
+        recordObservedState: (result) => this.linkedinSession.recordObservedState(result)
+      },
+      isAutomationPaused: () => this.settings.get('pauseAutomation'),
+      connections: this.connectionRepo,
+      countInbound: (prospectId) => this.messageRepo.countInbound(prospectId),
+      persistThread: (connectionId, messages, threadUrl, pollsUsed) => void connectionSync.persistRefreshedThread(connectionId, messages, threadUrl, pollsUsed),
+      withdrawRepliedFollowUps: (prospectId, context) => followUps.withdrawForRepliedProspect(prospectId, context),
+      flagForReview: (prospectId, reason) => this.prospectRepo.setRequiresReview(prospectId, true, reason),
+      campaigns: {
+        getRunning: () => this.campaignRepo.getRunning(),
+        statuses: () => this.campaignRepo.list().map((c) => ({ id: c.id, status: c.status }))
+      },
+      atomically: (fn) => db.transaction(fn)(),
+      activity: this.activity,
+      lock: this.sendLock,
+      now,
+      waitFn: opts.timers?.waitFn
     });
     this.replenishment = new CampaignReplenishmentService({
       campaigns: this.campaigns,

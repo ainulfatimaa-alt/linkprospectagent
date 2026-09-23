@@ -556,7 +556,7 @@ export class ConnectionSyncService {
   }
 
   /** Persist history + classification + routing for one connection. Exposed for tests via `classifyAndPersist`. */
-  private persistClassification(connection: ConnectionRecord, messages: LinkedInThreadMessage[], unavailable: boolean, unavailableReason: string | null, threadUrl: string | null = null, audit: { pollsUsed?: number } = {}): Classification {
+  private persistClassification(connection: ConnectionRecord, messages: LinkedInThreadMessage[], unavailable: boolean, unavailableReason: string | null, threadUrl: string | null = null, audit: { pollsUsed?: number; refresh?: boolean } = {}): Classification {
     const s = this.deps.settings.getAll();
     const now = this.now();
     const prospect = this.ensureProspect(connection);
@@ -571,9 +571,22 @@ export class ConnectionSyncService {
 
     // Store the thread as ordinary message rows (idempotent via fingerprint) so stage/history read from one place.
     const conversation = this.deps.conversations.ensureForProspect(prospect.id);
+    // Messages the app sent itself are already on record (without a history fingerprint). A thread read shows them
+    // again; importing them would add a second "sent" copy of each and inflate the stage on every re-read. Each
+    // app-sent row absorbs one observed outbound message with the same text.
+    const appSent = new Map<string, number>();
+    for (const body of this.deps.messages.appOutboundBodies(prospect.id)) appSent.set(normaliseBody(body), (appSent.get(normaliseBody(body)) ?? 0) + 1);
     let outboundIndex = 0;
     for (const m of messages) {
       if (m.direction === 'outbound') outboundIndex++;
+      const historyFingerprint = createHash('sha256').update(`${prospect.id}|${m.direction ?? '?'}|${m.sentAt ?? ''}|${normaliseBody(m.text)}`).digest('hex');
+      if (m.direction === 'outbound' && !this.deps.messages.historyFingerprintExists(historyFingerprint)) {
+        const left = appSent.get(normaliseBody(m.text)) ?? 0;
+        if (left > 0) {
+          appSent.set(normaliseBody(m.text), left - 1);
+          continue;
+        }
+      }
       this.deps.messages.insertImportedHistory({
         prospectId: prospect.id,
         conversationId: conversation.id,
@@ -584,7 +597,7 @@ export class ConnectionSyncService {
         sentAt: m.sentAt,
         sentBusinessDate: m.sentAt ? toBusinessDate(new Date(m.sentAt), s.businessTimezone) : null,
         timing: m.timing ?? null,
-        historyFingerprint: createHash('sha256').update(`${prospect.id}|${m.direction ?? '?'}|${m.sentAt ?? ''}|${m.text.replace(/\s+/g, ' ').trim()}`).digest('hex')
+        historyFingerprint
       });
     }
     const stage = Math.max(prospect.conversationStage, this.deps.messages.countConfirmedOutbound(prospect.id));
@@ -652,7 +665,7 @@ export class ConnectionSyncService {
       // unclear") although the history had just been found. Approval gating is unaffected: a candidate is
       // still drafted and approved by the operator before any follow-up is sent.
       const current = this.deps.prospects.get(prospect.id) ?? prospect;
-      this.deps.followUps.createFromClassification(current, connection.id, conversation.id, classification, summariseThread(messages));
+      this.deps.followUps.createFromClassification(current, connection.id, conversation.id, classification, summariseThread(messages), { oncePerStage: audit.refresh === true });
     }
     return classification;
   }
@@ -668,6 +681,19 @@ export class ConnectionSyncService {
     const connection = this.deps.connections.getByProspect(prospectId);
     if (!connection) return null;
     return this.persistClassification(connection, messages, false, null, threadUrl, { pollsUsed: 1 });
+  }
+
+  /**
+   * Persist one settled, attributable thread read by the stale-outbound
+   * refresh (StaleOutboundRefreshService) through exactly the same path as
+   * every other classification. Refresh mode only makes follow-up candidate
+   * creation strictly once per prospect + stage. Database only: no browser,
+   * no drafting, no sending.
+   */
+  persistRefreshedThread(connectionId: number, messages: LinkedInThreadMessage[], threadUrl: string | null, pollsUsed: number): Classification {
+    const c = this.deps.connections.get(connectionId);
+    if (!c) throw new NotFoundError(`Connection #${connectionId} was not found.`);
+    return this.persistClassification(c, messages, false, null, threadUrl, { pollsUsed, refresh: true });
   }
 
   /** Test seam: classify a thread for a connection without touching the browser. */
@@ -716,6 +742,10 @@ export class ConnectionSyncService {
     if (this.deps.waitFn) return this.deps.waitFn(ms);
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
+}
+
+function normaliseBody(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
 }
 
 /** "Head of Growth at Acme" -> "Acme"; anything else -> ''. Never invents. */

@@ -346,6 +346,23 @@ export class MessageRepository {
     return this.get(Number(result.lastInsertRowid));
   }
 
+  historyFingerprintExists(fingerprint: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 AS x FROM linkedin_messages WHERE history_fingerprint = ? LIMIT 1').get(fingerprint));
+  }
+
+  /**
+   * Bodies of the outbound messages the APP itself put into this conversation
+   * (not imported; confirmed or uncertain). A thread read shows those same
+   * messages again, and their rows carry no history fingerprint, so the import
+   * step uses this to avoid recording a second copy of each one.
+   */
+  appOutboundBodies(prospectId: number): string[] {
+    const rows = this.db
+      .prepare(`SELECT body FROM linkedin_messages WHERE prospect_id = ? AND direction = 'outbound' AND imported = 0 AND send_status IN ('sent','uncertain') ORDER BY id ASC`)
+      .all(prospectId) as { body: string }[];
+    return rows.map((r) => r.body);
+  }
+
   /** Whole conversation (inbound + outbound, confirmed/received only), oldest first. */
   listHistory(prospectId: number): MessageRecord[] {
     const rows = this.db

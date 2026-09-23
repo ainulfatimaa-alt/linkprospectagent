@@ -3,7 +3,7 @@ import { Panel } from '../layout/Panel';
 import { Alert } from '../feedback/Alert';
 import { Badge } from '../feedback/Badge';
 import { getApi, unwrap, errorMessage } from '../../api/client';
-import type { ConnectionStats, ConnectionSyncStatus } from '../../../shared/types/connections';
+import type { ConnectionStats, ConnectionSyncStatus, StaleOutboundRefreshReport } from '../../../shared/types/connections';
 import { fmtDate } from '../outreach/outreach-labels';
 
 interface SyncPanelProps {
@@ -17,6 +17,7 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
   const [stats, setStats] = useState<ConnectionStats | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [staleReport, setStaleReport] = useState<StaleOutboundRefreshReport | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -63,6 +64,21 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
     }
   };
 
+  /** Read-only: re-reads stale OUTBOUND_NO_REPLY threads (refused while a campaign is RUNNING). Never sends. */
+  const refreshStaleOutbound = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    try {
+      setStaleReport(await unwrap(getApi().connections.runStaleOutboundRefresh()));
+      await refresh();
+      onChanged();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const running = status?.status === 'running';
   const toReverify = (stats?.unverifiedNeverContacted ?? 0) + (stats?.historyUnsettled ?? 0);
   const kind = status?.status === 'running' ? 'success' : status?.status === 'paused' || status?.status === 'error' ? 'warning' : status?.status === 'completed' ? 'info' : 'neutral';
@@ -76,6 +92,16 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
       {error && <Alert kind="error" message={error} />}
       {status?.pausedReason && status.status === 'paused' && <Alert kind="warning" message={status.pausedReason} />}
       {status?.lastError && <Alert kind="error" message={`Last error: ${status.lastError}`} />}
+      {staleReport && (
+        <Alert
+          kind={staleReport.refused || staleReport.stoppedReason || staleReport.failed > 0 ? 'warning' : 'info'}
+          message={
+            staleReport.refused
+              ? `No-reply refresh refused: ${staleReport.refused}`
+              : `No-reply refresh (read-only, nothing sent): ${staleReport.scanned} scanned, ${staleReport.verified} verified, ${staleReport.failed} failed, ${staleReport.skipped} skipped; ${staleReport.newInboundDiscovered} new inbound, ${staleReport.candidatesSuppressed} follow-up(s) suppressed; ${staleReport.remaining} still stale.${staleReport.stoppedReason ? ` Stopped: ${staleReport.stoppedReason}` : ''}`
+          }
+        />
+      )}
 
       <div className="stat-grid compact">
         <div className="stat-card">
@@ -127,6 +153,9 @@ export function SyncPanel({ refreshKey, onChanged }: SyncPanelProps): JSX.Elemen
             Re-check replied conversations ({Math.min(stats?.replyReconcilePending ?? 0, 2)} of {stats?.replyReconcilePending})
           </button>
         )}
+        <button className="btn" onClick={() => void refreshStaleOutbound()} disabled={busy || running || status?.batchInProgress || (stats?.outboundNoReply ?? 0) === 0}>
+          Refresh no-reply threads
+        </button>
         <span className="dim">Syncing, history checking, re-verification and reply re-checks are read-only. No messages are sent from this screen.</span>
       </div>
       <div className="btn-row" style={{ marginTop: 6 }}>

@@ -80,6 +80,18 @@ export class FollowUpRepository {
     return row ? rowToRecord(row) : null;
   }
 
+  /** Every candidate row of a prospect, oldest first. */
+  listForProspect(prospectId: number): FollowUpCandidate[] {
+    const rows = this.db.prepare(`SELECT * FROM linkedin_followup_candidates WHERE prospect_id = ? ORDER BY id ASC`).all(prospectId) as CandidateRow[];
+    return rows.map(rowToRecord);
+  }
+
+  /** The newest candidate row of any status for this prospect + conversation stage. */
+  latestForProspectStage(prospectId: number, stage: number): FollowUpCandidate | null {
+    const row = this.db.prepare(`SELECT * FROM linkedin_followup_candidates WHERE prospect_id = ? AND stage = ? ORDER BY id DESC LIMIT 1`).get(prospectId, stage) as CandidateRow | undefined;
+    return row ? rowToRecord(row) : null;
+  }
+
   /** Follow-ups already confirmed for this prospect (counts toward followUpMaximumAttempts). */
   sentCount(prospectId: number): number {
     return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_followup_candidates WHERE prospect_id = ? AND status = 'SENT'`).get(prospectId) as { c: number }).c;

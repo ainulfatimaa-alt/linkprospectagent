@@ -118,6 +118,54 @@ export interface ConnectionSyncStatus {
   batchDelaySeconds: number;
 }
 
+/**
+ * Per-prospect outcome of the read-only stale OUTBOUND_NO_REPLY refresh.
+ *  - verified: a settled, attributable thread was read and persisted through the normal classification path;
+ *  - failed:   the thread could not be read (the database was not changed for this prospect);
+ *  - skipped:  not persisted on purpose - the read was not trustworthy (unsettled, ambiguous, contradicts the
+ *              recorded history) or the batch stopped before reaching this prospect.
+ */
+export type StaleOutboundOutcome = 'verified' | 'failed' | 'skipped';
+
+export interface StaleOutboundRefreshResult {
+  connectionId: number;
+  prospectId: number | null;
+  name: string;
+  outcome: StaleOutboundOutcome;
+  /** Machine-readable reason (e.g. NO_CHANGE, NEW_INBOUND, HISTORY_UNSETTLED, READ_FAILED:<code>, BATCH_STOPPED). */
+  reason: string;
+  detail: string;
+  stateBefore: ConversationState;
+  stateAfter: ConversationState | null;
+  /** Inbound messages newly imported by this read. */
+  newInbound: number;
+  /** Generic no-reply follow-up candidates made non-sendable (SKIPPED, PROSPECT_HAS_REPLIED) by this read. */
+  suppressedCandidateIds: number[];
+}
+
+export interface StaleOutboundRefreshReport {
+  /** Set when the batch refused to start (nothing was read and nothing was written). */
+  refused: string | null;
+  /** Set when the batch stopped early (LinkedIn safety state, closed browser); the remaining rows are `skipped`. */
+  stoppedReason: string | null;
+  olderThanHours: number;
+  olderThan: string;
+  startedAt: string;
+  finishedAt: string;
+  scanned: number;
+  verified: number;
+  failed: number;
+  skipped: number;
+  newInboundDiscovered: number;
+  candidatesSuppressed: number;
+  /** Stale OUTBOUND_NO_REPLY rows still due after this batch. */
+  remaining: number;
+  /** Campaign lifecycle before and after the batch (the refresh never changes it). */
+  campaignsBefore: { id: number; status: string }[];
+  campaignsAfter: { id: number; status: string }[];
+  results: StaleOutboundRefreshResult[];
+}
+
 export interface ConversationSummary {
   connection: ConnectionRecord | null;
   prospectId: number | null;

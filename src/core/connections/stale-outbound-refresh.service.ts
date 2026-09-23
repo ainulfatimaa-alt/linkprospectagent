@@ -1,0 +1,291 @@
+import type { ActivityService } from '../activity/activity.service';
+import type { LinkedInProvider, LinkedInThreadMessage } from '../providers';
+import type { SendLock } from '../outreach/send-lock';
+import type { LinkedInAccountStateResult, LinkedInSessionStatus } from '../../shared/types/linkedin';
+import type { ConnectionRecord, ConversationState, FollowUpCandidate, StaleOutboundRefreshReport, StaleOutboundRefreshResult } from '../../shared/types/connections';
+import { OUTREACH_ACTIONS, STALE_OUTBOUND_REFRESH_AFTER_HOURS, STALE_OUTBOUND_REFRESH_BATCH } from '../../shared/constants/app';
+import { AppError, ValidationError, describeError } from '../errors';
+import { isChallengeState } from '../linkedin/pause-policy';
+import { MAX_HISTORY_BATCH } from './connection-sync.service';
+
+/** Longest threshold the operator may pass (30 days). */
+export const MAX_STALE_OUTBOUND_HOURS = 720;
+
+/**
+ * Everything the refresh can reach. Deliberately narrow: the ONLY LinkedIn
+ * capability is reading a conversation (`reader.getConversationHistory`), and
+ * nothing here can send, draft, approve or change a campaign. There is no
+ * provider, no OutboundSendService, no scheduler, no reply service and no
+ * CampaignService in this type - the batch has no path to an outbound action.
+ * AppContext wires `reader` as a closure over the provider's read method only,
+ * so not even a cast can reach `sendMessage` from here.
+ */
+export interface StaleOutboundRefreshDeps {
+  reader: Pick<LinkedInProvider, 'getConversationHistory'>;
+  session: {
+    verifyForAutomation(): Promise<LinkedInSessionStatus>;
+    recordObservedState(result: LinkedInAccountStateResult): void;
+  };
+  isAutomationPaused: () => boolean;
+  connections: {
+    get(id: number): ConnectionRecord | null;
+    listStaleOutboundConversations(limit: number, olderThanIso: string): ConnectionRecord[];
+    countStaleOutboundConversations(olderThanIso: string): number;
+  };
+  countInbound: (prospectId: number) => number;
+  /** ConnectionSyncService.persistRefreshedThread: the normal import + classification + routing path (database only). */
+  persistThread: (connectionId: number, messages: LinkedInThreadMessage[], threadUrl: string | null, pollsUsed: number) => void;
+  /** FollowUpService.withdrawForRepliedProspect: closes unfinished generic follow-ups of a prospect who has replied. */
+  withdrawRepliedFollowUps: (prospectId: number, context: string) => FollowUpCandidate[];
+  /** Parks a prospect for operator review (blocks drafting and sending of follow-ups). */
+  flagForReview: (prospectId: number, reason: string) => void;
+  /** Read-only campaign view: which campaign is RUNNING (refuse) and every campaign's status (audit before/after). */
+  campaigns: {
+    getRunning(): { id: number; name: string } | null;
+    statuses(): { id: number; status: string }[];
+  };
+  /** Runs one prospect's writes atomically. */
+  atomically: <T>(fn: () => T) => T;
+  activity: ActivityService;
+  /** Shared browser lock: no send and no other sync batch can use the browser while the refresh reads. */
+  lock: SendLock;
+  now?: () => Date;
+  waitFn?: (ms: number) => Promise<void>;
+}
+
+export interface StaleOutboundRefreshOptions {
+  batchSize?: number;
+  olderThanHours?: number;
+}
+
+const HOLDER = 'stale-outbound-refresh';
+
+/**
+ * Read-only refresh of already-discovered OUTBOUND_NO_REPLY conversations.
+ *
+ * Why it exists: no other batch revisits such a conversation - discovery reads
+ * the connections list, the history batch only reads never-inspected rows,
+ * re-verification only NEVER_CONTACTED / unsettled UNCLEAR rows, reply
+ * reconciliation only INBOUND_REPLY / ACTIVE_CONVERSATION rows. Before this,
+ * a reply to one of our messages was only noticed inside the guarded send path,
+ * i.e. with a campaign RUNNING. This lets the operator refresh those threads
+ * while the campaign stays PAUSED, before deciding to resume it.
+ *
+ * Per selected conversation, one at a time:
+ *   read the thread through the provider's settled history reader (the same
+ *   reader every sync batch uses)
+ *   -> refuse to write anything the read cannot prove (failed, unsettled,
+ *      ambiguous, or contradicting the recorded outbound history)
+ *   -> persist through ConnectionSyncService.persistRefreshedThread (the normal
+ *      import / classification / routing path; imports are idempotent)
+ *   -> if the contact has ever replied, close unfinished generic follow-ups
+ *      (PROSPECT_HAS_REPLIED) so nothing queued for them stays sendable.
+ *
+ * It never sends, drafts, approves, generates text, or changes campaign
+ * lifecycle; it refuses to run while a campaign is RUNNING. Inbound messages
+ * it discovers are only recorded - answering them is the reply workflow's job,
+ * which runs only inside a RUNNING campaign's scheduler cycle.
+ */
+export class StaleOutboundRefreshService {
+  private inFlight: Promise<StaleOutboundRefreshReport> | null = null;
+  private readonly now: () => Date;
+
+  constructor(private readonly deps: StaleOutboundRefreshDeps) {
+    this.now = deps.now ?? (() => new Date());
+  }
+
+  get running(): boolean {
+    return this.inFlight !== null;
+  }
+
+  async run(options: StaleOutboundRefreshOptions = {}): Promise<StaleOutboundRefreshReport> {
+    const batchSize = options.batchSize ?? STALE_OUTBOUND_REFRESH_BATCH;
+    const olderThanHours = options.olderThanHours ?? STALE_OUTBOUND_REFRESH_AFTER_HOURS;
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > MAX_HISTORY_BATCH) {
+      throw new ValidationError(`A stale-outbound refresh batch must be between 1 and ${MAX_HISTORY_BATCH} conversations.`, [`Requested: ${String(batchSize)}`]);
+    }
+    if (!Number.isFinite(olderThanHours) || olderThanHours < 0 || olderThanHours > MAX_STALE_OUTBOUND_HOURS) {
+      throw new ValidationError(`The staleness threshold must be between 0 and ${MAX_STALE_OUTBOUND_HOURS} hours.`, [`Requested: ${String(olderThanHours)}`]);
+    }
+    if (this.inFlight) throw new AppError('REFRESH_IN_PROGRESS', 'A stale-outbound refresh is already running.');
+    this.inFlight = this.batch(batchSize, olderThanHours).finally(() => {
+      this.inFlight = null;
+    });
+    return this.inFlight;
+  }
+
+  private async batch(batchSize: number, olderThanHours: number): Promise<StaleOutboundRefreshReport> {
+    const startedAt = this.now().toISOString();
+    const olderThan = new Date(this.now().getTime() - olderThanHours * 3_600_000).toISOString();
+    const campaignsBefore = this.deps.campaigns.statuses();
+    const report = (partial: Partial<StaleOutboundRefreshReport>): StaleOutboundRefreshReport => {
+      const results = partial.results ?? [];
+      return {
+        refused: null,
+        stoppedReason: null,
+        olderThanHours,
+        olderThan,
+        startedAt,
+        finishedAt: this.now().toISOString(),
+        scanned: results.length,
+        verified: results.filter((r) => r.outcome === 'verified').length,
+        failed: results.filter((r) => r.outcome === 'failed').length,
+        skipped: results.filter((r) => r.outcome === 'skipped').length,
+        newInboundDiscovered: results.reduce((n, r) => n + r.newInbound, 0),
+        candidatesSuppressed: results.reduce((n, r) => n + r.suppressedCandidateIds.length, 0),
+        remaining: this.deps.connections.countStaleOutboundConversations(olderThan),
+        campaignsBefore,
+        campaignsAfter: this.deps.campaigns.statuses(),
+        results,
+        ...partial
+      };
+    };
+    const refuse = (reason: string): StaleOutboundRefreshReport => {
+      this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.STALE_OUTBOUND_REFRESHED, `Stale-outbound refresh refused: ${reason}`, { metadata: { refused: reason, olderThanHours } });
+      return report({ refused: reason });
+    };
+
+    // Guards, cheapest first. None of them changes anything but the audit log.
+    const running = this.deps.campaigns.getRunning();
+    if (running) return refuse(`campaign #${running.id} "${running.name}" is RUNNING; pause it before refreshing (this refresh is meant to run while campaigns are paused).`);
+    if (this.deps.isAutomationPaused()) return refuse('automation is paused (pauseAutomation).');
+    const session = await this.deps.session.verifyForAutomation();
+    if (!session.browserOpen || session.state !== 'CONNECTED' || session.sessionPaused) {
+      return refuse(`LinkedIn is not ready (${session.state}${session.browserOpen ? '' : ', browser closed'}${session.sessionPaused ? ', session paused' : ''}).`);
+    }
+    const release = this.deps.lock.tryAcquire(HOLDER);
+    if (!release) return refuse(`the LinkedIn browser is busy (${this.deps.lock.currentHolder ?? 'another operation'}).`);
+
+    const results: StaleOutboundRefreshResult[] = [];
+    let stoppedReason: string | null = null;
+    try {
+      const selected = this.deps.connections.listStaleOutboundConversations(batchSize, olderThan);
+      for (const [index, connection] of selected.entries()) {
+        if (stoppedReason) {
+          results.push(this.result(connection, 'skipped', 'BATCH_STOPPED', `Not read: ${stoppedReason}`));
+          continue;
+        }
+        const outcome = await this.refreshOne(connection);
+        results.push(outcome.result);
+        if (outcome.stop) stoppedReason = outcome.stop;
+        else if (index < selected.length - 1) await this.wait(1_500 + Math.floor(Math.random() * 1_500));
+      }
+    } finally {
+      release();
+    }
+
+    const final = report({ results, stoppedReason });
+    this.deps.activity.info(
+      'linkedin',
+      OUTREACH_ACTIONS.STALE_OUTBOUND_REFRESHED,
+      `Stale-outbound refresh (read-only, nothing sent): ${final.scanned} scanned, ${final.verified} verified, ${final.failed} failed, ${final.skipped} skipped; ${final.newInboundDiscovered} new inbound message(s), ${final.candidatesSuppressed} follow-up candidate(s) suppressed; ${final.remaining} still stale${stoppedReason ? `. Stopped: ${stoppedReason}` : '.'}`,
+      {
+        metadata: {
+          olderThanHours,
+          olderThan,
+          scanned: final.scanned,
+          verified: final.verified,
+          failed: final.failed,
+          skipped: final.skipped,
+          newInboundDiscovered: final.newInboundDiscovered,
+          candidatesSuppressed: final.candidatesSuppressed,
+          remaining: final.remaining,
+          stoppedReason,
+          results: results.map((r) => ({ connectionId: r.connectionId, prospectId: r.prospectId, outcome: r.outcome, reason: r.reason, stateBefore: r.stateBefore, stateAfter: r.stateAfter, newInbound: r.newInbound, suppressed: r.suppressedCandidateIds }))
+        }
+      }
+    );
+    return final;
+  }
+
+  /** Read, check and persist one conversation. `stop` ends the batch (a LinkedIn safety state or a closed browser). */
+  private async refreshOne(connection: ConnectionRecord): Promise<{ result: StaleOutboundRefreshResult; stop: string | null }> {
+    const prospectId = connection.prospectId as number; // the selection guarantees a linked prospect
+    const who = connection.fullName || connection.linkedinProfileUrl;
+
+    let history: Awaited<ReturnType<LinkedInProvider['getConversationHistory']>>;
+    try {
+      history = await this.deps.reader.getConversationHistory({ profileUrl: connection.linkedinProfileUrl, expectedFullName: connection.fullName, expectedFirstName: connection.firstName });
+    } catch (err) {
+      return { result: this.result(connection, 'failed', 'READ_ERROR', `The thread could not be read: ${describeError(err)}`), stop: null };
+    }
+    this.observe(history.accountState);
+    if (isChallengeState(history.accountState)) {
+      const reason = `LinkedIn showed ${history.accountState} while reading ${who}.`;
+      return { result: this.result(connection, history.ok ? 'skipped' : 'failed', `SAFETY_STOP:${history.accountState}`, `${reason} Nothing was written for this prospect.`), stop: reason };
+    }
+    if (!history.ok) {
+      const browserGone = history.code === 'BROWSER_CLOSED' || history.accountState === 'DISCONNECTED' || history.accountState === 'LOGIN_REQUIRED';
+      const detail = `The thread could not be read (${history.code}): ${history.message}. Nothing was written; it stays due for the next refresh.`;
+      return { result: this.result(connection, 'failed', `READ_FAILED:${history.code}`, detail), stop: browserGone ? `LinkedIn is no longer usable (${history.code}, ${history.accountState}).` : null };
+    }
+    if (!history.settled) {
+      return { result: this.result(connection, 'skipped', 'HISTORY_UNSETTLED', 'The thread did not settle within the bounded window; nothing was written and it stays due for the next refresh.'), stop: null };
+    }
+    if (history.messages.some((m) => m.direction === null)) {
+      const reason = 'Stale-outbound refresh: some messages in this thread could not be attributed to a sender; an operator must review it before any follow-up.';
+      this.deps.flagForReview(prospectId, reason);
+      return { result: this.result(connection, 'skipped', 'AMBIGUOUS_THREAD', `${reason} Nothing was imported; the prospect is parked for review.`), stop: null };
+    }
+    if (!history.messages.some((m) => m.direction === 'outbound')) {
+      const reason = `Stale-outbound refresh: LinkedIn showed ${history.messages.length === 0 ? 'an empty thread' : 'no message from us'} although this conversation is recorded with outbound messages; an operator must review it before any follow-up.`;
+      this.deps.flagForReview(prospectId, reason);
+      return { result: this.result(connection, 'skipped', 'HISTORY_CONTRADICTION', `${reason} Nothing was imported; the prospect is parked for review.`), stop: null };
+    }
+
+    const inboundBefore = this.deps.countInbound(prospectId);
+    const { suppressed, inboundAfter } = this.deps.atomically(() => {
+      this.deps.persistThread(connection.id, history.messages, history.threadUrl, history.pollsUsed);
+      const after = this.deps.countInbound(prospectId);
+      const closed = after > 0 ? this.deps.withdrawRepliedFollowUps(prospectId, 'Closed by the read-only stale-outbound refresh; continue through the reply workflow.') : [];
+      return { suppressed: closed, inboundAfter: after };
+    });
+    const newInbound = Math.max(0, inboundAfter - inboundBefore);
+    const stateAfter = this.deps.connections.get(connection.id)?.conversationState ?? null;
+    if (newInbound > 0) {
+      this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.STALE_OUTBOUND_NEW_INBOUND, `${who}: ${newInbound} new inbound message(s) found by the read-only refresh (${connection.conversationState} -> ${stateAfter}); ${suppressed.length} generic follow-up candidate(s) closed. Nothing was sent.`, {
+        entityType: 'prospect',
+        entityId: String(prospectId),
+        metadata: { connectionId: connection.id, prospectId, newInbound, stateBefore: connection.conversationState, stateAfter, suppressed: suppressed.map((c) => c.id) }
+      });
+    }
+    const reason = newInbound > 0 ? 'NEW_INBOUND' : suppressed.length > 0 ? 'PROSPECT_HAS_REPLIED' : stateAfter !== connection.conversationState ? 'STATE_CHANGED' : 'NO_CHANGE';
+    const detail =
+      newInbound > 0
+        ? `${newInbound} new inbound message(s) recorded; state ${connection.conversationState} -> ${stateAfter}; ${suppressed.length} generic follow-up(s) made non-sendable. Nothing was sent.`
+        : suppressed.length > 0
+          ? `The contact had already replied earlier; ${suppressed.length} generic follow-up(s) made non-sendable. Nothing was sent.`
+          : stateAfter !== connection.conversationState
+            ? `State ${connection.conversationState} -> ${stateAfter}.`
+            : 'No new message; the conversation is still waiting for a reply.';
+    return {
+      result: { ...this.result(connection, 'verified', reason, detail), stateAfter, newInbound, suppressedCandidateIds: suppressed.map((c) => c.id) },
+      stop: null
+    };
+  }
+
+  private result(connection: ConnectionRecord, outcome: StaleOutboundRefreshResult['outcome'], reason: string, detail: string): StaleOutboundRefreshResult {
+    return {
+      connectionId: connection.id,
+      prospectId: connection.prospectId,
+      name: connection.fullName || connection.linkedinProfileUrl,
+      outcome,
+      reason,
+      detail,
+      stateBefore: connection.conversationState,
+      stateAfter: outcome === 'verified' ? null : (connection.conversationState as ConversationState),
+      newInbound: 0,
+      suppressedCandidateIds: []
+    };
+  }
+
+  private observe(state: LinkedInAccountStateResult['state']): void {
+    if (state === 'UNKNOWN') return;
+    this.deps.session.recordObservedState({ state, isAuthenticated: state === 'CONNECTED', currentUrl: null, reason: 'Observed during the stale-outbound refresh.', detectedAt: this.now().toISOString() });
+  }
+
+  private wait(ms: number): Promise<void> {
+    if (this.deps.waitFn) return this.deps.waitFn(ms);
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+}

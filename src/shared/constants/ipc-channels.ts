@@ -79,6 +79,7 @@ export const IPC = {
     runHistoryBatch: 'connections:runHistoryBatch',
     runReverifyBatch: 'connections:runReverifyBatch',
     runReconcileBatch: 'connections:runReconcileBatch',
+    runStaleOutboundRefresh: 'connections:runStaleOutboundRefresh',
     getStats: 'connections:getStats',
     list: 'connections:list',
     setDoNotContact: 'connections:setDoNotContact',

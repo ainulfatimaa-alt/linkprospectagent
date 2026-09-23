@@ -68,6 +68,11 @@ function rowToRecord(row: ConnectionRow): ConnectionRecord {
 
 const TOUCH = `updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
 
+/** Selection shared by listStaleOutboundConversations / countStaleOutboundConversations (alias `c`, param @olderThan). */
+const STALE_OUTBOUND_WHERE = `c.conversation_state = 'OUTBOUND_NO_REPLY' AND c.conversation_discovered = 1 AND c.do_not_contact = 0
+           AND c.prospect_id IS NOT NULL AND c.linkedin_url <> ''
+           AND (c.history_synced_at IS NULL OR c.history_synced_at < @olderThan)`;
+
 export interface ConnectionUpsert {
   linkedinProfileUrl: string;
   fullName: string;
@@ -280,6 +285,34 @@ export class ConnectionRepository {
         )
         .get(olderThanIso) as { c: number }
     ).c;
+  }
+
+  /**
+   * Already-discovered OUTBOUND_NO_REPLY conversations whose last history read
+   * is older than `olderThanIso`: the contact may have replied since. Only
+   * rows whose thread can be opened (a profile URL and a linked prospect), never
+   * do-not-contact rows. The read-only stale-outbound refresh re-reads them.
+   * Rows with unfinished generic follow-up work come first (those are the ones
+   * a resumed campaign would message), then oldest read first.
+   */
+  listStaleOutboundConversations(limit: number, olderThanIso: string): ConnectionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT c.* FROM linkedin_connections c
+         WHERE ${STALE_OUTBOUND_WHERE}
+         ORDER BY CASE WHEN EXISTS (
+                    SELECT 1 FROM linkedin_followup_candidates f
+                    WHERE f.prospect_id = c.prospect_id AND f.status IN ('CANDIDATE','NOT_YET_ELIGIBLE','DRAFTED','REQUIRES_REVIEW','FAILED')
+                  ) THEN 0 ELSE 1 END,
+                  COALESCE(c.history_synced_at, '') ASC, c.id ASC
+         LIMIT @limit`
+      )
+      .all({ limit, olderThan: olderThanIso }) as ConnectionRow[];
+    return rows.map(rowToRecord);
+  }
+
+  countStaleOutboundConversations(olderThanIso: string): number {
+    return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections c WHERE ${STALE_OUTBOUND_WHERE}`).get({ olderThan: olderThanIso }) as { c: number }).c;
   }
 
   countReverifyCandidates(): number {

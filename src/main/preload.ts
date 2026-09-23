@@ -85,6 +85,7 @@ const api: LinkProspectApi = {
     runHistoryBatch: (batchSize) => ipcRenderer.invoke(IPC.connections.runHistoryBatch, batchSize === undefined ? undefined : { batchSize }),
     runReverifyBatch: (batchSize) => ipcRenderer.invoke(IPC.connections.runReverifyBatch, batchSize === undefined ? undefined : { batchSize }),
     runReconcileBatch: (batchSize) => ipcRenderer.invoke(IPC.connections.runReconcileBatch, batchSize === undefined ? undefined : { batchSize }),
+    runStaleOutboundRefresh: (request) => ipcRenderer.invoke(IPC.connections.runStaleOutboundRefresh, request),
     getStats: () => ipcRenderer.invoke(IPC.connections.getStats),
     list: (query) => ipcRenderer.invoke(IPC.connections.list, query),
     setDoNotContact: (connectionId, on, reason) => ipcRenderer.invoke(IPC.connections.setDoNotContact, { connectionId, on, reason }),
