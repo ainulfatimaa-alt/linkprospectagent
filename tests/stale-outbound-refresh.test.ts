@@ -450,3 +450,133 @@ describe('guards and structural outbound prohibition', () => {
   });
 });
 
+describe('targeted mode (connectionIds): exactly the requested conversations, never a substitute, never past the rules', () => {
+  const setConn = (slug: string, sql: string) => h.ctx.db.prepare(`UPDATE linkedin_connections SET ${sql} WHERE id = ?`).run(conn(slug).id);
+
+  it('reads exactly the requested ids in the requested order and nothing else; a second run with olderThanHours = 0 re-reads the SAME ids idempotently', async () => {
+    const campaign = await pausedCampaignWith({ 't-a': [out(PRIOR, 300)], 't-b': [out(PRIOR, 300)], 't-c': [out(PRIOR, 300)], 't-other1': [out(PRIOR, 300)], 't-other2': [out(PRIOR, 300)] });
+    await draftFollowUp('t-a');
+    h.clock.advance(30 * 3_600_000);
+    const ids = [conn('t-c').id, conn('t-a').id, conn('t-b').id];
+    const spies = spyOutbound();
+    const groqBefore = h.groq.calls.length;
+
+    const first = await h.ctx.staleOutboundRefresh.run({ connectionIds: ids });
+    expect(first.refused).toBeNull();
+    expect(h.provider.historyCalls).toEqual(['t-c', 't-a', 't-b']); // exact, in order; the other stale rows were not read
+    expect(first.results.map((r) => r.connectionId)).toEqual(ids);
+    expect(first).toMatchObject({ scanned: 3, verified: 3, failed: 0, skipped: 0, newInboundDiscovered: 0, candidatesSuppressed: 0, remaining: 2 });
+    const messagesAfterFirst = allMessages();
+    const candidatesAfterFirst = allCandidates();
+    const stagesAfterFirst = ['t-a', 't-b', 't-c'].map((s) => prospect(s).conversationStage);
+
+    // The refreshed rows are no longer stale at 24 h: the normal selection would now pick the OTHER rows ...
+    h.clock.advance(60_000);
+    expect(h.ctx.connectionRepo.listStaleOutboundConversations(25, hoursAgo(24)).map((c) => c.id)).toEqual([conn('t-other1').id, conn('t-other2').id]);
+    // ... and a targeted run at the default threshold refuses to re-read them rather than substituting anything.
+    h.provider.historyCalls = [];
+    const notStale = await h.ctx.staleOutboundRefresh.run({ connectionIds: ids });
+    expect(h.provider.historyCalls).toEqual([]);
+    expect(notStale.results.map((r) => [r.connectionId, r.outcome, r.reason])).toEqual(ids.map((id) => [id, 'skipped', 'NOT_ELIGIBLE:NOT_STALE']));
+
+    // olderThanHours = 0 deliberately re-reads the same three - and only them.
+    const second = await h.ctx.staleOutboundRefresh.run({ connectionIds: ids, olderThanHours: 0 });
+    expect(h.provider.historyCalls).toEqual(['t-c', 't-a', 't-b']);
+    expect(second.results.map((r) => [r.connectionId, r.outcome, r.reason])).toEqual(ids.map((id) => [id, 'verified', 'NO_CHANGE']));
+    expect(allMessages()).toEqual(messagesAfterFirst);
+    expect(allCandidates()).toEqual(candidatesAfterFirst);
+    expect(['t-a', 't-b', 't-c'].map((s) => prospect(s).conversationStage)).toEqual(stagesAfterFirst);
+    expect(campaignStatus(campaign.id)).toBe('PAUSED');
+    expectNoOutbound(spies, groqBefore);
+  });
+
+  it('an ineligible requested id is reported and never read: DNC, wrong state, undiscovered, no prospect, bad profile URL, missing id; eligible ones still run and nothing is substituted', async () => {
+    await pausedCampaignWith({ 'i-ok': [out(PRIOR, 300)], 'i-dnc': [out(PRIOR, 300)], 'i-state': [out(PRIOR, 300)], 'i-undisc': [out(PRIOR, 300)], 'i-nopros': [out(PRIOR, 300)], 'i-url': [out(PRIOR, 300)], 'i-empty': [out(PRIOR, 300)], 'i-spare': [out(PRIOR, 300)] });
+    h.clock.advance(30 * 3_600_000);
+    const id = (slug: string) => conn(slug).id;
+    const ids = { ok: id('i-ok'), dnc: id('i-dnc'), state: id('i-state'), undisc: id('i-undisc'), nopros: id('i-nopros'), url: id('i-url'), empty: id('i-empty') };
+    setConn('i-dnc', 'do_not_contact = 1'); // the flag alone (setDoNotContact would also move the state to OPTED_OUT)
+    setConn('i-state', `conversation_state = 'INBOUND_REPLY'`);
+    setConn('i-undisc', 'conversation_discovered = 0');
+    setConn('i-nopros', 'prospect_id = NULL');
+    setConn('i-url', `linkedin_url = 'https://www.linkedin.com/company/acme'`);
+    setConn('i-empty', `linkedin_url = ''`);
+    const missing = 999_999;
+    const requested = [ids.dnc, ids.state, ids.undisc, ids.ok, ids.nopros, ids.url, ids.empty, missing];
+    const messagesBefore = allMessages();
+    const spies = spyOutbound();
+    const groqBefore = h.groq.calls.length;
+
+    const report = await h.ctx.staleOutboundRefresh.run({ connectionIds: requested });
+    expect(h.provider.historyCalls).toEqual(['i-ok']); // i-spare (eligible, stale) is never substituted
+    expect(report.results.map((r) => [r.connectionId, r.outcome, r.reason])).toEqual([
+      [ids.dnc, 'skipped', 'NOT_ELIGIBLE:DO_NOT_CONTACT'],
+      [ids.state, 'skipped', 'NOT_ELIGIBLE:WRONG_STATE:INBOUND_REPLY'],
+      [ids.undisc, 'skipped', 'NOT_ELIGIBLE:NOT_DISCOVERED'],
+      [ids.ok, 'verified', 'NO_CHANGE'],
+      [ids.nopros, 'skipped', 'NOT_ELIGIBLE:NO_PROSPECT'],
+      [ids.url, 'skipped', 'NOT_ELIGIBLE:INVALID_PROFILE_URL'],
+      [ids.empty, 'skipped', 'NOT_ELIGIBLE:INVALID_PROFILE_URL'],
+      [missing, 'skipped', 'NOT_FOUND']
+    ]);
+    expect(report).toMatchObject({ scanned: 8, verified: 1, failed: 0, skipped: 7 });
+    expect(allMessages()).toEqual(messagesBefore);
+    expectNoOutbound(spies, groqBefore);
+  });
+
+  it('input validation: duplicates, empty, > 25, non-integer, and combining with batchSize are rejected by the IPC schema and the service', async () => {
+    const s = StaleOutboundRefreshRequestSchema;
+    expect(s.safeParse({ connectionIds: [1, 2, 3], olderThanHours: 0 }).success).toBe(true);
+    expect(s.safeParse({ connectionIds: [1, 1] }).success).toBe(false);
+    expect(s.safeParse({ connectionIds: [] }).success).toBe(false);
+    expect(s.safeParse({ connectionIds: Array.from({ length: 26 }, (_, i) => i + 1) }).success).toBe(false);
+    expect(s.safeParse({ connectionIds: Array.from({ length: 25 }, (_, i) => i + 1) }).success).toBe(true);
+    expect(s.safeParse({ connectionIds: [1.5] }).success).toBe(false);
+    expect(s.safeParse({ connectionIds: [0] }).success).toBe(false);
+    expect(s.safeParse({ connectionIds: [1], batchSize: 3 }).success).toBe(false);
+    expect(s.safeParse({ batchSize: 3 }).success).toBe(true);
+    expect(s.optional().safeParse(undefined).success).toBe(true);
+
+    const run = (o: Parameters<typeof h.ctx.staleOutboundRefresh.run>[0]) => h.ctx.staleOutboundRefresh.run(o);
+    await expect(run({ connectionIds: [4, 4] })).rejects.toBeInstanceOf(ValidationError);
+    await expect(run({ connectionIds: [] })).rejects.toBeInstanceOf(ValidationError);
+    await expect(run({ connectionIds: Array.from({ length: 26 }, (_, i) => i + 1) })).rejects.toBeInstanceOf(ValidationError);
+    await expect(run({ connectionIds: [2.5] })).rejects.toBeInstanceOf(ValidationError);
+    await expect(run({ connectionIds: [1], batchSize: 1 })).rejects.toBeInstanceOf(ValidationError);
+    expect(h.provider.historyCalls).toEqual([]);
+  });
+
+  it('the RUNNING-campaign guard (and every other guard) still blocks a targeted run before anything is read', async () => {
+    const campaign = await pausedCampaignWith({ 'x-1': [out(PRIOR, 300)] });
+    h.clock.advance(30 * 3_600_000);
+    const ids = [conn('x-1').id];
+    const messagesBefore = allMessages();
+    expect((await h.ctx.campaigns.resume(campaign.id)).ok).toBe(true);
+    let report = await h.ctx.staleOutboundRefresh.run({ connectionIds: ids, olderThanHours: 0 });
+    expect(report.refused).toMatch(/RUNNING/);
+    expect(campaignStatus(campaign.id)).toBe('RUNNING');
+    h.ctx.campaigns.pause(campaign.id);
+    h.ctx.settings.update({ pauseAutomation: true });
+    report = await h.ctx.staleOutboundRefresh.run({ connectionIds: ids });
+    expect(report.refused).toMatch(/pauseAutomation/);
+    h.ctx.settings.update({ pauseAutomation: false });
+    await h.provider.close();
+    report = await h.ctx.staleOutboundRefresh.run({ connectionIds: ids });
+    expect(report.refused).toMatch(/not ready/);
+    expect(h.provider.historyCalls).toEqual([]);
+    expect(allMessages()).toEqual(messagesBefore);
+  });
+
+  it('normal mode is unchanged when connectionIds is omitted: batchSize and threshold drive the same selection order', async () => {
+    await pausedCampaignWith({ 'n-1': [out(PRIOR, 300)], 'n-2': [out(PRIOR, 300)], 'n-3': [out(PRIOR, 300)] });
+    h.clock.advance(30 * 3_600_000);
+    h.ctx.followUps.skip(h.ctx.followUpRepo.liveForProspect(prospect('n-1').id)!.id, 'operator skipped'); // no live work -> last
+    const expected = h.ctx.connectionRepo.listStaleOutboundConversations(2, hoursAgo(24)).map((c) => c.linkedinProfileUrl.split('/').pop());
+    expect(expected).toEqual(['n-2', 'n-3']);
+    const report = await h.ctx.staleOutboundRefresh.run({ batchSize: 2 });
+    expect(h.provider.historyCalls).toEqual(expected);
+    expect(report).toMatchObject({ scanned: 2, remaining: 1 });
+    expect(await h.ctx.staleOutboundRefresh.run({ olderThanHours: 48 })).toMatchObject({ scanned: 0 });
+  });
+});
+

@@ -38,8 +38,24 @@ export const ConnectionListQuerySchema = z
   })
   .strict();
 export const SyncBatchRequestSchema = z.object({ batchSize: z.number().int().min(1).max(50).optional() }).strict();
-/** Read-only stale OUTBOUND_NO_REPLY refresh: batch 1-25 (default 10), staleness threshold 0-720 h (default 24). */
-export const StaleOutboundRefreshRequestSchema = z.object({ batchSize: z.number().int().min(1).max(25).optional(), olderThanHours: z.number().min(0).max(720).optional() }).strict();
+/**
+ * Read-only stale OUTBOUND_NO_REPLY refresh: batch 1-25 (default 10), staleness threshold 0-720 h (default 24).
+ * `connectionIds` (diagnostics / controlled canary): read only these 1-25 distinct connections, each still subject to
+ * every selection rule; it replaces the batch selection, so it cannot be combined with `batchSize`.
+ */
+export const StaleOutboundRefreshRequestSchema = z
+  .object({
+    batchSize: z.number().int().min(1).max(25).optional(),
+    olderThanHours: z.number().min(0).max(720).optional(),
+    connectionIds: z
+      .array(z.number().int().positive())
+      .min(1)
+      .max(25)
+      .refine((ids) => new Set(ids).size === ids.length, 'connectionIds must not contain duplicates.')
+      .optional()
+  })
+  .strict()
+  .refine((r) => r.connectionIds === undefined || r.batchSize === undefined, 'connectionIds cannot be combined with batchSize.');
 export const ConnectionIdSchema = z.object({ connectionId: z.number().int().positive() }).strict();
 export const DoNotContactSchema = z.object({ connectionId: z.number().int().positive(), on: z.boolean(), reason: z.string().trim().max(300).nullable().default(null) }).strict();
 export const FollowUpListQuerySchema = z

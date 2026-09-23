@@ -7,6 +7,7 @@ import { OUTREACH_ACTIONS, STALE_OUTBOUND_REFRESH_AFTER_HOURS, STALE_OUTBOUND_RE
 import { AppError, ValidationError, describeError } from '../errors';
 import { isChallengeState } from '../linkedin/pause-policy';
 import { MAX_HISTORY_BATCH } from './connection-sync.service';
+import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
 
 /** Longest threshold the operator may pass (30 days). */
 export const MAX_STALE_OUTBOUND_HOURS = 720;
@@ -30,6 +31,7 @@ export interface StaleOutboundRefreshDeps {
   connections: {
     get(id: number): ConnectionRecord | null;
     listStaleOutboundConversations(limit: number, olderThanIso: string): ConnectionRecord[];
+    listStaleOutboundByIds(ids: readonly number[], olderThanIso: string): ConnectionRecord[];
     countStaleOutboundConversations(olderThanIso: string): number;
   };
   countInbound: (prospectId: number) => number;
@@ -56,7 +58,16 @@ export interface StaleOutboundRefreshDeps {
 export interface StaleOutboundRefreshOptions {
   batchSize?: number;
   olderThanHours?: number;
+  /**
+   * Targeted mode (diagnostics / controlled canary): read ONLY these connections, in this order. Each one must
+   * still pass every stale-outbound selection rule; one that does not is reported `skipped` and never read, and no
+   * other conversation is ever substituted. Cannot be combined with `batchSize`.
+   */
+  connectionIds?: readonly number[];
 }
+
+/** One planned read (targeted mode may also carry requested ids that were refused before any read). */
+type PlanItem = { connection: ConnectionRecord } | { rejected: StaleOutboundRefreshResult };
 
 const HOLDER = 'stale-outbound-refresh';
 
@@ -107,14 +118,23 @@ export class StaleOutboundRefreshService {
     if (!Number.isFinite(olderThanHours) || olderThanHours < 0 || olderThanHours > MAX_STALE_OUTBOUND_HOURS) {
       throw new ValidationError(`The staleness threshold must be between 0 and ${MAX_STALE_OUTBOUND_HOURS} hours.`, [`Requested: ${String(olderThanHours)}`]);
     }
+    const connectionIds = options.connectionIds;
+    if (connectionIds !== undefined) {
+      if (options.batchSize !== undefined) throw new ValidationError('connectionIds cannot be combined with batchSize.', []);
+      if (!Array.isArray(connectionIds) || connectionIds.length < 1 || connectionIds.length > MAX_HISTORY_BATCH) {
+        throw new ValidationError(`A targeted stale-outbound refresh takes between 1 and ${MAX_HISTORY_BATCH} connection ids.`, [`Requested: ${String(connectionIds?.length)}`]);
+      }
+      if (connectionIds.some((id) => !Number.isInteger(id) || id < 1)) throw new ValidationError('Connection ids must be positive integers.', [connectionIds.join(', ')]);
+      if (new Set(connectionIds).size !== connectionIds.length) throw new ValidationError('Connection ids must not contain duplicates.', [connectionIds.join(', ')]);
+    }
     if (this.inFlight) throw new AppError('REFRESH_IN_PROGRESS', 'A stale-outbound refresh is already running.');
-    this.inFlight = this.batch(batchSize, olderThanHours).finally(() => {
+    this.inFlight = this.batch(batchSize, olderThanHours, connectionIds ? [...connectionIds] : null).finally(() => {
       this.inFlight = null;
     });
     return this.inFlight;
   }
 
-  private async batch(batchSize: number, olderThanHours: number): Promise<StaleOutboundRefreshReport> {
+  private async batch(batchSize: number, olderThanHours: number, connectionIds: number[] | null): Promise<StaleOutboundRefreshReport> {
     const startedAt = this.now().toISOString();
     const olderThan = new Date(this.now().getTime() - olderThanHours * 3_600_000).toISOString();
     const campaignsBefore = this.deps.campaigns.statuses();
@@ -141,7 +161,7 @@ export class StaleOutboundRefreshService {
       };
     };
     const refuse = (reason: string): StaleOutboundRefreshReport => {
-      this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.STALE_OUTBOUND_REFRESHED, `Stale-outbound refresh refused: ${reason}`, { metadata: { refused: reason, olderThanHours } });
+      this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.STALE_OUTBOUND_REFRESHED, `Stale-outbound refresh refused: ${reason}`, { metadata: { refused: reason, olderThanHours, connectionIds } });
       return report({ refused: reason });
     };
 
@@ -159,8 +179,15 @@ export class StaleOutboundRefreshService {
     const results: StaleOutboundRefreshResult[] = [];
     let stoppedReason: string | null = null;
     try {
-      const selected = this.deps.connections.listStaleOutboundConversations(batchSize, olderThan);
-      for (const [index, connection] of selected.entries()) {
+      const plan: PlanItem[] = connectionIds
+        ? this.planTargeted(connectionIds, olderThan)
+        : this.deps.connections.listStaleOutboundConversations(batchSize, olderThan).map((connection) => ({ connection }));
+      for (const [index, item] of plan.entries()) {
+        if ('rejected' in item) {
+          results.push(item.rejected);
+          continue;
+        }
+        const { connection } = item;
         if (stoppedReason) {
           results.push(this.result(connection, 'skipped', 'BATCH_STOPPED', `Not read: ${stoppedReason}`));
           continue;
@@ -168,7 +195,7 @@ export class StaleOutboundRefreshService {
         const outcome = await this.refreshOne(connection);
         results.push(outcome.result);
         if (outcome.stop) stoppedReason = outcome.stop;
-        else if (index < selected.length - 1) await this.wait(1_500 + Math.floor(Math.random() * 1_500));
+        else if (plan.slice(index + 1).some((next) => 'connection' in next)) await this.wait(1_500 + Math.floor(Math.random() * 1_500));
       }
     } finally {
       release();
@@ -183,6 +210,7 @@ export class StaleOutboundRefreshService {
         metadata: {
           olderThanHours,
           olderThan,
+          connectionIds,
           scanned: final.scanned,
           verified: final.verified,
           failed: final.failed,
@@ -196,6 +224,35 @@ export class StaleOutboundRefreshService {
       }
     );
     return final;
+  }
+
+  /**
+   * Targeted mode: the requested ids in the requested order. Eligibility is decided by the repository's normal
+   * stale-outbound selection rules (listStaleOutboundByIds) plus a canonical profile-URL check; anything else is
+   * reported `skipped` with the rule(s) it fails and is never read. Nothing is ever substituted for it.
+   */
+  private planTargeted(ids: number[], olderThan: string): PlanItem[] {
+    const eligible = new Map(this.deps.connections.listStaleOutboundByIds(ids, olderThan).map((c) => [c.id, c]));
+    return ids.map((id): PlanItem => {
+      const connection = eligible.get(id);
+      if (connection && normalizeLinkedInProfileUrl(connection.linkedinProfileUrl).ok) return { connection };
+      const record = connection ?? this.deps.connections.get(id);
+      if (!record) {
+        return {
+          rejected: { connectionId: id, prospectId: null, name: '', outcome: 'skipped', reason: 'NOT_FOUND', detail: `Connection #${id} does not exist; nothing was read.`, stateBefore: 'UNKNOWN', stateAfter: null, newInbound: 0, suppressedCandidateIds: [] }
+        };
+      }
+      const failures = [
+        record.conversationState !== 'OUTBOUND_NO_REPLY' ? `WRONG_STATE:${record.conversationState}` : null,
+        record.conversationDiscovered ? null : 'NOT_DISCOVERED',
+        record.doNotContact ? 'DO_NOT_CONTACT' : null,
+        record.prospectId === null ? 'NO_PROSPECT' : null,
+        normalizeLinkedInProfileUrl(record.linkedinProfileUrl).ok ? null : 'INVALID_PROFILE_URL',
+        record.historySyncedAt !== null && record.historySyncedAt >= olderThan ? 'NOT_STALE' : null
+      ].filter((f): f is string => f !== null);
+      const reason = `NOT_ELIGIBLE:${failures.length > 0 ? failures.join(',') : 'SELECTION_RULES'}`;
+      return { rejected: this.result(record, 'skipped', reason, `Connection #${id} does not meet the stale-outbound refresh rules (${reason}); it was not read and nothing was written.`) };
+    });
   }
 
   /** Read, check and persist one conversation. `stop` ends the batch (a LinkedIn safety state or a closed browser). */

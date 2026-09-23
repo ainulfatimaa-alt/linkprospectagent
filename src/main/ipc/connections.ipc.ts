@@ -30,7 +30,7 @@ export function registerConnectionsIpc(ctx: AppContext): void {
   handleIpc(ctx, IPC.connections.runReverifyBatch, SyncBatchRequestSchema.optional(), (q) => ctx.connectionSync.runReverifyBatch(q?.batchSize));
   handleIpc(ctx, IPC.connections.runReconcileBatch, SyncBatchRequestSchema.optional(), (q) => ctx.connectionSync.runReconcileBatch(q?.batchSize));
   // Read-only: re-reads stale OUTBOUND_NO_REPLY threads while the campaign stays PAUSED. Never sends, drafts or resumes.
-  handleIpc(ctx, IPC.connections.runStaleOutboundRefresh, StaleOutboundRefreshRequestSchema.optional(), (q) => ctx.staleOutboundRefresh.run({ batchSize: q?.batchSize, olderThanHours: q?.olderThanHours }));
+  handleIpc(ctx, IPC.connections.runStaleOutboundRefresh, StaleOutboundRefreshRequestSchema.optional(), (q) => ctx.staleOutboundRefresh.run({ batchSize: q?.batchSize, olderThanHours: q?.olderThanHours, connectionIds: q?.connectionIds }));
   handleIpc(ctx, IPC.connections.getStats, z.undefined(), () => ctx.connectionRepo.stats());
   handleIpc(ctx, IPC.connections.list, ConnectionListQuerySchema.partial().optional(), (q) => ctx.connectionRepo.list(ConnectionListQuerySchema.parse(q ?? {})));
   handleIpc(ctx, IPC.connections.setDoNotContact, DoNotContactSchema, ({ connectionId, on, reason }) => ctx.connectionSync.setDoNotContact(connectionId, on, reason));

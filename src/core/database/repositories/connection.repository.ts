@@ -311,6 +311,18 @@ export class ConnectionRepository {
     return rows.map(rowToRecord);
   }
 
+  /**
+   * Targeted variant for a controlled refresh of named conversations: only the
+   * requested ids, and only those that pass exactly the same stale-outbound
+   * selection rules (STALE_OUTBOUND_WHERE). Never fills up with other rows.
+   */
+  listStaleOutboundByIds(ids: readonly number[], olderThanIso: string): ConnectionRecord[] {
+    const rows = this.db
+      .prepare(`SELECT c.* FROM linkedin_connections c WHERE c.id IN (SELECT value FROM json_each(@ids)) AND ${STALE_OUTBOUND_WHERE} ORDER BY c.id ASC`)
+      .all({ ids: JSON.stringify(ids), olderThan: olderThanIso }) as ConnectionRow[];
+    return rows.map(rowToRecord);
+  }
+
   countStaleOutboundConversations(olderThanIso: string): number {
     return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections c WHERE ${STALE_OUTBOUND_WHERE}`).get({ olderThan: olderThanIso }) as { c: number }).c;
   }
