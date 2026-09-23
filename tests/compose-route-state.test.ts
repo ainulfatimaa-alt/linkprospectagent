@@ -262,3 +262,30 @@ describe('send-path guarantees around the retry (fake provider, real service)', 
     expect(h.provider.sendCalls).toHaveLength(1);
   });
 });
+
+describe('read trace on the real provider (getConversationHistory)', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('a read that finds the page still unproven (UNKNOWN) fails exactly as before and returns its step trace: every state poll plus the final result', async () => {
+    const p = new ScriptedProvider({ profileDir: 'unused', getLaunchConfig: () => ({ channel: 'auto', navigationTimeoutMs: 1000 }), onBrowserClosed: () => undefined });
+    vi.spyOn(Date, 'now').mockImplementation(() => p.clock);
+    // The live canary: the browser was left on a compose page whose authenticated shell never rendered.
+    const STUCK = { ...HYDRATING, url: 'https://www.linkedin.com/messaging/compose/' };
+    p.script = [STUCK];
+    const fakePage = { url: () => STUCK.url, isClosed: () => false, frames: () => [], mainFrame: () => null };
+    const internals = p as unknown as { context: unknown; ensurePage: () => Promise<unknown> };
+    internals.context = { pages: () => [fakePage] };
+    internals.ensurePage = async () => fakePage;
+
+    const r = await p.getConversationHistory({ profileUrl: 'https://www.linkedin.com/in/amol-test-1', expectedFullName: 'Amol Test', expectedFirstName: 'Amol' });
+    expect(r).toMatchObject({ ok: false, code: 'LINKEDIN_STATE_UNKNOWN', accountState: 'UNKNOWN' });
+    expect(r.ok ? '' : r.message).toMatch(/before navigating to the profile.*no credible authenticated navigation/);
+    expect(p.inspections).toBe(9); // unchanged 8 s settle window: initial + 8 re-polls, nothing extra for the trace
+    const steps = r.trace!.map((e) => e.step);
+    expect(steps).toEqual([...Array.from({ length: 9 }, (_, i) => `1:initial-state:poll${i}`), 'history:result']);
+    expect(r.trace![0]).toMatchObject({ url: 'https://www.linkedin.com/messaging/compose/', detail: { state: 'UNKNOWN', authenticatedSignals: [], hasAuthenticatedNav: false, title: 'linkedin' } });
+    expect(r.trace![9]).toMatchObject({ step: 'history:result', detail: { ok: false, code: 'LINKEDIN_STATE_UNKNOWN', accountState: 'UNKNOWN' } });
+    expect(r.trace![8].elapsedMs).toBe(8000);
+    expect(JSON.stringify(r.trace)).not.toMatch(/cookie|token|password/i);
+  });
+});

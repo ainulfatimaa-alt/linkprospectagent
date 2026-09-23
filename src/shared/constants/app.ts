@@ -102,6 +102,8 @@ export const OUTREACH_ACTIONS = {
   STALE_OUTBOUND_REFRESHED: 'STALE_OUTBOUND_REFRESHED',
   /** The stale-outbound refresh found an inbound message the database did not know about. */
   STALE_OUTBOUND_NEW_INBOUND: 'STALE_OUTBOUND_NEW_INBOUND',
+  /** Step trace of one stale-outbound thread read (diagnostics; one row per read, bounded). */
+  STALE_OUTBOUND_READ_TRACE: 'STALE_OUTBOUND_READ_TRACE',
   FOLLOWUP_CANDIDATE_CREATED: 'FOLLOWUP_CANDIDATE_CREATED',
   FOLLOWUP_DRAFTED: 'FOLLOWUP_DRAFTED',
   FOLLOWUP_DRAFT_REJECTED: 'FOLLOWUP_DRAFT_REJECTED',

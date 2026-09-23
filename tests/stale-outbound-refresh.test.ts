@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { connect, createHarness, FakeGroq, type Harness } from './helpers/outreach-harness';
-import type { LinkedInThreadMessage } from '../src/core/providers';
+import type { LinkedInConversationHistory, LinkedInSendTraceEntry, LinkedInThreadMessage } from '../src/core/providers';
 import type { CampaignRecord } from '../src/shared/types/campaigns';
 import { StaleOutboundRefreshService, type StaleOutboundRefreshDeps } from '../src/core/connections/stale-outbound-refresh.service';
 import { OutreachSchedulerService } from '../src/core/scheduler/outreach-scheduler.service';
@@ -577,6 +577,164 @@ describe('targeted mode (connectionIds): exactly the requested conversations, ne
     expect(h.provider.historyCalls).toEqual(expected);
     expect(report).toMatchObject({ scanned: 2, remaining: 1 });
     expect(await h.ctx.staleOutboundRefresh.run({ olderThanHours: 48 })).toMatchObject({ scanned: 0 });
+  });
+});
+
+describe('fail-closed on an unproven LinkedIn state, and the per-read diagnostic trace', () => {
+  /** The live failure: the compose page never showed the authenticated shell within the settle window. */
+  const UNKNOWN_FAILURE: LinkedInConversationHistory = {
+    ok: false,
+    code: 'LINKEDIN_STATE_UNKNOWN',
+    accountState: 'UNKNOWN',
+    message: 'LinkedIn state was UNKNOWN after opening the message composer; the send was stopped. (Member URL but no credible authenticated navigation was found (page may still be loading). at https://www.linkedin.com/messaging/compose/)'
+  };
+  const traceFor = (slug: string, ok: boolean): LinkedInSendTraceEntry[] => [
+    { step: '1:initial-state:poll0', at: '2026-09-23T09:54:02.000Z', elapsedMs: 40, url: 'https://www.linkedin.com/feed/', pageIndex: 0, pageCount: 1, pageClosed: false, detail: { state: 'CONNECTED', authenticatedSignals: ['messaging', 'me'] } },
+    { step: '2:profile-state:poll0', at: '2026-09-23T09:54:05.000Z', elapsedMs: 3_000, url: `https://www.linkedin.com/in/${slug}`, pageIndex: 0, pageCount: 1, pageClosed: false, detail: { state: 'CONNECTED' } },
+    { step: '4:compose-state:poll0', at: '2026-09-23T09:54:12.000Z', elapsedMs: 10_000, url: 'https://www.linkedin.com/messaging/compose/', pageIndex: 0, pageCount: 1, pageClosed: false, detail: { state: ok ? 'CONNECTED' : 'UNKNOWN', authenticatedSignals: [], title: 'linkedin' } },
+    { step: 'history:result', at: '2026-09-23T09:54:20.000Z', elapsedMs: 18_000, url: null, pageIndex: -1, pageCount: 1, pageClosed: true, detail: { ok } }
+  ];
+  /** Wrap the fake reader: scripted results per slug (the call is still recorded), every read returns a trace. */
+  function scriptReads(script: Record<string, LinkedInConversationHistory>, withTrace = true) {
+    const read = h.provider.getConversationHistory.bind(h.provider);
+    return vi.spyOn(h.provider, 'getConversationHistory').mockImplementation(async (target) => {
+      const slug = target.profileUrl.replace('https://www.linkedin.com/in/', '');
+      let result: LinkedInConversationHistory;
+      if (script[slug]) {
+        h.provider.historyCalls.push(slug);
+        result = script[slug];
+      } else result = await read(target);
+      return withTrace ? { ...result, trace: traceFor(slug, result.ok) } : result;
+    });
+  }
+  const traceRows = () => h.ctx.db.prepare(`SELECT entity_id, severity, metadata_json FROM activity_log WHERE action = 'STALE_OUTBOUND_READ_TRACE' ORDER BY id`).all() as { entity_id: string; severity: string; metadata_json: string }[];
+
+  it('LINKEDIN_STATE_UNKNOWN on one target: it is READ_FAILED, every later target is BATCH_STOPPED and never read, nothing is written for them', async () => {
+    await pausedCampaignWith({ 'k-a': [out(PRIOR, 300)], 'k-b': [out(PRIOR, 300)], 'k-c': [out(PRIOR, 300)], 'k-d': [out(PRIOR, 300)] });
+    h.clock.advance(30 * 3_600_000);
+    h.provider.histories['k-c'].push(inb('Hello Jane', 10)); // would be imported if (wrongly) read
+    scriptReads({ 'k-b': UNKNOWN_FAILURE });
+    const ids = [conn('k-a').id, conn('k-b').id, conn('k-c').id, conn('k-d').id];
+    const before = { c: conn('k-c'), d: conn('k-d'), messages: allMessages(), candidates: allCandidates() };
+    const spies = spyOutbound();
+    const groqBefore = h.groq.calls.length;
+
+    const report = await h.ctx.staleOutboundRefresh.run({ connectionIds: ids, olderThanHours: 0 });
+    expect(h.provider.historyCalls).toEqual(['k-a', 'k-b']); // k-c and k-d were never opened
+    expect(report.results.map((r) => [r.connectionId, r.outcome, r.reason])).toEqual([
+      [ids[0], 'verified', 'NO_CHANGE'],
+      [ids[1], 'failed', 'READ_FAILED:LINKEDIN_STATE_UNKNOWN'],
+      [ids[2], 'skipped', 'BATCH_STOPPED'],
+      [ids[3], 'skipped', 'BATCH_STOPPED']
+    ]);
+    expect(report.stoppedReason).toMatch(/could not be proven CONNECTED.*LINKEDIN_STATE_UNKNOWN, UNKNOWN/);
+    expect(report.results[1].detail).toMatch(/no credible authenticated navigation/); // the real reason is kept
+    expect(report).toMatchObject({ verified: 1, failed: 1, skipped: 2, newInboundDiscovered: 0 });
+    expect(conn('k-c')).toEqual(before.c);
+    expect(conn('k-d')).toEqual(before.d);
+    expect(allMessages()).toEqual(before.messages);
+    expect(allCandidates()).toEqual(before.candidates);
+    // Stopped targets were not read, so they carry no trace and no trace row.
+    expect(report.results[2].trace).toBeUndefined();
+    expect(traceRows().map((r) => Number(r.entity_id))).toEqual([ids[0], ids[1]]);
+    expectNoOutbound(spies, groqBefore);
+  });
+
+  it('any other failed read whose state is not positively CONNECTED also stops the batch (e.g. a navigation failure observed as UNKNOWN)', async () => {
+    await pausedCampaignWith({ 'm-a': [out(PRIOR, 300)], 'm-b': [out(PRIOR, 300)] });
+    h.clock.advance(30 * 3_600_000);
+    scriptReads({ 'm-a': { ok: false, code: 'NAVIGATION_FAILED', accountState: 'UNKNOWN', message: 'LinkedIn did not load in time.' } });
+    const report = await h.ctx.staleOutboundRefresh.run({ connectionIds: [conn('m-a').id, conn('m-b').id] });
+    expect(h.provider.historyCalls).toEqual(['m-a']);
+    expect(report.results.map((r) => r.reason)).toEqual(['READ_FAILED:NAVIGATION_FAILED', 'BATCH_STOPPED']);
+    expect(report.stoppedReason).toMatch(/NAVIGATION_FAILED, UNKNOWN/);
+  });
+
+  it('a failed read while LinkedIn is still positively CONNECTED does NOT trigger the stop: the batch continues as before', async () => {
+    await pausedCampaignWith({ 'n-a': [out(PRIOR, 300)], 'n-b': [out(PRIOR, 300)], 'n-c': [out(PRIOR, 300)] });
+    h.clock.advance(30 * 3_600_000);
+    scriptReads({
+      'n-a': { ok: false, code: 'RECIPIENT_MISMATCH', accountState: 'CONNECTED', message: 'The open conversation is with someone else.' },
+      'n-b': { ok: false, code: 'COMPOSER_NOT_FOUND', accountState: 'CONNECTED', message: 'The message composer did not open.' }
+    });
+    const report = await h.ctx.staleOutboundRefresh.run({ connectionIds: [conn('n-a').id, conn('n-b').id, conn('n-c').id] });
+    expect(h.provider.historyCalls).toEqual(['n-a', 'n-b', 'n-c']);
+    expect(report.stoppedReason).toBeNull();
+    expect(report.results.map((r) => r.reason)).toEqual(['READ_FAILED:RECIPIENT_MISMATCH', 'READ_FAILED:COMPOSER_NOT_FOUND', 'NO_CHANGE']);
+  });
+
+  it('existing stops are intact: a closed browser mid-batch still stops it (challenge stop is covered above)', async () => {
+    await pausedCampaignWith({ 'b-a': [out(PRIOR, 300)], 'b-b': [out(PRIOR, 300)], 'b-c': [out(PRIOR, 300)] });
+    h.clock.advance(30 * 3_600_000);
+    scriptReads({ 'b-b': { ok: false, code: 'BROWSER_CLOSED', accountState: 'DISCONNECTED', message: 'The LinkedIn browser is not open.' } });
+    const report = await h.ctx.staleOutboundRefresh.run({ connectionIds: [conn('b-a').id, conn('b-b').id, conn('b-c').id] });
+    expect(h.provider.historyCalls).toEqual(['b-a', 'b-b']);
+    expect(report.stoppedReason).toMatch(/no longer usable \(BROWSER_CLOSED, DISCONNECTED\)/);
+    expect(report.results.map((r) => r.reason)).toEqual(['NO_CHANGE', 'READ_FAILED:BROWSER_CLOSED', 'BATCH_STOPPED']);
+  });
+
+  it('the trace of a successful and of a failed read is on the result and in one bounded activity row per read; nothing secret, nothing unbounded', async () => {
+    await pausedCampaignWith({ 't-ok': [out(PRIOR, 300)], 't-bad': [out(PRIOR, 300)] });
+    h.clock.advance(30 * 3_600_000);
+    scriptReads({ 't-bad': { ok: false, code: 'COMPOSER_NOT_FOUND', accountState: 'CONNECTED', message: 'The message composer did not open.' } });
+    const report = await h.ctx.staleOutboundRefresh.run({ connectionIds: [conn('t-ok').id, conn('t-bad').id] });
+    const [ok, bad] = report.results;
+    expect(ok.outcome).toBe('verified');
+    expect(ok.trace!.map((s) => s.step)).toEqual(['1:initial-state:poll0', '2:profile-state:poll0', '4:compose-state:poll0', 'history:result']);
+    expect(bad.outcome).toBe('failed');
+    expect(bad.trace!.map((s) => s.step)).toEqual(['1:initial-state:poll0', '2:profile-state:poll0', '4:compose-state:poll0', 'history:result']);
+    expect(ok.trace![0]).toEqual({ step: '1:initial-state:poll0', at: '2026-09-23T09:54:02.000Z', elapsedMs: 40, url: 'https://www.linkedin.com/feed/', detail: { state: 'CONNECTED', authenticatedSignals: ['messaging', 'me'] } });
+
+    const rows = traceRows();
+    expect(rows.map((r) => [Number(r.entity_id), r.severity])).toEqual([
+      [conn('t-ok').id, 'info'],
+      [conn('t-bad').id, 'warning']
+    ]);
+    const meta = JSON.parse(rows[1].metadata_json);
+    expect(meta).toMatchObject({ connectionId: conn('t-bad').id, outcome: 'failed', reason: 'READ_FAILED:COMPOSER_NOT_FOUND', durationMs: 18_000 });
+    expect(meta.trace).toHaveLength(4);
+    expect(rows.map((r) => r.metadata_json).join('')).not.toMatch(/cookie|token|password|li_at|JSESSIONID/i);
+
+    // Bounded: a runaway trace is cut at 60 steps.
+    const long = Array.from({ length: 200 }, (_, i) => ({ step: `x:${i}`, at: '2026-09-23T10:00:00.000Z', elapsedMs: i, url: null, pageIndex: 0, pageCount: 1, pageClosed: false }));
+    vi.restoreAllMocks();
+    const read = h.provider.getConversationHistory.bind(h.provider);
+    vi.spyOn(h.provider, 'getConversationHistory').mockImplementation(async (t) => ({ ...(await read(t)), trace: long }));
+    h.clock.advance(60_000); // the frozen test clock: just-read rows are only "older than now" once time has moved
+    const again = await h.ctx.staleOutboundRefresh.run({ connectionIds: [conn('t-ok').id], olderThanHours: 0 });
+    expect(again.results[0].trace).toHaveLength(60);
+  });
+
+  it('the trace changes nothing: import, reclassification and PROSPECT_HAS_REPLIED suppression are identical with and without it', async () => {
+    const outcome = async (withTrace: boolean) => {
+      await pausedCampaignWith({ 'w-reply': [out(PRIOR, 300)], 'w-quiet': [out(PRIOR, 300)] });
+      const replied = await draftFollowUp('w-reply');
+      h.clock.advance(30 * 3_600_000);
+      h.provider.histories['w-reply'].push(inb('Thanks Jane - what exactly do you do?', 150));
+      scriptReads({}, withTrace);
+      const report = await h.ctx.staleOutboundRefresh.run({ connectionIds: [conn('w-reply').id, conn('w-quiet').id] });
+      const p = prospect('w-reply');
+      return {
+        results: report.results.map(({ trace: _trace, connectionId: _c, prospectId: _p, ...r }) => ({ ...r, suppressed: r.suppressedCandidateIds.length })).map(({ suppressedCandidateIds: _s, ...r }) => r),
+        counts: { newInbound: report.newInboundDiscovered, suppressed: report.candidatesSuppressed },
+        replied: { state: conn('w-reply').conversationState, inbound: h.ctx.messageRepo.countInbound(p.id), candidate: h.ctx.followUpRepo.get(replied.candidateId)!.status, draft: h.ctx.messageRepo.get(replied.draftId)!.status, stage: h.ctx.prospects.get(p.id).conversationStage },
+        messages: (allMessages() as { direction: string; send_status: string; body: string; imported: number }[]).map((m) => [m.direction, m.send_status, m.body, m.imported]),
+        traced: report.results.every((r) => (withTrace ? r.trace !== undefined : r.trace === undefined)),
+        sends: h.provider.sendCalls.length
+      };
+    };
+    const traced = await outcome(true);
+    await h.cleanup();
+    h = createHarness();
+    await connect(h);
+    h.provider.enforceThreadRules = true;
+    const plain = await outcome(false);
+    expect(traced.traced).toBe(true);
+    expect(plain.traced).toBe(true);
+    expect({ ...traced, traced: null }).toEqual({ ...plain, traced: null });
+    expect(traced.replied).toMatchObject({ state: 'INBOUND_REPLY', inbound: 1, candidate: 'SKIPPED', draft: 'superseded' });
+    expect(traced.counts).toEqual({ newInbound: 1, suppressed: 1 });
+    expect(traced.sends).toBe(0);
   });
 });
 

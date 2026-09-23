@@ -546,7 +546,21 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
    * NEVER_CONTACTED - the read did not stabilise within the bounded window.
    */
   async getConversationHistory(target: LinkedInSendTarget): Promise<LinkedInConversationHistory> {
-    const opened = await this.openVerifiedConversation(target);
+    // Diagnostic step trace (same bounded, secret-free collector the send path uses). Recording never changes the read.
+    const tracer = new SendTracer(() => this.context?.pages() ?? []);
+    const result = await this.getConversationHistoryTraced(target, tracer);
+    tracer.record(
+      'history:result',
+      null,
+      result.ok
+        ? { ok: true, found: result.found, settled: result.settled, pollsUsed: result.pollsUsed, messageCount: result.messages.length, accountState: result.accountState }
+        : { ok: false, code: result.code, accountState: result.accountState, message: result.message.slice(0, 200) }
+    );
+    return { ...result, trace: tracer.entries };
+  }
+
+  private async getConversationHistoryTraced(target: LinkedInSendTarget, tracer: SendTracer): Promise<LinkedInConversationHistory> {
+    const opened = await this.openVerifiedConversation(target, tracer);
     if (!opened.ok) {
       const r = opened.result;
       if (r.outcome === 'FAILED' && r.code === 'MESSAGE_CONTROL_UNAVAILABLE') {
@@ -558,9 +572,11 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     }
     const { page, scope, container } = opened;
     const slug = linkedInProfileSlug(target.profileUrl) ?? '';
-    const settled = await this.settleThreadHistoryFor(page, scope, container, target, slug);
+    const settled = await this.settleThreadHistoryFor(page, scope, container, target, slug, tracer, 'history');
+    tracer.record('history:settled', page, { settled: settled.settled, pollsUsed: settled.pollsUsed, messageCount: settled.messages.length, blockedState: settled.blockedState?.state ?? null, recipientMismatch: settled.recipientMismatch !== null });
     const displayTimeZone = await this.detectDisplayTimeZone(scope);
     await this.closeConversationOverlay(scope, container, page);
+    tracer.record('history:closed', page);
     if (settled.blockedState) return { ok: false, code: this.blockCodeForState(settled.blockedState.state), accountState: settled.blockedState.state, message: `LinkedIn state was ${settled.blockedState.state} while reading the conversation history.` };
     if (settled.recipientMismatch) return { ok: false, code: 'RECIPIENT_MISMATCH', accountState: (await this.safeInspect(page)).state, message: settled.recipientMismatch };
     return {

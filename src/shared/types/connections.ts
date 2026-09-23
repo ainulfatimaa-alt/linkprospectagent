@@ -141,6 +141,18 @@ export interface StaleOutboundRefreshResult {
   newInbound: number;
   /** Generic no-reply follow-up candidates made non-sendable (SKIPPED, PROSPECT_HAS_REPLIED) by this read. */
   suppressedCandidateIds: number[];
+  /** Diagnostic step trace of the LinkedIn read (absent when the connection was not read). Bounded; no secrets. */
+  trace?: StaleOutboundReadTraceStep[];
+}
+
+/** One step of a read trace: when, how long into the read, where (URL path only, ids masked) and non-sensitive state signals. */
+export interface StaleOutboundReadTraceStep {
+  step: string;
+  at: string;
+  elapsedMs: number;
+  url: string | null;
+  frames?: string[];
+  detail?: Record<string, unknown>;
 }
 
 export interface StaleOutboundRefreshReport {

@@ -132,9 +132,13 @@ export interface LinkedInThreadMessage {
  * `settled` is always true when `found` is true (finding messages is
  * decisive on its own). Never throws.
  */
-export type LinkedInConversationHistory =
+export type LinkedInConversationHistory = (
   | { ok: true; found: boolean; settled: boolean; /** Settle polls the read took (audit: 1 = decisive/first read, 2+ = stable-empty confirmation, deadline hit when settled=false). */ pollsUsed: number; threadUrl: string | null; participantName: string | null; messages: LinkedInThreadMessage[]; displayTimeZone: string | null; accountState: LinkedInAccountState }
-  | { ok: false; code: SendBlockReason | SendFailureCode; accountState: LinkedInAccountState; message: string };
+  | { ok: false; code: SendBlockReason | SendFailureCode; accountState: LinkedInAccountState; message: string }
+) & {
+  /** Diagnostic step trace of the read (same bounded, secret-free format as a send trace). Optional: fakes may omit it. */
+  trace?: LinkedInSendTraceEntry[];
+};
 
 export interface LinkedInInboundMessage {
   threadId: string;

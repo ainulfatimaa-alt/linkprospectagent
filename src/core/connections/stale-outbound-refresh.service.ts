@@ -2,7 +2,7 @@ import type { ActivityService } from '../activity/activity.service';
 import type { LinkedInProvider, LinkedInThreadMessage } from '../providers';
 import type { SendLock } from '../outreach/send-lock';
 import type { LinkedInAccountStateResult, LinkedInSessionStatus } from '../../shared/types/linkedin';
-import type { ConnectionRecord, ConversationState, FollowUpCandidate, StaleOutboundRefreshReport, StaleOutboundRefreshResult } from '../../shared/types/connections';
+import type { ConnectionRecord, ConversationState, FollowUpCandidate, StaleOutboundReadTraceStep, StaleOutboundRefreshReport, StaleOutboundRefreshResult } from '../../shared/types/connections';
 import { OUTREACH_ACTIONS, STALE_OUTBOUND_REFRESH_AFTER_HOURS, STALE_OUTBOUND_REFRESH_BATCH } from '../../shared/constants/app';
 import { AppError, ValidationError, describeError } from '../errors';
 import { isChallengeState } from '../linkedin/pause-policy';
@@ -70,6 +70,21 @@ export interface StaleOutboundRefreshOptions {
 type PlanItem = { connection: ConnectionRecord } | { rejected: StaleOutboundRefreshResult };
 
 const HOLDER = 'stale-outbound-refresh';
+/** Upper bound on trace steps kept per read (the provider's collector is itself capped at 60). */
+const MAX_TRACE_STEPS = 60;
+
+/** Bounded copy of a provider read trace: step, timing, URL path (already stripped/masked by the provider), frames, signals. */
+function boundedTrace(trace: readonly { step: string; at: string; elapsedMs: number; url: string | null; frames?: string[]; detail?: Record<string, unknown> }[] | undefined): StaleOutboundReadTraceStep[] | undefined {
+  if (!trace || trace.length === 0) return undefined;
+  return trace.slice(0, MAX_TRACE_STEPS).map((e) => ({
+    step: e.step,
+    at: e.at,
+    elapsedMs: e.elapsedMs,
+    url: e.url,
+    ...(e.frames && e.frames.length ? { frames: e.frames.slice(0, 8) } : {}),
+    ...(e.detail ? { detail: e.detail } : {})
+  }));
+}
 
 /**
  * Read-only refresh of already-discovered OUTBOUND_NO_REPLY conversations.
@@ -194,6 +209,7 @@ export class StaleOutboundRefreshService {
         }
         const outcome = await this.refreshOne(connection);
         results.push(outcome.result);
+        this.logReadTrace(outcome.result);
         if (outcome.stop) stoppedReason = outcome.stop;
         else if (plan.slice(index + 1).some((next) => 'connection' in next)) await this.wait(1_500 + Math.floor(Math.random() * 1_500));
       }
@@ -255,17 +271,26 @@ export class StaleOutboundRefreshService {
     });
   }
 
-  /** Read, check and persist one conversation. `stop` ends the batch (a LinkedIn safety state or a closed browser). */
+  /**
+   * Read, check and persist one conversation. `stop` ends the batch: a LinkedIn safety state, a closed browser, or
+   * a failed read whose account state was not positively CONNECTED (fail-closed: an unproven state is never read past).
+   * The provider's step trace (when it returns one) is attached to the result whatever the outcome.
+   */
   private async refreshOne(connection: ConnectionRecord): Promise<{ result: StaleOutboundRefreshResult; stop: string | null }> {
-    const prospectId = connection.prospectId as number; // the selection guarantees a linked prospect
-    const who = connection.fullName || connection.linkedinProfileUrl;
-
     let history: Awaited<ReturnType<LinkedInProvider['getConversationHistory']>>;
     try {
       history = await this.deps.reader.getConversationHistory({ profileUrl: connection.linkedinProfileUrl, expectedFullName: connection.fullName, expectedFirstName: connection.firstName });
     } catch (err) {
       return { result: this.result(connection, 'failed', 'READ_ERROR', `The thread could not be read: ${describeError(err)}`), stop: null };
     }
+    const outcome = this.processRead(connection, history);
+    const trace = boundedTrace(history.trace);
+    return trace ? { ...outcome, result: { ...outcome.result, trace } } : outcome;
+  }
+
+  private processRead(connection: ConnectionRecord, history: Awaited<ReturnType<LinkedInProvider['getConversationHistory']>>): { result: StaleOutboundRefreshResult; stop: string | null } {
+    const prospectId = connection.prospectId as number; // the selection guarantees a linked prospect
+    const who = connection.fullName || connection.linkedinProfileUrl;
     this.observe(history.accountState);
     if (isChallengeState(history.accountState)) {
       const reason = `LinkedIn showed ${history.accountState} while reading ${who}.`;
@@ -273,8 +298,17 @@ export class StaleOutboundRefreshService {
     }
     if (!history.ok) {
       const browserGone = history.code === 'BROWSER_CLOSED' || history.accountState === 'DISCONNECTED' || history.accountState === 'LOGIN_REQUIRED';
+      // Fail-closed: a failed read lets the batch continue only while LinkedIn is still positively CONNECTED. An
+      // unproven (UNKNOWN) state stops it - the browser stays on the page where the read failed, and the next read
+      // would start from that same unverified page.
+      const stateUnproven = history.accountState !== 'CONNECTED' || history.code === 'LINKEDIN_STATE_UNKNOWN';
       const detail = `The thread could not be read (${history.code}): ${history.message}. Nothing was written; it stays due for the next refresh.`;
-      return { result: this.result(connection, 'failed', `READ_FAILED:${history.code}`, detail), stop: browserGone ? `LinkedIn is no longer usable (${history.code}, ${history.accountState}).` : null };
+      const stop = browserGone
+        ? `LinkedIn is no longer usable (${history.code}, ${history.accountState}).`
+        : stateUnproven
+          ? `LinkedIn state could not be proven CONNECTED while reading ${who} (${history.code}, ${history.accountState}); the batch was stopped so no further thread is read from an unverified page.`
+          : null;
+      return { result: this.result(connection, 'failed', `READ_FAILED:${history.code}`, detail), stop };
     }
     if (!history.settled) {
       return { result: this.result(connection, 'skipped', 'HISTORY_UNSETTLED', 'The thread did not settle within the bounded window; nothing was written and it stays due for the next refresh.'), stop: null };
@@ -319,6 +353,20 @@ export class StaleOutboundRefreshService {
       result: { ...this.result(connection, 'verified', reason, detail), stateAfter, newInbound, suppressedCandidateIds: suppressed.map((c) => c.id) },
       stop: null
     };
+  }
+
+  /** One bounded diagnostic row per read (never for rows that were not read). */
+  private logReadTrace(r: StaleOutboundRefreshResult): void {
+    if (!r.trace) return;
+    const last = r.trace[r.trace.length - 1];
+    const summary = `Stale-outbound read of ${r.name}: ${r.outcome} (${r.reason}); ${r.trace.length} trace step(s), ${last?.elapsedMs ?? 0} ms.`;
+    const options = {
+      entityType: 'connection',
+      entityId: String(r.connectionId),
+      metadata: { connectionId: r.connectionId, prospectId: r.prospectId, outcome: r.outcome, reason: r.reason, durationMs: last?.elapsedMs ?? null, trace: r.trace }
+    };
+    if (r.outcome === 'verified') this.deps.activity.info('linkedin', OUTREACH_ACTIONS.STALE_OUTBOUND_READ_TRACE, summary, options);
+    else this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.STALE_OUTBOUND_READ_TRACE, summary, options);
   }
 
   private result(connection: ConnectionRecord, outcome: StaleOutboundRefreshResult['outcome'], reason: string, detail: string): StaleOutboundRefreshResult {
