@@ -380,6 +380,19 @@ export class MessageRepository {
     return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_messages WHERE prospect_id = ? AND direction = 'outbound' AND send_status = 'sent'`).get(prospectId) as { c: number }).c;
   }
 
+  /**
+   * Time of the latest outbound message known to have been delivered: direction outbound, send_status 'sent'
+   * (app-sent and confirmed, or imported from a LinkedIn thread), with a real sent_at. Draft / failed / uncertain /
+   * rejected / superseded rows are never evidence of delivery, and a row without sent_at never contributes a time
+   * (no created_at fallback - that would invent one). Null when nothing qualifies.
+   */
+  latestConfirmedOutboundSentAt(prospectId: number): string | null {
+    const row = this.db
+      .prepare(`SELECT MAX(sent_at) AS t FROM linkedin_messages WHERE prospect_id = ? AND direction = 'outbound' AND send_status = 'sent' AND sent_at IS NOT NULL`)
+      .get(prospectId) as { t: string | null } | undefined;
+    return row?.t ?? null;
+  }
+
   lastConfirmedOutbound(prospectId: number): MessageRecord | null {
     const row = this.db
       .prepare(`SELECT * FROM linkedin_messages WHERE prospect_id = ? AND direction = 'outbound' AND send_status = 'sent' ORDER BY COALESCE(sent_at, created_at) DESC, id DESC LIMIT 1`)

@@ -738,3 +738,113 @@ describe('fail-closed on an unproven LinkedIn state, and the per-read diagnostic
   });
 });
 
+describe('connection last_outbound_at: a re-read never erases a known outbound time because LinkedIn rendered it without one', () => {
+  const lastOut = (slug: string) => conn(slug).lastOutboundAt;
+  const insertRow = (prospectId: number, status: string, sentAt: string, imported = 0) =>
+    h.ctx.db
+      .prepare(`INSERT INTO linkedin_messages (prospect_id, direction, message_type, stage, body, send_status, imported, sent_at) VALUES (?, 'outbound', 'followup', 2, ?, ?, ?, ?)`)
+      .run(prospectId, `row ${status} ${sentAt}`, status, imported, sentAt);
+
+  it('app-sent confirmed follow-up + LinkedIn shows it without a parseable time: the connection keeps the latest KNOWN time (the confirmed send), newer than the stale stored value, not NULL', async () => {
+    const created = await startedCampaignWith({ 'lo-app': [out(PRIOR, 300)] });
+    expect(lastOut('lo-app')).toBe(hoursAgo(300)); // stored from the first sync
+    h.groq.queue.push(followUpDraft);
+    h.clock.advance(60 * 60_000);
+    await h.ctx.scheduler.runCycle();
+    const send = h.provider.sendCalls.find((c) => c.options.mode === 'FOLLOW_UP')!;
+    h.ctx.campaigns.pause(created.id);
+    const p = prospect('lo-app');
+    const confirmed = h.ctx.db.prepare(`SELECT id, sent_at FROM linkedin_messages WHERE prospect_id = ? AND imported = 0 AND send_status = 'sent' AND message_type = 'followup'`).get(p.id) as { id: number; sent_at: string };
+    expect(confirmed.sent_at).toBeTruthy();
+    // The live case (#626 / #640): the thread shows our follow-up, but with no time the rendering lets us parse.
+    h.provider.histories['lo-app'].push({ direction: 'outbound', text: send.body, sentAt: null });
+    const messagesBefore = allMessages();
+    const candidatesBefore = allCandidates();
+    h.clock.advance(30 * 3_600_000);
+    h.provider.sendCalls = [];
+
+    const report = await h.ctx.staleOutboundRefresh.run();
+    expect(report.results[0]).toMatchObject({ outcome: 'verified', reason: 'NO_CHANGE' });
+    // No import, stage intact, nothing sent.
+    expect(allMessages()).toEqual(messagesBefore);
+    expect(h.ctx.prospects.get(p.id).conversationStage).toBe(2);
+    expect(h.provider.sendCalls).toHaveLength(0);
+    // Candidate routing is untouched by the fix and still sees the RAW unknown time: with no stage-2 row yet, the
+    // (pre-existing) once-per-stage path parks a new stage-2 candidate for review because the time is unknown.
+    // (Live, stage-2 candidates 177 / 192 already existed, so the canary created nothing.)
+    const added = (allCandidates() as { id: number }[]).filter((c) => !(candidatesBefore as { id: number }[]).some((b) => b.id === c.id));
+    expect(added).toHaveLength(1);
+    expect(h.ctx.followUpRepo.get(added[0].id)).toMatchObject({ stage: 2, status: 'REQUIRES_REVIEW', lastOutboundAt: null });
+    // The fix: the stored display field keeps the latest KNOWN delivered outbound, not NULL.
+    expect(lastOut('lo-app')).toBe(confirmed.sent_at);
+    expect(Date.parse(confirmed.sent_at)).toBeGreaterThan(Date.parse(hoursAgo(300 + 31))); // newer than the stale stored value
+    // The classification itself still reports the uncertainty honestly.
+    const classified = h.ctx.activity
+      .forEntity('prospect', p.id)
+      .filter((a) => a.action === 'CONVERSATION_CLASSIFIED')
+      .sort((a, b) => b.id - a.id)[0]; // the refresh's classification (newest)
+    expect(classified.metadata).toMatchObject({ timingUncertain: true });
+  });
+
+  it('a newer parseable LinkedIn outbound time is used as-is (normal behaviour, even when an older local send exists)', async () => {
+    await pausedCampaignWith({ 'lo-parse': [out(PRIOR, 300)] });
+    h.clock.advance(30 * 3_600_000);
+    h.provider.histories['lo-parse'].push(out('A note I typed directly on LinkedIn.', 5));
+    await h.ctx.staleOutboundRefresh.run();
+    expect(lastOut('lo-parse')).toBe(hoursAgo(5));
+  });
+
+  it('no trustworthy local time + LinkedIn shows the outbound without a time: stays NULL (nothing is invented, no created_at fallback)', async () => {
+    await pausedCampaignWith({ 'lo-none': [{ direction: 'outbound', text: 'An old message shown with no usable time.', sentAt: null }] });
+    const p = prospect('lo-none');
+    expect(h.ctx.messageRepo.countConfirmedOutbound(p.id)).toBe(1); // imported, sent, but sent_at NULL
+    expect(lastOut('lo-none')).toBeNull();
+    h.clock.advance(30 * 3_600_000);
+    await h.ctx.staleOutboundRefresh.run();
+    expect(lastOut('lo-none')).toBeNull();
+    expect(h.ctx.messageRepo.latestConfirmedOutboundSentAt(p.id)).toBeNull();
+  });
+
+  it('draft / failed / uncertain / sending / rejected / superseded / pending / approved / scheduled rows are never evidence of a delivered outbound; only send_status sent is', async () => {
+    await pausedCampaignWith({ 'lo-status': [out(PRIOR, 300)] });
+    const p = prospect('lo-status');
+    const recent = hoursAgo(1);
+    for (const status of ['draft', 'failed', 'uncertain', 'sending', 'rejected', 'superseded', 'pending_approval', 'approved', 'scheduled']) insertRow(p.id, status, recent);
+    h.ctx.db.prepare(`INSERT INTO linkedin_messages (prospect_id, direction, message_type, stage, body, send_status, imported, sent_at) VALUES (?, 'inbound', 'reply', 0, 'inbound is not outbound', 'received', 1, ?)`).run(p.id, hoursAgo(2));
+    expect(h.ctx.messageRepo.latestConfirmedOutboundSentAt(p.id)).toBe(hoursAgo(300));
+    h.ctx.connectionSync.classifyAndPersist(conn('lo-status').id, [out(PRIOR, 300), { direction: 'outbound', text: 'shown without a time', sentAt: null }]);
+    expect(lastOut('lo-status')).toBe(hoursAgo(300)); // the only delivered outbound with a real time
+    // A later 'sent' row (app-sent or imported, with a real time) is evidence.
+    insertRow(p.id, 'sent', hoursAgo(3));
+    expect(h.ctx.messageRepo.latestConfirmedOutboundSentAt(p.id)).toBe(hoursAgo(3));
+  });
+
+  it('the follow-up policy still sees the raw (unknown) time: a first sync whose newest outbound has no time still parks the candidate for review; only the stored display field is filled', async () => {
+    h.provider.connectionsList = [{ profileUrl: url('lo-policy'), fullName: 'Jane lo-policy', headline: null }];
+    h.provider.histories = { 'lo-policy': [out(PRIOR, 300), { direction: 'outbound', text: 'A second message with no usable time.', sentAt: null }] };
+    await h.ctx.connectionSync.runDiscoveryBatch(5);
+    await h.ctx.connectionSync.runHistoryBatch(5);
+    expect(conn('lo-policy').conversationState).toBe('OUTBOUND_NO_REPLY');
+    expect(lastOut('lo-policy')).toBe(hoursAgo(300)); // latest KNOWN delivered outbound
+    const cand = h.ctx.followUpRepo.liveForProspect(prospect('lo-policy').id)!;
+    expect(cand.status).toBe('REQUIRES_REVIEW'); // unchanged policy: the time of the last outbound message is unknown
+    expect(cand.lastOutboundAt).toBeNull();
+  });
+
+  it('a reply found in the same read still wins: PROSPECT_HAS_REPLIED suppression and no reply sent; the known outbound time is kept', async () => {
+    await pausedCampaignWith({ 'lo-reply': [out(PRIOR, 300)] });
+    h.ctx.settings.update({ autoReplyToInbound: true });
+    const drafted = await draftFollowUp('lo-reply');
+    h.clock.advance(30 * 3_600_000);
+    h.provider.histories['lo-reply'].push({ direction: 'outbound', text: 'Shown without a time.', sentAt: null }, inb('Thanks - tell me more.', 150));
+    const spies = spyOutbound();
+    const groqBefore = h.groq.calls.length;
+    const report = await h.ctx.staleOutboundRefresh.run();
+    expect(report.results[0]).toMatchObject({ reason: 'NEW_INBOUND', stateAfter: 'INBOUND_REPLY', suppressedCandidateIds: [drafted.candidateId] });
+    expect(h.ctx.followUpRepo.get(drafted.candidateId)!.status).toBe('SKIPPED');
+    expect(h.ctx.messageRepo.get(drafted.draftId)!.status).toBe('superseded');
+    expect(lastOut('lo-reply')).toBe(hoursAgo(300 + 30));
+    expectNoOutbound(spies, groqBefore);
+  });
+});
+

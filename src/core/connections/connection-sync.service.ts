@@ -639,6 +639,12 @@ export class ConnectionSyncService {
         break;
     }
 
+    // The connection's last_outbound_at is the latest KNOWN outbound time (display only). When the thread does show
+    // our messages but the newest one has no parseable time, the classifier reports null; that is "not visible now",
+    // not "never sent", so fall back to the latest delivered outbound on record instead of erasing it. Only this
+    // stored field changes: the classification (follow-up policy, candidates, activity) still sees the raw value.
+    const connectionLastOutboundAt =
+      classification.lastOutboundAt ?? (messages.some((m) => m.direction === 'outbound') ? this.deps.messages.latestConfirmedOutboundSentAt(prospect.id) : null);
     this.deps.connections.applyClassification(connection.id, {
       prospectId: prospect.id,
       state: classification.state,
@@ -646,7 +652,7 @@ export class ConnectionSyncService {
       messageCount: classification.messageCount,
       lastMessageAt: classification.lastMessageAt,
       lastInboundAt: classification.lastInboundAt,
-      lastOutboundAt: classification.lastOutboundAt,
+      lastOutboundAt: connectionLastOutboundAt,
       nextAction: classification.nextAction,
       historySyncedAt: now.toISOString()
     });
