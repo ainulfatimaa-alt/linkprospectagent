@@ -14,31 +14,33 @@ export const NAV_SECTIONS: NavSection[] = [
   {
     items: [
       { label: 'Dashboard', path: '/', implemented: true },
-      { label: 'Campaigns', path: '/campaigns', implemented: true }
+      { label: 'AI Lead Research', path: '/research', implemented: true },
+      { label: 'Real Estate Leads', path: '/leads/real-estate', implemented: true },
+      { label: 'New Business Leads', path: '/leads/new-business', implemented: true },
+      { label: 'Excel Reports', path: '/reports', implemented: true }
     ]
   },
   {
     title: 'LinkedIn',
     items: [
+      { label: 'LinkedIn Campaigns', path: '/campaigns', implemented: true },
       { label: 'Conversations', path: '/linkedin/conversations', implemented: true },
-      { label: 'Existing Connections', path: '/linkedin/connections', implemented: true },
-      { label: 'Content', path: '/linkedin/content', implemented: false },
-      { label: 'Posting Calendar', path: '/linkedin/posting-calendar', implemented: false }
+      { label: 'Approvals', path: '/approvals', implemented: true },
+      { label: 'Existing Connections', path: '/linkedin/connections', implemented: true }
     ]
   },
   {
-    title: 'Intelligence',
-    items: [
-      { label: 'New UAE Companies', path: '/intelligence/new-companies', implemented: false },
-      { label: 'Property Leads', path: '/intelligence/property-leads', implemented: false }
-    ]
+    items: [{ label: 'Settings', path: '/settings', implemented: true }]
   },
   {
+    title: 'Advanced',
     items: [
-      { label: 'Approvals', path: '/approvals', implemented: false },
+      { label: 'Facebook Groups', path: '/intelligence/facebook', implemented: true },
+      { label: 'Instagram', path: '/intelligence/instagram', implemented: true },
+      { label: 'Reddit', path: '/intelligence/reddit', implemented: true },
+      { label: 'Sources & Runs', path: '/intelligence/discovery', implemented: true },
       { label: 'Persona', path: '/persona', implemented: true },
-      { label: 'Activity', path: '/activity', implemented: true },
-      { label: 'Settings', path: '/settings', implemented: true }
+      { label: 'Activity', path: '/activity', implemented: true }
     ]
   }
 ];

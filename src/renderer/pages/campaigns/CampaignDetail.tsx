@@ -16,6 +16,11 @@ import type { ProspectRecord } from '../../../shared/types/prospect';
 import { LINKEDIN_HARD_DAILY_CEILING } from '../../../shared/constants/app';
 import { describeActiveWindow, isOvernightWindow, validateActiveWindow } from '../../../shared/utils/active-hours';
 import { CAMPAIGN_STATUS_LABEL, campaignStatusKind, fmtTime, linkedinKind, PROSPECT_STATE_LABEL, prospectStateKind, TIMEZONE_OPTIONS } from '../../components/campaigns/campaign-labels';
+import { UiTimeoutError, withUiTimeout } from '../../api/ui-timeout';
+import { SendingStatusPanel } from '../../components/campaigns/SendingStatusPanel';
+
+/** Start / resume wait for a live LinkedIn check (bounded at 90 s in the app); the page stops waiting a little later. */
+const LIFECYCLE_UI_TIMEOUT_MS = 120_000;
 
 type Action = 'start' | 'pause' | 'resume' | 'schedule' | null;
 type Notice = { kind: 'success' | 'error' | 'warning' | 'info'; message: string } | null;
@@ -81,8 +86,9 @@ export function CampaignDetail(): JSX.Element {
     try {
       const api = getApi().campaigns;
       if (action === 'start' || action === 'resume') {
-        const r = await unwrap(action === 'start' ? api.start(campaign.id) : api.resume(campaign.id));
-        if (r.ok) setNotice({ kind: 'success', message: `${campaign.name} is running. Messages go out gradually within ${describeActiveWindow(campaign.activeHoursStart, campaign.activeHoursEnd, campaign.businessTimezone)}.` });
+        const r = await withUiTimeout(unwrap(action === 'start' ? api.start(campaign.id) : api.resume(campaign.id)), LIFECYCLE_UI_TIMEOUT_MS);
+        if (r.ok && r.alreadyInState) setNotice({ kind: 'info', message: `${campaign.name} was already running; nothing changed.` });
+        else if (r.ok) setNotice({ kind: 'success', message: `${campaign.name} is running. Messages go out gradually within ${describeActiveWindow(campaign.activeHoursStart, campaign.activeHoursEnd, campaign.businessTimezone)}.` });
         else setNotice({ kind: 'warning', message: `Not ${action === 'start' ? 'started' : 'resumed'}: ${r.problems.join(' ')}` });
       } else if (action === 'pause') {
         await unwrap(api.pause(campaign.id));
@@ -92,7 +98,16 @@ export function CampaignDetail(): JSX.Element {
         setNotice({ kind: 'success', message: campaign.status === 'RUNNING' ? 'Schedule saved. These changes affect future sends only.' : 'Schedule saved.' });
       }
     } catch (err) {
-      setNotice({ kind: 'error', message: errorMessage(err) });
+      if (err instanceof UiTimeoutError) {
+        // Not proof of failure: the app may still finish. Show the persisted state and let the operator decide.
+        const fresh = await unwrap(getApi().campaigns.get(campaign.id)).catch(() => null);
+        setNotice({
+          kind: 'warning',
+          message: `No answer after ${Math.round(LIFECYCLE_UI_TIMEOUT_MS / 1000)} s. That does not mean it failed: the campaign is currently ${fresh ? CAMPAIGN_STATUS_LABEL[fresh.status].toUpperCase() : 'unknown'}. The page keeps showing the real status; try again only if it is still not running.`
+        });
+      } else {
+        setNotice({ kind: 'error', message: errorMessage(err) });
+      }
     } finally {
       setBusy(false);
       setAction(null);
@@ -124,7 +139,11 @@ export function CampaignDetail(): JSX.Element {
     );
   }
 
-  const safetyOk = metrics.linkedinState === 'CONNECTED' && !metrics.linkedinSessionPaused && !metrics.automationPaused;
+  // A start / resume still running in the app (e.g. after the page stopped waiting): no second attempt until it settles.
+  const lifecycleBusy = busy || metrics.transitionInProgress === true;
+  // The persisted scheduler halt is a safety state too: while it stands, nothing is sent automatically.
+  const safetyOk = metrics.linkedinState === 'CONNECTED' && !metrics.linkedinSessionPaused && !metrics.automationPaused && !metrics.schedulerHalted;
+  const safetyLabel = safetyOk ? 'OK' : metrics.schedulerHalted ? 'Scheduler halted' : metrics.automationPaused ? 'Automation paused' : metrics.linkedinSessionPaused ? 'Session paused' : 'Attention needed';
   const scheduleProblems: string[] = [];
   if (schedule) {
     const windowProblem = validateActiveWindow(schedule.activeHoursStart, schedule.activeHoursEnd);
@@ -144,8 +163,8 @@ export function CampaignDetail(): JSX.Element {
               All campaigns
             </Link>
             {campaign.status === 'DRAFT' && (
-              <button className="btn primary" onClick={() => setAction('start')} disabled={busy}>
-                Start Campaign
+              <button className="btn primary" onClick={() => setAction('start')} disabled={lifecycleBusy}>
+                {metrics.transitionInProgress ? 'Checking LinkedIn…' : 'Start Campaign'}
               </button>
             )}
             {campaign.status === 'RUNNING' && (
@@ -154,8 +173,8 @@ export function CampaignDetail(): JSX.Element {
               </button>
             )}
             {(campaign.status === 'PAUSED' || campaign.status === 'SAFETY_STOPPED') && (
-              <button className="btn primary" onClick={() => setAction('resume')} disabled={busy}>
-                Resume Campaign
+              <button className="btn primary" onClick={() => setAction('resume')} disabled={lifecycleBusy}>
+                {metrics.transitionInProgress ? 'Checking LinkedIn…' : 'Resume Campaign'}
               </button>
             )}
             {campaign.status !== 'COMPLETED' && campaign.status !== 'STOPPED' && (
@@ -183,12 +202,19 @@ export function CampaignDetail(): JSX.Element {
             LinkedIn <Badge kind={linkedinKind(metrics.linkedinState)}>{metrics.linkedinState}</Badge>
           </span>
           <span>
-            Safety <Badge kind={safetyOk ? 'success' : 'warning'}>{safetyOk ? 'OK' : metrics.automationPaused ? 'Automation paused' : metrics.linkedinSessionPaused ? 'Session paused' : 'Attention needed'}</Badge>
+            Safety <Badge kind={safetyOk ? 'success' : 'warning'}>{safetyLabel}</Badge>
           </span>
         </div>
       </div>
       {campaign.status === 'SAFETY_STOPPED' && campaign.safetyStopReason && <Alert kind="error" message={`Safety stop: ${campaign.safetyStopReason} Resolve it in the LinkedIn browser, check the connection from the Dashboard, then resume.`} />}
+      {metrics.schedulerHalted && (
+        <Alert
+          kind="error"
+          message={`Automatic sending is halted${metrics.schedulerHaltedAt ? ` since ${fmtTime(metrics.schedulerHaltedAt)}` : ''}: ${metrics.schedulerHaltReason ?? 'reason not recorded.'} Resolve it, then clear the halt from the Conversations page.`}
+        />
+      )}
       {notice && <Alert kind={notice.kind} message={notice.message} />}
+      {metrics.sending && <SendingStatusPanel status={metrics.sending} running={campaign.status === 'RUNNING'} />}
 
       <div className="stat-grid">
         <StatCard label="Sent today" value={`${metrics.sentToday} / ${metrics.dailyLimit}`} hint={`${metrics.remainingToday} remaining · ramp day ${metrics.currentRampDay}`} />
@@ -200,7 +226,11 @@ export function CampaignDetail(): JSX.Element {
         <StatCard label="Opted out" value={metrics.optedOut} hint="Never contacted again" />
         <StatCard label="Needs review" value={metrics.needsReview} />
         <StatCard label="Last sent" value={fmtTime(metrics.lastSentAt)} />
-        <StatCard label="Next eligible send" value={campaign.status === 'RUNNING' ? fmtTime(metrics.nextEligibleSendAt) : '—'} hint={describeActiveWindow(campaign.activeHoursStart, campaign.activeHoursEnd, campaign.businessTimezone)} />
+        <StatCard
+          label="Next eligible send"
+          value={campaign.status !== 'RUNNING' ? '—' : metrics.sending ? (metrics.sending.nextEligibleSendAt ? fmtTime(metrics.sending.nextEligibleSendAt) : metrics.sending.canSendNow ? 'Now' : 'Waiting') : fmtTime(metrics.nextEligibleSendAt)}
+          hint={metrics.sending && campaign.status === 'RUNNING' ? metrics.sending.waitingReason : describeActiveWindow(campaign.activeHoursStart, campaign.activeHoursEnd, campaign.businessTimezone)}
+        />
       </div>
 
       <Panel

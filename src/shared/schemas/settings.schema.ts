@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { DEFAULT_BUSINESS_TIMEZONE, DEFAULT_GROQ_MODEL, LINKEDIN_HARD_DAILY_CEILING } from '../constants/app';
 import { validateActiveWindow } from '../utils/active-hours';
+import { RESEARCH_CATEGORIES } from '../types/social';
 
 const timeHHMM = z
   .string()
@@ -76,6 +77,17 @@ export const AppSettingsSchema = z.object({
   autoReplyMaxDraftAttempts: z.number().int().min(1).max(5).default(2),
   /** How much recent settled conversation the reply model is given, newest last. */
   autoReplyHistoryMessages: z.number().int().min(2).max(40).default(12),
+  /** A reply approval that is not decided within this many hours expires (nothing is sent). */
+  approvalExpiryHours: z.number().int().min(1).max(720).default(72),
+  /** An approved reply that could not be sent within this many hours of the decision expires: the text is stale. */
+  approvalSendWindowHours: z.number().int().min(1).max(168).default(24),
+
+  // WhatsApp approvals (only active when a linked provider is present)
+  whatsappEnabled: z.boolean().default(false),
+  /** International numbers allowed to APPROVE / REJECT / EDIT by WhatsApp, e.g. +971501234567. Everyone else is ignored. */
+  whatsappApproverNumbers: z.array(z.string().trim().regex(/^\+?[0-9 ()-]{8,20}$/, 'Use an international number such as +971501234567')).max(10).default([]),
+  /** Commands older than this (e.g. history re-delivered after a reconnect) are refused. */
+  whatsappCommandMaxAgeMinutes: z.number().int().min(5).max(7 * 24 * 60).default(24 * 60),
   connectionSyncBatchSize: z.number().int().min(5).max(100).default(25),
   conversationSyncBatchSize: z.number().int().min(1).max(25).default(8),
   connectionSyncBatchDelaySeconds: z.number().int().min(10).max(3600).default(30),
@@ -86,9 +98,73 @@ export const AppSettingsSchema = z.object({
   /** Non-aggressive polling; one cycle evaluates at most one send. */
   schedulerPollSeconds: z.number().int().min(30).max(3600).default(60),
 
-  // Scheduler / intelligence
-  companyScanIntervalHours: z.number().int().min(1).max(168).default(24),
-  propertyLeadScanIntervalHours: z.number().int().min(1).max(168).default(24)
+  // Social lead discovery (independent of LinkedIn outreach)
+  /** At discoveryDailyTime (business timezone), while the app is open: queue each platform's supervised research task and classify waiting posts. Off by default. */
+  discoveryEnabled: z.boolean().default(false),
+  discoveryDailyTime: timeHHMM.default('07:00'),
+  /** @deprecated Each platform has its own date window (facebookLookbackDays, instagramLookbackDays, redditLookbackDays). Kept so stored settings stay valid. */
+  discoveryLookbackDays: z.number().int().min(1).max(30).default(7),
+  /** @deprecated Each platform has its own limit (facebookMaxPostsPerGroup, instagramMaxPostsPerSource, redditMaxPostsPerSource). Kept so stored settings stay valid. */
+  discoveryMaxPostsPerSource: z.number().int().min(10).max(500).default(100),
+  /** Upper bound on AI classifications per job (cost control); the rest wait for the next job. */
+  discoveryMaxClassificationsPerJob: z.number().int().min(0).max(2000).default(200),
+  /** Imported posts: leads scoring below this are not stored (the post's classification is still kept). Research runs use their platform's own threshold. */
+  discoveryRelevanceThreshold: z.number().int().min(0).max(100).default(40),
+  /** Leads at or above this score are "high priority". */
+  discoveryHighPriorityThreshold: z.number().int().min(0).max(100).default(75),
+  /** Write the day's Excel report after the daily job and after each research run. */
+  discoveryAutoReport: z.boolean().default(true),
+  /** Folder for automatic reports; null = the app's reports folder. */
+  discoveryReportFolder: z.string().trim().min(1).max(500).nullable().default(null),
+  /** @deprecated Reddit is researched in the operator's signed-in browser; the API (and this User-Agent name) is no longer used. Kept so stored settings stay valid. */
+  redditUsername: z.string().trim().regex(/^[A-Za-z0-9_-]{3,20}$/, 'Reddit usernames are 3-20 letters, digits, _ or -').nullable().default(null),
+  /** @deprecated Instagram is researched in the operator's signed-in browser; the Graph API account id is no longer used. Kept so stored settings stay valid. */
+  instagramBusinessAccountId: z.string().trim().regex(/^\d{5,30}$/, 'The Instagram account id is a number').nullable().default(null),
+
+  // Facebook group research (operator's own signed-in browser session; supervised runs only)
+  /** Natural-language research focus given to the AI with each group post (relevance only, never a source of facts). */
+  facebookResearchInstructions: z.string().max(2000).default(''),
+  /** Only posts containing at least one of these phrases are kept (empty = no keyword restriction). */
+  facebookResearchKeywords: z.array(z.string().trim().min(1).max(60)).max(50).default([]),
+  /** UAE cities / areas; leads stating another location are dropped (empty = all of the UAE). */
+  facebookResearchLocations: z.array(z.string().trim().min(1).max(60)).max(30).default([]),
+  facebookResearchCategories: z.array(z.enum(RESEARCH_CATEGORIES)).max(RESEARCH_CATEGORIES.length).default([...RESEARCH_CATEGORIES]),
+  /** Posts older than this (when Facebook shows a date) are skipped. */
+  facebookLookbackDays: z.number().int().min(1).max(30).default(7),
+  /** Top-level posts read per group per run. */
+  facebookMaxPostsPerGroup: z.number().int().min(5).max(200).default(40),
+  /** Fixed pause after each feed scroll so the page can load. */
+  facebookScrollPauseSeconds: z.number().int().min(2).max(30).default(4),
+  /** With daily discovery on, queue a supervised Facebook research task each day (never run unattended). */
+  facebookDailyQueue: z.boolean().default(true),
+  /** Facebook leads scoring below this are not stored. */
+  facebookRelevanceThreshold: z.number().int().min(0).max(100).default(40),
+
+  // Instagram research (operator's own signed-in browser session; supervised runs only)
+  instagramResearchInstructions: z.string().max(2000).default(''),
+  instagramResearchKeywords: z.array(z.string().trim().min(1).max(60)).max(50).default([]),
+  /** UAE cities / areas, matched against the post text and its location tag; leads stating another location are dropped. */
+  instagramResearchLocations: z.array(z.string().trim().min(1).max(60)).max(30).default([]),
+  instagramResearchCategories: z.array(z.enum(RESEARCH_CATEGORIES)).max(RESEARCH_CATEGORIES.length).default([...RESEARCH_CATEGORIES]),
+  instagramLookbackDays: z.number().int().min(1).max(60).default(14),
+  /** Posts opened per account / hashtag per run (each post is one page load). */
+  instagramMaxPostsPerSource: z.number().int().min(5).max(100).default(20),
+  /** Fixed pause after each page load or scroll. */
+  instagramPauseSeconds: z.number().int().min(3).max(60).default(5),
+  instagramRelevanceThreshold: z.number().int().min(0).max(100).default(40),
+  instagramDailyQueue: z.boolean().default(true),
+
+  // Reddit research (operator's own signed-in browser session; supervised runs only)
+  redditResearchInstructions: z.string().max(2000).default(''),
+  redditResearchKeywords: z.array(z.string().trim().min(1).max(60)).max(50).default([]),
+  redditResearchLocations: z.array(z.string().trim().min(1).max(60)).max(30).default([]),
+  redditResearchCategories: z.array(z.enum(RESEARCH_CATEGORIES)).max(RESEARCH_CATEGORIES.length).default([...RESEARCH_CATEGORIES]),
+  redditLookbackDays: z.number().int().min(1).max(60).default(7),
+  /** Posts opened per subreddit / search per run (each post is one page load). */
+  redditMaxPostsPerSource: z.number().int().min(5).max(100).default(25),
+  redditPauseSeconds: z.number().int().min(2).max(60).default(4),
+  redditRelevanceThreshold: z.number().int().min(0).max(100).default(40),
+  redditDailyQueue: z.boolean().default(true)
 });
 
 export type AppSettings = z.infer<typeof AppSettingsSchema>;

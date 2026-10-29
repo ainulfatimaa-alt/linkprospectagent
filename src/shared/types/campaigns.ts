@@ -59,6 +59,10 @@ export interface CampaignMetrics {
   linkedinState: LinkedInAccountState;
   linkedinSessionPaused: boolean;
   automationPaused: boolean;
+  /** The PERSISTED scheduler halt (scheduler_halt_state): while true, no automatic send happens until the operator clears it. */
+  schedulerHalted: boolean;
+  schedulerHaltReason: string | null;
+  schedulerHaltedAt: string | null;
   safetyStopReason: string | null;
   audienceCount: number;
   states: CampaignProspectStateCounts;
@@ -98,6 +102,47 @@ export interface CampaignMetrics {
   businessTimezone: string;
   /** Confirmed sends attributed to this campaign (all time). */
   campaignConfirmedSends: number;
+  /** Why the campaign is or is not sending right now (null when the scheduler is not wired, e.g. in tests). */
+  sending?: CampaignSendingStatus | null;
+  /** A start / resume is running right now (LinkedIn is being checked). */
+  transitionInProgress?: boolean;
+}
+
+export type SendingWaitCode =
+  | 'NOT_RUNNING'
+  | 'HALTED'
+  | 'AUTOMATION_PAUSED'
+  | 'LINKEDIN_UNRESPONSIVE'
+  | 'LINKEDIN_NOT_READY'
+  | 'SCHEDULER_STOPPED'
+  | 'SCHEDULER_STALLED'
+  | 'SENDING_NOW'
+  | 'OUTSIDE_HOURS'
+  | 'DAILY_LIMIT'
+  | 'NOTHING_TO_SEND'
+  | 'PACING'
+  | 'ELIGIBLE_NOW';
+
+export interface CampaignSendingStatus {
+  canSendNow: boolean;
+  waitingCode: SendingWaitCode;
+  /** Plain-language reason, the first gate that stops a send (or "allowed now"). */
+  waitingReason: string;
+  /** A real instant (pacing or the next active window); null when a send is allowed now or no time applies. */
+  nextEligibleSendAt: string | null;
+  /** Follow-ups / first messages / approved replies the scheduler could send now. */
+  eligibleRecipients: number;
+  /** Recipients stepping aside for a short cooldown after a transient LinkedIn page problem. */
+  coolingDownRecipients: number;
+  /** Campaign members that need the operator's review before anything is sent to them. */
+  blockedRecipients: number;
+  approvedRepliesWaiting: number;
+  approvedRepliesSentToday: number;
+  lastSuccessfulSendAt: string | null;
+  lastSchedulerCycleAt: string | null;
+  lastSchedulerSummary: string | null;
+  lastAttempt: { outcome: string; code: string; message: string; at: string } | null;
+  latestActionableError: string | null;
 }
 
 export interface CampaignAudiencePreview {
@@ -159,4 +204,6 @@ export interface CampaignActionResult {
   ok: boolean;
   campaign: CampaignRecord;
   problems: string[];
+  /** The campaign was already in the requested state (idempotent repeat); nothing changed. */
+  alreadyInState?: boolean;
 }

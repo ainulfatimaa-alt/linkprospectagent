@@ -2,6 +2,7 @@ import type { AppDatabase } from '../database';
 import type { ProspectListItem, ProspectListResult, ProspectRecord } from '../../../shared/types/prospect';
 import type { MessageSendStatus } from '../../../shared/types/outreach';
 import type { ProspectCreate, ProspectListQuery, ProspectSource, ProspectStatus, ProspectUpdate } from '../../../shared/schemas/prospect.schema';
+import { recordedHistoryCondition } from './message.repository';
 
 export interface ProspectRow {
   id: number;
@@ -219,6 +220,7 @@ export class ProspectRepository {
              SELECT 1 FROM linkedin_messages m
              WHERE m.prospect_id = p.id AND m.direction = 'outbound' AND m.message_type = 'first_message'
            )
+           AND NOT EXISTS (SELECT 1 FROM linkedin_messages h WHERE h.prospect_id = p.id AND ${recordedHistoryCondition('h')})
          ORDER BY p.created_at ASC, p.id ASC LIMIT ?`
       )
       .all(limit) as ProspectRow[];
@@ -258,4 +260,5 @@ const SENDABLE_SQL = `
       SELECT 1 FROM linkedin_messages x
       WHERE x.prospect_id = p.id AND x.direction = 'outbound'
         AND x.send_status IN ('sending','sent','uncertain')
-    )`;
+    )
+    AND NOT EXISTS (SELECT 1 FROM linkedin_messages h WHERE h.prospect_id = p.id AND ${recordedHistoryCondition('h')})`;

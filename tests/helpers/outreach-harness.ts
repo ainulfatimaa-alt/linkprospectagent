@@ -1,10 +1,11 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AppContext } from '../../src/core/app-context';
+import { AppContext, type AppContextOptions } from '../../src/core/app-context';
 import { PhaseNotAvailableError } from '../../src/core/errors';
 import { checkFollowUpThread } from '../../src/core/linkedin/followup-thread-check';
 import { checkReplyThread } from '../../src/core/linkedin/reply-thread-check';
+import type { ThreadHistoryOutcome } from '../../src/core/linkedin/thread-settle';
 import type {
   LinkedInConnectionsCursor,
   LinkedInConnectionsPage,
@@ -13,11 +14,14 @@ import type {
   LinkedInSendOptions,
   LinkedInSendResult,
   LinkedInSendTarget,
-  LinkedInThreadMessage
+  LinkedInThreadMessage,
+  WhatsAppProvider
 } from '../../src/core/providers';
 import type { LinkedInAccountState, LinkedInAccountStateResult } from '../../src/shared/types/linkedin';
 import type { FirstMessageDraft } from '../../src/shared/schemas/outreach.schema';
 import type { CampaignRecord } from '../../src/shared/types/campaigns';
+import { FakeFacebookProvider } from './fake-facebook';
+import { FakeSocialProvider } from './fake-social';
 
 /**
  * Scripted LinkedIn provider for Phase 3 tests: no Playwright, no network.
@@ -41,6 +45,14 @@ export class FakeLinkedInProvider implements LinkedInProvider {
   historyFailures: Record<string, 'RECIPIENT_MISMATCH' | 'PROFILE_NOT_FOUND' | 'COMPOSER_NOT_FOUND'> = {};
   /** Slugs whose EMPTY history read could not be settled within the bounded window (default true = settled). Ignored when messages are present - finding messages is always decisive. */
   historySettled: Record<string, boolean> = {};
+  /**
+   * Slugs whose EMPTY thread reads as EMPTY_OBSERVED: nothing seen, but no positive verification (what the real
+   * provider reports for every empty thread today). Unlisted empty threads default to EMPTY_VERIFIED, i.e. the fake
+   * models a provider that can positively verify emptiness.
+   */
+  historyUnverifiedEmpty: Record<string, boolean> = {};
+  /** Slugs whose EMPTY-looking thread LinkedIn reports as an existing conversation (compose evidence): EXISTING_CONVERSATION with no messages read. */
+  historyServerExisting: Record<string, boolean> = {};
   /** When set, thread contents are ALSO enforced by sendMessage (FIRST_MESSAGE blocks on non-empty, FOLLOW_UP requires non-empty + expected text). */
   enforceThreadRules = false;
   /** Resolve this to release an in-flight send (for mutex tests). */
@@ -91,9 +103,10 @@ export class FakeLinkedInProvider implements LinkedInProvider {
     if (this.enforceThreadRules) {
       const slug = target.profileUrl.replace('https://www.linkedin.com/in/', '');
       const thread = this.histories[slug] ?? [];
-      const settled = thread.length > 0 || (this.historySettled[slug] ?? true);
-      if (!settled) return { outcome: 'BLOCKED', code: 'CONVERSATION_HISTORY_UNCLEAR', accountState: this.state, message: 'fake unsettled history' };
-      if (options.mode === 'FIRST_MESSAGE' && thread.length > 0) return this.blocked('EXISTING_CONVERSATION');
+      const emptiness = this.emptinessFor(slug, thread);
+      if (emptiness === 'UNKNOWN') return { outcome: 'BLOCKED', code: 'CONVERSATION_HISTORY_UNCLEAR', accountState: this.state, message: 'fake unsettled history' };
+      if (options.mode === 'FIRST_MESSAGE' && (thread.length > 0 || emptiness === 'EXISTING_CONVERSATION')) return this.blocked('EXISTING_CONVERSATION');
+      if (options.mode === 'FIRST_MESSAGE' && emptiness !== 'EMPTY_VERIFIED') return { outcome: 'BLOCKED', code: 'CONVERSATION_EMPTY_UNVERIFIED', accountState: this.state, message: 'fake unverified empty thread' };
       if (options.mode === 'FOLLOW_UP') {
         const check = checkFollowUpThread(thread, options.expectedLastOutboundText);
         if (!check.ok) return { outcome: 'BLOCKED', code: check.code, accountState: this.state, message: `fake ${check.code}`, observedThread: thread, threadUrl: `https://www.linkedin.com/messaging/thread/${slug}/` };
@@ -123,8 +136,15 @@ export class FakeLinkedInProvider implements LinkedInProvider {
     const failure = this.historyFailures[slug];
     if (failure) return { ok: false, code: failure, accountState: this.state, message: `fake ${failure}` };
     const messages = this.histories[slug] ?? [];
-    const settled = messages.length > 0 || (this.historySettled[slug] ?? true);
-    return { ok: true, found: messages.length > 0, settled, pollsUsed: messages.length > 0 ? 1 : settled ? 2 : 7, threadUrl: messages.length ? `https://www.linkedin.com/messaging/thread/${slug}/` : null, participantName: target.expectedFullName, messages, displayTimeZone: 'Asia/Dubai', accountState: this.state };
+    const emptiness = this.emptinessFor(slug, messages);
+    const settled = (emptiness === 'EXISTING_CONVERSATION' && messages.length > 0) || emptiness === 'EMPTY_VERIFIED';
+    return { ok: true, found: messages.length > 0, settled, emptiness, pollsUsed: messages.length > 0 ? 1 : 9, threadUrl: messages.length ? `https://www.linkedin.com/messaging/thread/${slug}/` : null, participantName: target.expectedFullName, messages, displayTimeZone: 'Asia/Dubai', accountState: this.state };
+  }
+  emptinessFor(slug: string, thread: LinkedInThreadMessage[]): ThreadHistoryOutcome {
+    if (thread.length > 0) return 'EXISTING_CONVERSATION';
+    if (this.historyServerExisting[slug]) return 'EXISTING_CONVERSATION';
+    if (!(this.historySettled[slug] ?? true)) return 'UNKNOWN';
+    return this.historyUnverifiedEmpty[slug] ? 'EMPTY_OBSERVED' : 'EMPTY_VERIFIED';
   }
   async getNewReplies(): Promise<never> {
     throw new PhaseNotAvailableError('x', 'Phase 4');
@@ -192,7 +212,7 @@ export interface Harness {
 /** 12:00 Asia/Dubai on the given date = 08:00Z; inside the default 09:00-18:00 active window. */
 export const NOON_DUBAI = '2026-09-14T08:00:00.000Z';
 
-export function createHarness(options: { groqKey?: string | null; nowIso?: string } = {}): Harness {
+export function createHarness(options: { groqKey?: string | null; nowIso?: string; whatsappProviderFactory?: () => WhatsAppProvider; extra?: Partial<AppContextOptions> } = {}): Harness {
   const dir = mkdtempSync(join(tmpdir(), 'lp-p3-'));
   const clock = {
     now: new Date(options.nowIso ?? NOON_DUBAI),
@@ -213,6 +233,12 @@ export function createHarness(options: { groqKey?: string | null; nowIso?: strin
       groqFetch: groq.fetch,
       now: () => clock.now,
       timers: { setTimeoutFn: (() => 0) as unknown as typeof setTimeout, clearTimeoutFn: () => undefined, waitFn: async () => undefined },
+      whatsappProviderFactory: options.whatsappProviderFactory,
+      // Never a real browser in tests: scripted Facebook / Instagram / Reddit providers unless a test injects its own.
+      facebookProviderFactory: () => new FakeFacebookProvider(),
+      instagramProviderFactory: () => new FakeSocialProvider('instagram'),
+      redditProviderFactory: () => new FakeSocialProvider('reddit'),
+      ...options.extra,
       linkedinProviderFactory: ({ onBrowserClosed }) => {
         provider = new FakeLinkedInProvider();
         provider.onBrowserClosed = onBrowserClosed;
@@ -274,7 +300,9 @@ export async function startCampaign(h: Harness, opts: { prospectIds?: number[]; 
     activeHoursStart: opts.activeHoursStart,
     activeHoursEnd: opts.activeHoursEnd
   });
-  const ids = opts.prospectIds ?? h.ctx.prospects.list({ limit: 500, offset: 0 }).items.map((p) => p.id);
+  // Oldest prospect first: membership added_at is wall-clock time, so the insert order must match creation order
+  // (a newest-first insert spanning a millisecond boundary used to reorder drafting under load).
+  const ids = opts.prospectIds ?? h.ctx.prospects.list({ limit: 500, offset: 0 }).items.map((p) => p.id).sort((a, b) => a - b);
   h.ctx.campaigns.addProspects(campaign.id, ids);
   const result = await h.ctx.campaigns.start(campaign.id);
   if (!result.ok) throw new Error(`campaign did not start: ${result.problems.join(' ')}`);

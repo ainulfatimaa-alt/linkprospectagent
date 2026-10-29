@@ -141,16 +141,21 @@ describe('candidate creation: a contact who has replied never enters the no-repl
     expect(groqFollowUpCalls()).toHaveLength(groqBefore);
   });
 
-  it('an app auto-reply that becomes the last message does NOT restart the no-reply sequence (73 h of silence afterwards -> nothing)', async () => {
+  it('an approved app reply that becomes the last message does NOT restart the no-reply sequence (73 h of silence afterwards -> nothing)', async () => {
     const list = [{ profileUrl: url('jane-reply'), fullName: 'Jane Reply', headline: 'Head of Growth at Sample Co' }];
     await campaignWith(list, { 'jane-reply': [out(PRIOR, 100), inb('Thanks for reaching out - what exactly do you do?', 2)] }, { autoReply: true });
     const p = h.ctx.prospectRepo.getByUrl(url('jane-reply'))!;
     h.groq.queue.push(FakeGroq.goodReply());
-    for (let i = 0; i < 6 && replySends().length === 0; i++) {
+    // The scheduler drafts the reply (it never sends one); the operator approves it - the only way a reply goes out.
+    for (let i = 0; i < 6 && !h.ctx.replyCandidateRepo.liveForProspect(p.id)?.draftMessageId; i++) {
       pastPacing();
       await h.ctx.scheduler.runCycle();
     }
-    expect(replySends()).toHaveLength(1); // the reply workflow answered them
+    expect(replySends()).toHaveLength(0);
+    const drafted = h.ctx.replyCandidateRepo.liveForProspect(p.id)!;
+    pastPacing();
+    expect((await h.ctx.sending.sendReply(drafted.id, 'manual')).outcome).toBe('CONFIRMED');
+    expect(replySends()).toHaveLength(1); // the reply workflow answered them, with approval
     expect(followUpSends()).toHaveLength(0);
     h.provider.histories['jane-reply'].push(out(replySends()[0].body, 0));
     expect(h.ctx.messageRepo.lastConfirmedOutbound(p.id)?.messageType).toBe('reply');

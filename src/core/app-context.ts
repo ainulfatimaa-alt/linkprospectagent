@@ -1,3 +1,4 @@
+import { dirname, join } from 'node:path';
 import { closeDatabase, openDatabase, type AppDatabase } from './database/database';
 import { SettingsRepository } from './database/repositories/settings.repository';
 import { PersonaRepository } from './database/repositories/persona.repository';
@@ -34,6 +35,33 @@ import { CampaignRepository } from './database/repositories/campaign.repository'
 import { CampaignService } from './campaigns/campaign.service';
 import { CampaignReplenishmentService } from './campaigns/replenishment.service';
 import { InboundReplyService } from './replies/inbound-reply.service';
+import { ApprovalRepository } from './database/repositories/approval.repository';
+import { ApprovalService } from './approvals/approval.service';
+import { WhatsAppCommandRepository } from './database/repositories/whatsapp-command.repository';
+import { WhatsAppService } from './whatsapp/whatsapp.service';
+import { UnavailableWhatsAppProvider } from './whatsapp/unavailable-whatsapp.provider';
+import type { WhatsAppProvider } from './providers';
+import { SecretStore, UNAVAILABLE_CIPHER, type SecretCipher } from './secrets/secret-store';
+import { DiscoveryRepository } from './database/repositories/discovery.repository';
+import { DiscoveryService } from './discovery/discovery.service';
+import { DiscoveryScheduler } from './discovery/discovery-scheduler';
+import type { FacebookProvider, SocialResearchProvider } from './providers';
+import { FacebookBrowserProvider } from './facebook/FacebookBrowserProvider';
+import { FacebookSessionService } from './facebook/facebook-session.service';
+import { FacebookResearchService } from './facebook/facebook-research.service';
+import { FacebookResearchRepository } from './database/repositories/facebook-research.repository';
+import { SocialResearchRepository } from './database/repositories/social-research.repository';
+import { SocialSessionService } from './social/social-session.service';
+import { SocialResearchService } from './social/social-research.service';
+import { ResearchRepository } from './database/repositories/research.repository';
+import { AiResearchService } from './research/ai-research.service';
+import type { SourceDiscoveryProvider } from './providers';
+import { InstagramBrowserProvider } from './instagram/InstagramBrowserProvider';
+import { RedditBrowserProvider } from './reddit/RedditBrowserProvider';
+import { assertIsolatedProfiles, removeDedicatedProfile } from './browser/profile-isolation';
+import { FACEBOOK_PROFILE_DIR_NAME, INSTAGRAM_PROFILE_DIR_NAME, REDDIT_PROFILE_DIR_NAME } from './linkedin/browser-paths';
+import { SOCIAL_PLATFORMS, type SocialConnectionsSummary, type SocialPlatform } from '../shared/types/social';
+import { ExcelReportService } from './reports/excel-report.service';
 import { DEFAULT_GROQ_MODEL, OUTREACH_ACTIONS } from '../shared/constants/app';
 
 export interface AppContextOptions {
@@ -44,10 +72,29 @@ export interface AppContextOptions {
   env: { groqApiKey: string | null; groqModel: string | null };
   /** Test seam: inject a fake LinkedIn provider instead of launching a real browser. */
   linkedinProviderFactory?: (opts: { onBrowserClosed: (reason: string) => void }) => LinkedInProvider;
+  /** WhatsApp provider. Defaults to the "not available" provider: no unofficial WhatsApp client ships in this build. */
+  whatsappProviderFactory?: () => WhatsAppProvider;
+  /** OS-protected encryption for stored credentials (Electron safeStorage in the app). Without it, nothing can be stored. */
+  secretCipher?: SecretCipher;
+  /** Folder for automatic daily Excel reports (userData/reports in the app). */
+  reportFolder?: string | null;
+  /** Dedicated Facebook research browser profile. Defaults to a "facebook-profile" folder next to the LinkedIn profile. */
+  facebookProfileDir?: string;
+  /** Test seam: inject a fake Facebook provider instead of launching a real browser. */
+  facebookProviderFactory?: (opts: { onBrowserClosed: (reason: string) => void }) => FacebookProvider;
+  /** Dedicated Instagram research browser profile. Defaults to an "instagram-profile" folder next to the LinkedIn profile. */
+  instagramProfileDir?: string;
+  /** Dedicated Reddit research browser profile. Defaults to a "reddit-profile" folder next to the LinkedIn profile. */
+  redditProfileDir?: string;
+  /** Test seams: inject fake Instagram / Reddit providers instead of launching a real browser. */
+  instagramProviderFactory?: (opts: { onBrowserClosed: (reason: string) => void }) => SocialResearchProvider;
+  redditProviderFactory?: (opts: { onBrowserClosed: (reason: string) => void }) => SocialResearchProvider;
   /** Test seam: fake fetch for Groq. */
   groqFetch?: typeof fetch;
   /** Test seam: controllable clock for ramp / pacing / scheduler logic. */
   now?: () => Date;
+  /** Test seam: bounds for one LinkedIn browser operation (defaults: check 90 s, pre-send verify 60 s). */
+  linkedinOperationTimeoutMs?: { check?: number; verify?: number };
   /** Test seam: timers for the scheduler / sync loops and the intra-batch wait. */
   timers?: { setTimeoutFn: typeof setTimeout; clearTimeoutFn: typeof clearTimeout; waitFn?: (ms: number) => Promise<void> };
 }
@@ -92,6 +139,32 @@ export class AppContext {
   readonly campaigns: CampaignService;
   readonly replenishment: CampaignReplenishmentService;
   readonly replies: InboundReplyService;
+  // Reply approvals (desktop; WhatsApp commands use the same service)
+  readonly approvalRepo: ApprovalRepository;
+  readonly approvals: ApprovalService;
+  readonly whatsappProvider: WhatsAppProvider;
+  readonly whatsapp: WhatsAppService;
+  // Credentials, social discovery, reports
+  readonly secrets: SecretStore;
+  readonly discoveryRepo: DiscoveryRepository;
+  readonly discovery: DiscoveryService;
+  readonly reports: ExcelReportService;
+  readonly discoveryScheduler: DiscoveryScheduler;
+  // Social research in the operator's own browser sessions (supervised runs; one dedicated profile per platform)
+  readonly facebookProvider: FacebookProvider;
+  readonly facebookSession: FacebookSessionService;
+  readonly facebookResearch: FacebookResearchService;
+  readonly instagramProvider: SocialResearchProvider;
+  readonly instagramSession: SocialSessionService;
+  readonly instagramResearch: SocialResearchService;
+  readonly redditProvider: SocialResearchProvider;
+  readonly redditSession: SocialSessionService;
+  readonly redditResearch: SocialResearchService;
+  /** The three platforms by name (IPC, scheduler, connection summary). */
+  readonly social: Record<SocialPlatform, { session: SocialSessionService; research: SocialResearchService }>;
+  /** One-prompt AI lead research (plans, sources, runs over the three platforms; saved daily research). */
+  readonly researchRepo: ResearchRepository;
+  readonly aiResearch: AiResearchService;
 
   private constructor(opts: AppContextOptions, db: AppDatabase) {
     const now = opts.now ?? (() => new Date());
@@ -100,6 +173,7 @@ export class AppContext {
     this.activity = new ActivityService(new ActivityRepository(db));
     this.settings = new SettingsService(new SettingsRepository(db), this.activity);
     this.persona = new PersonaService(new PersonaRepository(db), this.activity);
+    this.secrets = new SecretStore(db, opts.secretCipher ?? UNAVAILABLE_CIPHER);
     const dashboardRepo = new DashboardRepository(db);
     this.dashboard = new DashboardService(dashboardRepo, this.settings);
     this.prospectRepo = new ProspectRepository(db);
@@ -112,7 +186,8 @@ export class AppContext {
     this.groq = new GroqService(
       {
         getConfig: (): GroqConfig => ({
-          apiKey: opts.env.groqApiKey,
+          // The key saved in Settings (encrypted) wins; GROQ_API_KEY in .env stays a fallback and is never erased.
+          apiKey: this.secrets.get('groqApiKey') ?? opts.env.groqApiKey,
           // Settings override the .env default so the model can be changed in the UI.
           model: this.settings.get('groqModel') || opts.env.groqModel || DEFAULT_GROQ_MODEL,
           baseUrl: 'https://api.groq.com/openai/v1'
@@ -139,6 +214,7 @@ export class AppContext {
     this.linkedinSession = new LinkedInSessionService(this.linkedinProvider, this.settings, this.activity, {
       profilePath: opts.linkedinProfileDir,
       loginPollMs: 3_000,
+      operationTimeoutMs: opts.linkedinOperationTimeoutMs,
       now
     });
     sessionRef = this.linkedinSession;
@@ -185,11 +261,13 @@ export class AppContext {
       conversations: this.conversationRepo,
       followUps: this.followUpRepo,
       syncState: this.syncStateRepo,
+      haltState: this.schedulerHaltRepo,
       replies: this.replyCandidateRepo,
       settings: this.settings,
       session: this.linkedinSession,
       dailyCounter: this.dailyCounter,
       activity: this.activity,
+      sendInProgress: () => this.sendLock.isLocked,
       now
     });
     campaignsRef = this.campaigns;
@@ -247,6 +325,170 @@ export class AppContext {
       activity: this.activity,
       now
     });
+    this.approvalRepo = new ApprovalRepository(db);
+    this.approvals = new ApprovalService({
+      approvals: this.approvalRepo,
+      candidates: this.replyCandidateRepo,
+      replies: this.replies,
+      messages: this.messageRepo,
+      prospects: this.prospectRepo,
+      conversations: this.conversationRepo,
+      sending: this.sending,
+      settings: this.settings,
+      activity: this.activity,
+      aiConfigured: () => this.groq.isConfigured(),
+      now
+    });
+    this.whatsappProvider = opts.whatsappProviderFactory ? opts.whatsappProviderFactory() : new UnavailableWhatsAppProvider();
+    this.whatsapp = new WhatsAppService({
+      provider: this.whatsappProvider,
+      approvals: this.approvals,
+      commands: new WhatsAppCommandRepository(db),
+      settings: this.settings,
+      activity: this.activity,
+      now
+    });
+    this.whatsapp.start();
+    this.discoveryRepo = new DiscoveryRepository(db);
+    let reportsRef: ExcelReportService | null = null;
+    this.discovery = new DiscoveryService({
+      repo: this.discoveryRepo,
+      settings: this.settings,
+      groq: this.groq,
+      activity: this.activity,
+      now,
+      defaultReportFolder: opts.reportFolder ?? null,
+      reports: { writeDailyReport: (date, folder) => reportsRef!.writeDailyReport(date, folder) }
+    });
+    this.reports = new ExcelReportService({ discovery: this.discovery, settings: this.settings, now });
+    reportsRef = this.reports;
+    // One dedicated browser profile per platform: cookies are never shared (checked before any browser exists).
+    const browserRoot = dirname(opts.linkedinProfileDir);
+    const profiles: Record<SocialPlatform, string> = {
+      facebook: opts.facebookProfileDir ?? join(browserRoot, FACEBOOK_PROFILE_DIR_NAME),
+      instagram: opts.instagramProfileDir ?? join(browserRoot, INSTAGRAM_PROFILE_DIR_NAME),
+      reddit: opts.redditProfileDir ?? join(browserRoot, REDDIT_PROFILE_DIR_NAME)
+    };
+    assertIsolatedProfiles({ LinkedIn: opts.linkedinProfileDir, Facebook: profiles.facebook, Instagram: profiles.instagram, Reddit: profiles.reddit });
+    const otherProfiles = (platform: SocialPlatform): string[] => [opts.linkedinProfileDir, ...SOCIAL_PLATFORMS.filter((p) => p !== platform).map((p) => profiles[p])];
+    const sessionOptions = (platform: SocialPlatform) => ({
+      profilePath: profiles[platform],
+      loginPollMs: 3_000,
+      loginWatchMinutes: 15,
+      clearProfile: () => removeDedicatedProfile(profiles[platform], otherProfiles(platform)),
+      setTimeoutFn: opts.timers?.setTimeoutFn,
+      clearTimeoutFn: opts.timers?.clearTimeoutFn,
+      now
+    });
+    const launchConfig = () => ({ channel: this.settings.get('linkedinBrowserChannel'), navigationTimeoutMs: this.settings.get('linkedinNavigationTimeoutSeconds') * 1000 });
+    const sessionRefs: Partial<Record<SocialPlatform, SocialSessionService>> = {};
+    const onClosed = (platform: SocialPlatform) => (reason: string): void => sessionRefs[platform]?.handleBrowserClosedExternally(reason);
+
+    this.facebookProvider = opts.facebookProviderFactory
+      ? opts.facebookProviderFactory({ onBrowserClosed: onClosed('facebook') })
+      : new FacebookBrowserProvider({ profileDir: profiles.facebook, getLaunchConfig: launchConfig, onBrowserClosed: onClosed('facebook') });
+    this.facebookSession = new FacebookSessionService(this.facebookProvider, this.activity, sessionOptions('facebook'));
+    sessionRefs.facebook = this.facebookSession;
+    this.facebookResearch = new FacebookResearchService({
+      repo: new FacebookResearchRepository(db),
+      discoveryRepo: this.discoveryRepo,
+      discovery: this.discovery,
+      provider: this.facebookProvider,
+      session: this.facebookSession,
+      settings: this.settings,
+      activity: this.activity,
+      now
+    });
+
+    this.instagramProvider = opts.instagramProviderFactory
+      ? opts.instagramProviderFactory({ onBrowserClosed: onClosed('instagram') })
+      : new InstagramBrowserProvider({ profileDir: profiles.instagram, getLaunchConfig: launchConfig, onBrowserClosed: onClosed('instagram') });
+    this.instagramSession = new SocialSessionService('instagram', this.instagramProvider, this.activity, sessionOptions('instagram'));
+    sessionRefs.instagram = this.instagramSession;
+    const instagramProvider = this.instagramProvider;
+    this.instagramResearch = new SocialResearchService({
+      platform: 'instagram',
+      sourceKinds: ['instagram_account', 'instagram_hashtag'],
+      sourceNoun: 'Instagram account or hashtag',
+      pageName: 'Lead discovery > Instagram',
+      read: (source, o) => instagramProvider.readSource(source, o),
+      repo: new SocialResearchRepository(db, 'instagram'),
+      discoveryRepo: this.discoveryRepo,
+      discovery: this.discovery,
+      session: this.instagramSession,
+      settings: this.settings,
+      activity: this.activity,
+      now
+    });
+
+    this.redditProvider = opts.redditProviderFactory
+      ? opts.redditProviderFactory({ onBrowserClosed: onClosed('reddit') })
+      : new RedditBrowserProvider({ profileDir: profiles.reddit, getLaunchConfig: launchConfig, onBrowserClosed: onClosed('reddit') });
+    this.redditSession = new SocialSessionService('reddit', this.redditProvider, this.activity, sessionOptions('reddit'));
+    sessionRefs.reddit = this.redditSession;
+    const redditProvider = this.redditProvider;
+    this.redditResearch = new SocialResearchService({
+      platform: 'reddit',
+      sourceKinds: ['reddit_subreddit', 'reddit_search'],
+      sourceNoun: 'subreddit or Reddit search',
+      pageName: 'Lead discovery > Reddit',
+      read: (source, o) => redditProvider.readSource(source, o),
+      repo: new SocialResearchRepository(db, 'reddit'),
+      discoveryRepo: this.discoveryRepo,
+      discovery: this.discovery,
+      session: this.redditSession,
+      settings: this.settings,
+      activity: this.activity,
+      now
+    });
+    this.social = {
+      facebook: { session: this.facebookSession, research: this.facebookResearch },
+      instagram: { session: this.instagramSession, research: this.instagramResearch },
+      reddit: { session: this.redditSession, research: this.redditResearch }
+    };
+    const discoveryOf = (p: Pick<SocialResearchProvider, 'discoverSources'>, platform: SocialPlatform): SourceDiscoveryProvider => ({
+      discoverSources: (plan, o) =>
+        p.discoverSources
+          ? p.discoverSources(plan, o)
+          : Promise.resolve({ outcome: 'ERROR' as const, state: { state: 'UNKNOWN' as const, isAuthenticated: false, reason: 'Not checked.', currentUrl: null, detectedAt: now().toISOString() }, candidates: [], detail: `Searching ${platform} for sources is not available; use the suggested sources.` })
+    });
+    this.researchRepo = new ResearchRepository(db);
+    this.aiResearch = new AiResearchService({
+      repo: this.researchRepo,
+      discoveryRepo: this.discoveryRepo,
+      platforms: {
+        facebook: { ...this.social.facebook, discovery: discoveryOf(this.facebookProvider, 'facebook') },
+        instagram: { ...this.social.instagram, discovery: discoveryOf(this.instagramProvider, 'instagram') },
+        reddit: { ...this.social.reddit, discovery: discoveryOf(this.redditProvider, 'reddit') }
+      },
+      settings: this.settings,
+      activity: this.activity,
+      writeDailyReport: (businessDate, folder) => this.reports.writeDailyReport(businessDate, folder),
+      now
+    });
+    const aiResearch = this.aiResearch;
+    this.discoveryScheduler = new DiscoveryScheduler({
+      discovery: this.discovery,
+      prepareResearch: (businessDate) => void aiResearch.queueDaily(businessDate, { onlyDue: true }),
+      repo: this.discoveryRepo,
+      settings: this.settings,
+      activity: this.activity,
+      queueSupervised: (businessDate) => {
+        // Queue only: every platform's research runs when the operator starts it. One platform failing does not stop the others.
+        const failures: string[] = [];
+        for (const platform of SOCIAL_PLATFORMS) {
+          try {
+            this.social[platform].research.queueScheduled(businessDate);
+          } catch (err) {
+            failures.push(`${platform}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        if (failures.length > 0) throw new Error(failures.join('; '));
+      },
+      now,
+      setTimeoutFn: opts.timers?.setTimeoutFn,
+      clearTimeoutFn: opts.timers?.clearTimeoutFn
+    });
     // Deliberately narrow wiring: the only LinkedIn capability handed over is reading a thread (a closure, so the
     // provider object itself - and its sendMessage - is unreachable), and no sending, drafting or campaign service.
     const provider = this.linkedinProvider;
@@ -295,6 +537,7 @@ export class AppContext {
       campaigns: this.campaigns,
       haltState: this.schedulerHaltRepo,
       replies: this.replies,
+      approvals: this.approvals,
       replenishment: this.replenishment,
       activity: this.activity,
       now,
@@ -302,6 +545,8 @@ export class AppContext {
       clearTimeoutFn: opts.timers?.clearTimeoutFn
     });
     schedulerRef = this.scheduler;
+    const scheduler = this.scheduler;
+    this.campaigns.attachSendingStatus((c) => scheduler.describeSending(c));
   }
 
   static create(opts: AppContextOptions): AppContext {
@@ -323,6 +568,12 @@ export class AppContext {
     }
     ctx.recoverInterruptedSends();
     ctx.recoverInterruptedSync();
+    // After recoverInterruptedSends (which marks stuck message rows uncertain) so approvals see the final message state.
+    ctx.approvals.recoverAfterRestart();
+    ctx.discovery.recoverAfterRestart();
+    for (const platform of SOCIAL_PLATFORMS) ctx.social[platform].research.recoverAfterRestart();
+    ctx.aiResearch.recoverAfterRestart();
+    ctx.discovery.ensureDefaultSources();
     return ctx;
   }
 
@@ -355,13 +606,26 @@ export class AppContext {
 
   /** Stop the scheduler and sync, close the browser (profile kept) and then the database. */
   async shutdown(): Promise<void> {
+    this.discoveryScheduler.stop();
     this.scheduler.stop();
     this.connectionSync.stop();
     await this.linkedinSession.shutdown();
+    for (const platform of SOCIAL_PLATFORMS) await this.social[platform].session.shutdown();
     this.close();
   }
 
+  /** Connection status of every social platform (never claims CONNECTED without the window showing a signed-in page). */
+  socialConnections(): SocialConnectionsSummary {
+    const entry = (platform: SocialPlatform): SocialConnectionsSummary['platforms'][SocialPlatform] => {
+      const research = this.social[platform].research;
+      const overview = research.overview();
+      return { session: overview.session, enabledSources: overview.sources.filter((x) => x.enabled).length, queued: overview.queued.length, running: overview.running !== null };
+    };
+    return { platforms: { facebook: entry('facebook'), instagram: entry('instagram'), reddit: entry('reddit') } };
+  }
+
   close(): void {
+    this.discoveryScheduler.stop();
     this.scheduler.stop();
     this.connectionSync.stop();
     closeDatabase(this.db);

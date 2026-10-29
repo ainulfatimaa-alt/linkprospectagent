@@ -9,6 +9,13 @@ import { migration007 } from './007_campaigns';
 import { migration008 } from './008_settled_history_reverify';
 import { migration009 } from './009_scheduler_halt_state';
 import { migration010 } from './010_reply_candidates';
+import { migration011 } from './011_reply_approvals';
+import { migration012 } from './012_social_discovery';
+import { migration013 } from './013_secure_secrets';
+import { migration014 } from './014_facebook_research';
+import { migration015 } from './015_social_research_tasks';
+import { migration016 } from './016_ai_research';
+import { migration017 } from './017_daily_research_schedule';
 
 /** Ordered list of all migrations. Add new migrations at the end. */
-export const migrations: Migration[] = [migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008, migration009, migration010];
+export const migrations: Migration[] = [migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008, migration009, migration010, migration011, migration012, migration013, migration014, migration015, migration016, migration017];

@@ -3,13 +3,16 @@
 A lightweight Windows desktop application (Electron + React + TypeScript + SQLite) that will
 act as a local outreach and lead-intelligence assistant:
 
-- LinkedIn conversation automation, first-message generation and reply drafting
-- WhatsApp-based approvals
-- LinkedIn posting and a content calendar
-- UAE new-company intelligence
-- UAE property-demand lead intelligence
+- LinkedIn messaging to existing connections (first messages, no-reply follow-ups, up to 100/day)
+- Reply approvals on the desktop (WhatsApp command channel built; no WhatsApp link shipped)
+- UAE new-business and property-demand lead discovery (supervised Facebook, Instagram and Reddit research in the operator's own signed-in browser windows - no social APIs - and manual import)
+- Excel lead reports
 
 Everything runs locally on the user's PC. There is no SaaS backend, no n8n, no Rocket.Chat.
+
+**Client documentation and current status: [docs/](docs/README.md)**
+([development status](docs/DEVELOPMENT-STATUS.md)). The phase notes below are the historical
+development log; LinkedIn posting / content calendar was removed from scope.
 
 ## Phase status
 
@@ -19,7 +22,9 @@ Everything runs locally on the user's PC. There is no SaaS backend, no n8n, no R
   exercised against a real LinkedIn account (client credentials pending).
 - **Phase 3.5 - existing connections, conversation routing, follow-ups, global daily cap**: complete
   (see "Phase 3.5" section). Sync and follow-up send not yet exercised live.
-- Phase 4+ (reply detection, WhatsApp approvals, intelligence): not started.
+- **Release candidate**: reply approvals, WhatsApp command channel (no provider), social lead
+  discovery, Excel reports, encrypted credentials, Windows installer. See
+  [docs/DEVELOPMENT-STATUS.md](docs/DEVELOPMENT-STATUS.md).
 
 ## Phase 1 scope
 

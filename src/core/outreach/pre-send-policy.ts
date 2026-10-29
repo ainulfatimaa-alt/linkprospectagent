@@ -29,12 +29,12 @@ export interface PreSendContext {
   unansweredInbound: boolean;
   /** FOLLOW_UP only: result of the follow-up policy layer (null when not evaluated). */
   followUp: { eligible: boolean; reason: SendBlockReason | null; message: string } | null;
-  /** REPLY only: automatic replies are enabled in Settings. Scheduler trigger only; a manual/approved reply does not need it. */
-  autoReplyEnabled?: boolean;
   /** REPLY only: result of the reply policy layer (null when not evaluated). */
   reply?: { eligible: boolean; reason: SendBlockReason | null; message: string } | null;
   draft: { status: MessageSendStatus; fingerprint: string | null } | null;
   hasConfirmedFirstMessage: boolean;
+  /** FIRST_MESSAGE only: messages already recorded with this prospect (inbound, imported or sent outbound). Must be 0. */
+  recordedHistoryCount?: number;
   /** Any outbound row for this prospect (first message or follow-up) that is UNCERTAIN. */
   hasUncertainFirstMessage: boolean;
   duplicateFingerprintExists: boolean;
@@ -100,6 +100,9 @@ export const BLOCK_MESSAGE: Record<SendBlockReason, string> = {
   INBOUND_ALREADY_ANSWERED: 'This message has already been answered (you replied on LinkedIn, or an earlier reply went out); nothing was sent and the conversation was reconciled.',
   INBOUND_SUPERSEDED: 'The contact sent a newer message after this reply was drafted; the draft no longer answers the conversation and was not sent.',
   AUTO_REPLY_DISABLED: 'Automatic replies to inbound messages are switched off in Settings.',
+  RECORDED_HISTORY_EXISTS: 'Messages with this contact are already recorded in the app (imported or sent); a first message is not appropriate. Review the conversation.',
+  REPLY_REQUIRES_APPROVAL: 'Replies to a contact who has responded are never sent automatically; an operator must approve the reply.',
+  CONVERSATION_EMPTY_UNVERIFIED: 'The thread showed no messages, but an empty thread could not be positively verified; no first message was sent. Review the conversation on LinkedIn.',
   DO_NOT_CONTACT: 'The contact is marked do-not-contact / opted out. Never message.',
   REQUIRES_REVIEW: 'The conversation history is unclear and must be reviewed by an operator first.',
   UNANSWERED_INBOUND: 'The contact has an unanswered message; a cold send is not appropriate.',
@@ -126,6 +129,9 @@ export function evaluatePreSend(ctx: PreSendContext): PreSendDecision {
 
   // 0. concurrency / scheduler self-halt
   if (ctx.sendInProgress) return block('SEND_IN_PROGRESS');
+  // Client rule: once a contact has replied, nothing further goes out without an operator's approval. The scheduler
+  // can never send a reply - whatever the autoReplyToInbound setting or the reply's classification says.
+  if (ctx.mode === 'REPLY' && ctx.trigger === 'scheduler') return block('REPLY_REQUIRES_APPROVAL');
   if (ctx.trigger === 'scheduler' && ctx.schedulerHalted) return block('SCHEDULER_HALTED');
 
   // 3-6. A challenge on screen is the most specific reason; report it before the (derived) pause flags.
@@ -168,13 +174,15 @@ export function evaluatePreSend(ctx: PreSendContext): PreSendDecision {
     if (ctx.prospect.status !== 'new' && ctx.prospect.status !== 'queued') return block('PROSPECT_NOT_ELIGIBLE', `Prospect status is ${ctx.prospect.status}.`);
     // 11. no confirmed first message; no uncertain awaiting review
     if (ctx.hasConfirmedFirstMessage) return block('ALREADY_SENT');
+    // Database history protection: any recorded message with this person (imported history counts, timestamp or not)
+    // contradicts a "first" message, whatever LinkedIn shows.
+    if ((ctx.recordedHistoryCount ?? 0) > 0) return block('RECORDED_HISTORY_EXISTS', `${ctx.recordedHistoryCount} message(s) are already recorded with this contact.`);
   } else if (ctx.mode === 'REPLY') {
     // A reply is the mirror image of a follow-up: it REQUIRES an unanswered inbound message. If the conversation no
     // longer ends with the contact's message (the operator answered on LinkedIn, or an earlier reply went out), there
     // is nothing to answer and nothing is sent.
     if (ctx.prospect.status === 'archived' || ctx.prospect.status === 'disqualified') return block('PROSPECT_NOT_ELIGIBLE', `Prospect status is ${ctx.prospect.status}.`);
     if (!ctx.unansweredInbound) return block('INBOUND_ALREADY_ANSWERED');
-    if (ctx.trigger === 'scheduler' && ctx.autoReplyEnabled === false) return block('AUTO_REPLY_DISABLED');
     if (ctx.reply && !ctx.reply.eligible) return block(ctx.reply.reason ?? 'REQUIRES_REVIEW', ctx.reply.message);
   } else {
     if (ctx.prospect.conversationStage < 1) return block('NO_EXISTING_CONVERSATION', 'The prospect has no confirmed outbound message yet.');

@@ -32,6 +32,7 @@ interface ConnectionRow {
   last_synced_at: string | null;
   history_synced_at: string | null;
   history_verified_settled: number;
+  empty_evidence_verified?: number;
   created_at: string;
   updated_at: string;
 }
@@ -61,6 +62,7 @@ function rowToRecord(row: ConnectionRow): ConnectionRecord {
     lastSyncedAt: row.last_synced_at,
     historySyncedAt: row.history_synced_at,
     historyVerifiedSettled: row.history_verified_settled === 1,
+    emptyEvidenceVerified: row.empty_evidence_verified === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -94,6 +96,8 @@ export interface ConnectionClassification {
   lastOutboundAt: string | null;
   nextAction: ConnectionNextAction;
   historySyncedAt: string;
+  /** NEVER_CONTACTED backed by a POSITIVELY verified empty thread (compose evidence). Anything else stores 0. */
+  emptyEvidenceVerified?: boolean;
 }
 
 export interface ConnectionListQuery {
@@ -182,7 +186,8 @@ export class ConnectionRepository {
          SET prospect_id = COALESCE(@prospect_id, prospect_id), conversation_discovered = 1, conversation_state = @state,
              classification_reason = @reason, message_count = @message_count, last_message_at = @last_message_at,
              last_inbound_at = @last_inbound_at, last_outbound_at = @last_outbound_at, next_action = @next_action,
-             history_synced_at = @history_synced_at, history_verified_settled = 1, ${TOUCH}
+             history_synced_at = @history_synced_at, history_verified_settled = 1,
+             empty_evidence_verified = @empty_evidence_verified, ${TOUCH}
          WHERE id = @id`
       )
       .run({
@@ -195,7 +200,8 @@ export class ConnectionRepository {
         last_inbound_at: c.lastInboundAt,
         last_outbound_at: c.lastOutboundAt,
         next_action: c.nextAction,
-        history_synced_at: c.historySyncedAt
+        history_synced_at: c.historySyncedAt,
+        empty_evidence_verified: c.state === 'NEVER_CONTACTED' && c.emptyEvidenceVerified ? 1 : 0
       });
   }
 
@@ -247,7 +253,7 @@ export class ConnectionRepository {
       .prepare(
         `SELECT * FROM linkedin_connections
          WHERE do_not_contact = 0 AND (
-           (conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0)
+           (conversation_state = 'NEVER_CONTACTED' AND (history_verified_settled = 0 OR empty_evidence_verified = 0))
            OR (conversation_state = 'UNCLEAR' AND classification_reason = @unsettled)
          )
          ORDER BY CASE WHEN conversation_state = 'NEVER_CONTACTED' THEN 0 ELSE 1 END, id ASC
@@ -333,7 +339,7 @@ export class ConnectionRepository {
         .prepare(
           `SELECT COUNT(*) AS c FROM linkedin_connections
            WHERE do_not_contact = 0 AND (
-             (conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0)
+             (conversation_state = 'NEVER_CONTACTED' AND (history_verified_settled = 0 OR empty_evidence_verified = 0))
              OR (conversation_state = 'UNCLEAR' AND classification_reason = @unsettled)
            )`
         )
@@ -377,7 +383,7 @@ export class ConnectionRepository {
       optedOut: count(`WHERE conversation_state = 'OPTED_OUT'`),
       unclear: count(`WHERE conversation_state = 'UNCLEAR'`),
       doNotContact: count(`WHERE do_not_contact = 1`),
-      unverifiedNeverContacted: count(`WHERE conversation_state = 'NEVER_CONTACTED' AND history_verified_settled = 0`),
+      unverifiedNeverContacted: count(`WHERE conversation_state = 'NEVER_CONTACTED' AND (history_verified_settled = 0 OR empty_evidence_verified = 0)`),
       historyUnsettled: (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections WHERE conversation_state = 'UNCLEAR' AND classification_reason = ? AND do_not_contact = 0`).get(HISTORY_UNSETTLED_REASON) as { c: number }).c,
       replyReconcilePending: this.countStaleReplyConversations(reconcileOlderThan)
     };

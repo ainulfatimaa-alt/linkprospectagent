@@ -253,3 +253,26 @@ describe('a persisted halt keeps a follow-up queue queued', () => {
     expect(acts('scheduler')).not.toContain('SCHEDULER_RESUMED');
   });
 });
+
+describe('campaign view reflects the PERSISTED scheduler halt (campaign safety indicator)', () => {
+  it('metrics report the persisted halt and its reason, survive a restart, and clear only with the halt', async () => {
+    const id = await prospectWithDraft(h);
+    const campaign = await startCampaign(h, { prospectIds: [id], autoSend: false });
+    expect(h.ctx.campaigns.metrics(campaign.id)).toMatchObject({ schedulerHalted: false, schedulerHaltReason: null, schedulerHaltedAt: null });
+
+    h.ctx.schedulerHaltRepo.setHalt('UNCERTAIN send to prospect #49 (EVIDENCE_AMBIGUOUS).', '2026-09-20T19:12:35.000Z');
+    const halted = h.ctx.campaigns.metrics(campaign.id);
+    expect(halted.schedulerHalted).toBe(true);
+    expect(halted.schedulerHaltReason).toMatch(/UNCERTAIN send to prospect #49/);
+    expect(halted.schedulerHaltedAt).toBe('2026-09-20T19:12:35.000Z');
+    // The campaign itself still looks healthy - which is exactly why the halt must be shown separately.
+    expect(halted.linkedinState).toBe('CONNECTED');
+    expect(halted.automationPaused).toBe(false);
+
+    const ctx = h.restart();
+    expect(ctx.campaigns.metrics(campaign.id).schedulerHalted).toBe(true);
+
+    ctx.scheduler.clearHalt();
+    expect(ctx.campaigns.metrics(campaign.id)).toMatchObject({ schedulerHalted: false, schedulerHaltReason: null });
+  });
+});

@@ -1,7 +1,7 @@
 export const APP_NAME = 'LINKPROSPECT AGENT';
 export const APP_DISPLAY_NAME = 'LinkProspect Agent';
 export const APP_VERSION = '0.1.0';
-export const APP_PHASE = 'Phase 3.5';
+export const APP_PHASE = 'Release candidate';
 
 /** Default business timezone used for daily counters and active hours. */
 export const DEFAULT_BUSINESS_TIMEZONE = 'Asia/Dubai';
@@ -22,6 +22,10 @@ export const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
  * automatically.
  */
 export const HISTORY_UNSETTLED_REASON = 'The conversation history could not be confirmed empty within the bounded settle window; manual review required.';
+/** UNCLEAR reason for a thread that read empty throughout the settle window but was never POSITIVELY verified empty (EMPTY_OBSERVED). */
+/** UNCLEAR reason for a thread LinkedIn reported as an existing conversation although no message rendered: history exists but was not read. */
+export const HISTORY_EXISTING_UNREAD_REASON = 'LinkedIn reported an existing conversation with this contact, but its messages did not load; manual review required (never treated as never-contacted).';
+export const HISTORY_EMPTY_UNVERIFIED_REASON = 'The conversation showed no messages, but an empty thread could not be positively verified (messages can attach late); manual review required before any first message.';
 
 /**
  * Automatic campaign replenishment (inventory of sendable Stage-0 prospects,

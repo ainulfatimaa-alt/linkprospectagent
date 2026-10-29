@@ -153,20 +153,23 @@ describe('settled history reader with the bounded anchor lookup (provider-shaped
     await vi.advanceTimersByTimeAsync(0);
     expect(done).toBe(false); // not settled from a single empty read, anchor or no anchor
     await vi.advanceTimersByTimeAsync(DEFAULT_THREAD_SETTLE_OPTIONS.pollIntervalMs + OTHER_POLL_WORK_MS);
+    expect(done).toBe(false); // nor from two: an empty thread is observed for the whole window
+    await vi.advanceTimersByTimeAsync(DEFAULT_THREAD_SETTLE_OPTIONS.maxWaitMs + DEFAULT_THREAD_SETTLE_OPTIONS.pollIntervalMs + OTHER_POLL_WORK_MS);
     const result = await p;
-    expect(result.pollsUsed).toBe(2);
+    expect(result.outcome).toBe('EMPTY_OBSERVED');
+    expect(result.pollsUsed).toBeGreaterThan(2);
   });
 
-  it('3. two stable empty reads for the same verified recipient / compose state settle as zero history well inside the window', async () => {
+  it('3. stable empty reads for the same verified recipient / compose state are watched for the whole window and stay EMPTY_OBSERVED (never zero history)', async () => {
     const started = Date.now();
     const p = settleThreadHistory(providerLikeReadOnce({ header: () => compose, events: () => [], anchor: new FakeAnchor(false) }), realWait, DEFAULT_THREAD_SETTLE_OPTIONS);
-    await vi.advanceTimersByTimeAsync(2 * OTHER_POLL_WORK_MS + DEFAULT_THREAD_SETTLE_OPTIONS.pollIntervalMs);
+    await vi.advanceTimersByTimeAsync(DEFAULT_THREAD_SETTLE_OPTIONS.maxWaitMs + DEFAULT_THREAD_SETTLE_OPTIONS.pollIntervalMs + OTHER_POLL_WORK_MS);
     const result = await p;
-    expect(result.settled).toBe(true);
+    expect(result.outcome).toBe('EMPTY_OBSERVED');
+    expect(result.settled).toBe(false);
     expect(result.messages).toEqual([]);
-    expect(result.pollsUsed).toBe(2);
     expect(result.threadUrl).toBeNull();
-    expect(Date.now() - started).toBeLessThan(DEFAULT_THREAD_SETTLE_OPTIONS.maxWaitMs / 2);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(DEFAULT_THREAD_SETTLE_OPTIONS.maxWaitMs);
   });
 
   it('4. a compose that resolves into an existing thread mid-settle resets stability: the resolved thread must confirm on its own', async () => {
@@ -188,10 +191,10 @@ describe('settled history reader with the bounded anchor lookup (provider-shaped
       realWait,
       DEFAULT_THREAD_SETTLE_OPTIONS
     );
-    await vi.advanceTimersByTimeAsync(3 * OTHER_POLL_WORK_MS + 2 * DEFAULT_THREAD_SETTLE_OPTIONS.pollIntervalMs);
+    await vi.advanceTimersByTimeAsync(DEFAULT_THREAD_SETTLE_OPTIONS.maxWaitMs + DEFAULT_THREAD_SETTLE_OPTIONS.pollIntervalMs + OTHER_POLL_WORK_MS);
     const result = await p;
-    expect(result.pollsUsed).toBe(3); // NOT 2: the compose->thread flip did not count toward stability
-    expect(result.settled).toBe(true);
+    expect(result.outcome).toBe('EMPTY_OBSERVED'); // an attached thread that shows nothing is still not proven empty
+    expect(result.settled).toBe(false);
     expect(result.threadUrl).toBe('https://www.linkedin.com/messaging/thread/2-abc/');
   });
 
@@ -204,12 +207,13 @@ describe('settled history reader with the bounded anchor lookup (provider-shaped
     );
     await vi.advanceTimersByTimeAsync(2 * OTHER_POLL_WORK_MS + DEFAULT_THREAD_SETTLE_OPTIONS.pollIntervalMs);
     const result = await p;
+    expect(result.outcome).toBe('EXISTING_CONVERSATION');
     expect(result.settled).toBe(true);
     expect(result.messages).toHaveLength(2);
     expect(result.pollsUsed).toBe(2);
   });
 
-  it('6. readOnce cannot consume the whole settlement window merely because the optional anchor is absent (before: 1 poll, unsettled; after: 2 polls, settled)', async () => {
+  it('6. readOnce cannot consume the whole settlement window merely because the optional anchor is absent (before: 1 poll, UNKNOWN; after: many polls across the window)', async () => {
     // BEFORE the fix: the unbounded lookup made the first poll take 45s, past the 10s deadline -> settled=false after ONE read.
     const legacy = settleThreadHistory(
       providerLikeReadOnce({ header: () => compose, events: () => [], anchor: new FakeAnchor(false), readAnchor: unboundedLegacyRead }),
@@ -218,17 +222,15 @@ describe('settled history reader with the bounded anchor lookup (provider-shaped
     );
     await vi.advanceTimersByTimeAsync(CONTEXT_DEFAULT_TIMEOUT_MS + OTHER_POLL_WORK_MS + 1);
     const before = await legacy;
-    expect(before.settled).toBe(false);
+    expect(before.outcome).toBe('UNKNOWN');
     expect(before.pollsUsed).toBe(1);
 
-    // AFTER the fix: same thread, same settle options - two stable empty reads inside ~2.3s.
-    const started = Date.now();
+    // AFTER the fix: same thread, same settle options - every poll is cheap, so the window holds many reads.
     const fixed = settleThreadHistory(providerLikeReadOnce({ header: () => compose, events: () => [], anchor: new FakeAnchor(false) }), realWait, DEFAULT_THREAD_SETTLE_OPTIONS);
-    await vi.advanceTimersByTimeAsync(2 * OTHER_POLL_WORK_MS + DEFAULT_THREAD_SETTLE_OPTIONS.pollIntervalMs);
+    await vi.advanceTimersByTimeAsync(DEFAULT_THREAD_SETTLE_OPTIONS.maxWaitMs + DEFAULT_THREAD_SETTLE_OPTIONS.pollIntervalMs + OTHER_POLL_WORK_MS);
     const after = await fixed;
-    expect(after.settled).toBe(true);
-    expect(after.pollsUsed).toBe(2);
-    expect(Date.now() - started).toBeLessThan(DEFAULT_THREAD_SETTLE_OPTIONS.maxWaitMs);
+    expect(after.outcome).toBe('EMPTY_OBSERVED');
+    expect(after.pollsUsed).toBeGreaterThan(5);
   });
 
   it('8. a challenge / checkpoint observed on any poll stops immediately with the state surfaced, unchanged by the anchor fix', async () => {

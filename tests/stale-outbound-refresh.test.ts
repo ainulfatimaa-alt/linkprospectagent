@@ -848,3 +848,22 @@ describe('connection last_outbound_at: a re-read never erases a known outbound t
   });
 });
 
+
+describe('Batch 1b: LinkedIn reports the conversation but none of it rendered', () => {
+  it('is skipped as HISTORY_NOT_RENDERED: nothing written, not a contradiction, not parked, still due', async () => {
+    await pausedCampaignWith({ 's-unrendered': [out(PRIOR, 300)] });
+    const messagesBefore = allMessages();
+    h.clock.advance(30 * 3_600_000);
+    h.provider.histories['s-unrendered'] = [];
+    h.provider.historyServerExisting = { 's-unrendered': true };
+
+    const report = await h.ctx.staleOutboundRefresh.run();
+
+    expect(report.results.map((r) => r.reason)).toEqual(['HISTORY_NOT_RENDERED']);
+    expect(report).toMatchObject({ skipped: 1, verified: 0, remaining: 1 });
+    expect(allMessages()).toEqual(messagesBefore);
+    expect(conn('s-unrendered').conversationState).toBe('OUTBOUND_NO_REPLY');
+    expect(h.ctx.prospects.get(prospect('s-unrendered').id).requiresReview).toBe(false);
+    expect(h.provider.sendCalls).toHaveLength(0);
+  });
+});

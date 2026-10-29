@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
 // The DOM lib is needed only for the in-page signal collector passed to page.evaluate().
-import { chromium, type BrowserContext, type Frame, type Locator, type Page } from 'playwright-core';
+import { type BrowserContext, type Frame, type Locator, type Page } from 'playwright-core';
 import { BrowserError, PhaseNotAvailableError, describeError } from '../errors';
 import type {
   LinkedInConnectionRecord,
@@ -19,7 +19,8 @@ import type {
 import type { LinkedInAccountState, LinkedInAccountStateResult, LinkedInBrowserChannel } from '../../shared/types/linkedin';
 import type { SendBlockReason, SendFailureCode } from '../../shared/types/outreach';
 import { classifyAccountState, disconnectedState, isLinkedInHost, sanitizeUrl, type PageSignals } from './account-state';
-import { ensureWritableDirectory, looksLikeEverydayBrowserProfile } from './browser-paths';
+import { looksLikeEverydayBrowserProfile } from './browser-paths';
+import { launchDedicatedBrowser } from '../browser/dedicated-browser';
 import {
   CONNECTIONS_URL,
   CONNECTION_SELECTORS,
@@ -43,7 +44,8 @@ import {
 } from './linkedin-dom';
 import { linkedInProfileSlug } from '../../shared/utils/linkedin-url';
 import { isValidTimeZone } from '../../shared/utils/time';
-import { settleThreadHistory, type SettledThreadHistory, type ThreadReadOutcome } from './thread-settle';
+import { settleThreadHistory, type EmptyVerification, type SettledThreadHistory, type ThreadReadOutcome } from './thread-settle';
+import { ComposeEvidenceRecorder, composeRecipientId, type ResponseSource } from './compose-evidence';
 import { checkFollowUpThread } from './followup-thread-check';
 import { checkReplyThread } from './reply-thread-check';
 import { runComposerSend, type ComposerSurface } from './outbound-composer';
@@ -126,10 +128,16 @@ interface OpenedConversation {
   container: Locator | null;
   state: LinkedInAccountStateResult;
   headerName: string | null;
-  /** True when LinkedIn opened a "New message" compose (no existing thread). */
+  /** The "New message" heading was shown. NOT evidence of an empty thread: the compose route shows it with history too. */
   isNewConversation: boolean;
   /** Profile hrefs LinkedIn used for the verified counterpart in the conversation header (may be URN ids). */
   participantHrefs: string[];
+  /**
+   * Recipient-bound compose evidence (compose-evidence.ts), recording since just before the compose route was
+   * opened. Null on the legacy click path (no compose URL / recipient): such a thread can never be EMPTY_VERIFIED.
+   * The caller MUST detach it when the operation ends.
+   */
+  evidence: ComposeEvidenceRecorder | null;
 }
 
 function isOverlayFrame(scope: Scope): boolean {
@@ -284,13 +292,21 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
   private async sendMessageTraced(target: LinkedInSendTarget, body: string, options: LinkedInSendOptions, tracer: SendTracer): Promise<LinkedInSendResult> {
     const opened = await this.openVerifiedConversation(target, tracer);
     if (!opened.ok) return opened.result;
+    try {
+      return await this.sendOnOpenedConversation(opened, target, body, options, tracer);
+    } finally {
+      opened.evidence?.detach();
+    }
+  }
+
+  private async sendOnOpenedConversation(opened: OpenedConversation, target: LinkedInSendTarget, body: string, options: LinkedInSendOptions, tracer: SendTracer): Promise<LinkedInSendResult> {
     const { page, scope, composer, container } = opened;
     const state = opened.state;
-    tracer.record('5b:thread-check', page, { scope: scope === page ? 'page' : `frame:${traceUrl((scope as Frame).url())}`, mode: options.mode });
+    tracer.record('5b:thread-check', page, { scope: scope === page ? 'page' : `frame:${traceUrl((scope as Frame).url())}`, mode: options.mode, composeEvidence: opened.evidence !== null });
 
     // 5b. explicit mode check against the SETTLED thread contents (never inferred from a single, possibly-racy read;
     // see thread-settle.ts). FIRST_MESSAGE submission is not reachable until this has confirmed the thread is empty.
-    const settled = await this.settleThreadHistoryFor(page, scope, container, target, linkedInProfileSlug(target.profileUrl) ?? '', tracer, '5b:history');
+    const settled = await this.settleThreadHistoryFor(page, scope, container, target, linkedInProfileSlug(target.profileUrl) ?? '', tracer, '5b:history', opened.evidence);
     if (settled.blockedState) {
       tracer.record('5b:blocked-during-settle', page, { state: settled.blockedState.state });
       await this.clearComposer(page, composer);
@@ -300,14 +316,22 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       await this.clearComposer(page, composer);
       return this.blockedResult('RECIPIENT_MISMATCH', settled.recipientMismatch, state.state);
     }
-    if (!settled.settled) {
-      tracer.record('5b:unsettled', page, { pollsUsed: settled.pollsUsed });
+    tracer.record('5b:outcome', page, { outcome: settled.outcome, pollsUsed: settled.pollsUsed, messages: settled.messages.length });
+    if (settled.outcome === 'UNKNOWN') {
       await this.clearComposer(page, composer);
       return this.blockedResult('CONVERSATION_HISTORY_UNCLEAR', 'The conversation history did not settle to a stable result in time; it will not be treated as empty. Try again shortly.', state.state);
     }
-    const existing = settled.messages.map((m) => m.text).filter((t) => t.trim().length > 0);
-    if (options.mode === 'FIRST_MESSAGE' && existing.length > 0) {
-      return this.blockedResult('EXISTING_CONVERSATION', `The LinkedIn thread already contains ${existing.length} message(s); a first message is not appropriate.`, state.state);
+    if (options.mode === 'FIRST_MESSAGE') {
+      const existing = settled.messages.map((m) => m.text).filter((t) => t.trim().length > 0);
+      if (settled.outcome === 'EXISTING_CONVERSATION' || existing.length > 0) {
+        return this.blockedResult('EXISTING_CONVERSATION', `The LinkedIn thread already contains ${existing.length} message(s); a first message is not appropriate.`, state.state);
+      }
+      // Only a POSITIVELY verified empty thread authorizes a first message. An empty observation - however long and
+      // stable - is not proof (live 2026-09-23: a thread with history read empty twice, 1.6 s apart).
+      if (settled.outcome !== 'EMPTY_VERIFIED') {
+        await this.clearComposer(page, composer);
+        return this.blockedResult('CONVERSATION_EMPTY_UNVERIFIED', `The thread showed no messages, but an empty thread could not be positively verified; no first message was sent. ${settled.emptyEvidence ?? ''}`.trim(), state.state);
+      }
     }
     if (options.mode === 'FOLLOW_UP') {
       // The live settled thread is authoritative: it must still END with the outbound message this follow-up continues.
@@ -539,11 +563,11 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
    * Read the SETTLED thread with one connection (see thread-settle.ts - the
    * same algorithm and stability rules used at FIRST_MESSAGE send time).
    * Opens the composer the same way a send would (profile -> verified name
-   * -> Message), then polls the visible events until an empty result is
-   * confirmed stable or messages are seen, attributes each message to the
-   * contact (name matches) or to us, then closes the overlay. Nothing is
-   * typed. `settled=false` means the caller must NOT classify this
-   * NEVER_CONTACTED - the read did not stabilise within the bounded window.
+   * -> Message), then polls the visible events for the settle window (or
+   * until messages are seen), attributes each message to the contact (name
+   * matches) or to us, then closes the overlay. Nothing is typed. Only
+   * `emptiness === 'EMPTY_VERIFIED'` may be classified NEVER_CONTACTED; an
+   * EMPTY_OBSERVED or UNKNOWN read is UNCLEAR (review).
    */
   async getConversationHistory(target: LinkedInSendTarget): Promise<LinkedInConversationHistory> {
     // Diagnostic step trace (same bounded, secret-free collector the send path uses). Recording never changes the read.
@@ -564,16 +588,24 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     if (!opened.ok) {
       const r = opened.result;
       if (r.outcome === 'FAILED' && r.code === 'MESSAGE_CONTROL_UNAVAILABLE') {
-        // Not messageable from the profile: no thread we can read. Definitively empty - not an unsettled case.
-        return { ok: true, found: false, settled: true, pollsUsed: 0, threadUrl: null, participantName: null, messages: [], displayTimeZone: null, accountState: r.accountState };
+        // Not messageable from the profile: no thread could be read, so nothing is proven either way.
+        return { ok: true, found: false, settled: false, emptiness: 'UNKNOWN', pollsUsed: 0, threadUrl: null, participantName: null, messages: [], displayTimeZone: null, accountState: r.accountState };
       }
       const code: SendBlockReason | SendFailureCode = r.outcome === 'BLOCKED' || r.outcome === 'FAILED' ? r.code : 'INTERNAL_ERROR';
       return { ok: false, code, accountState: r.accountState, message: r.message };
     }
+    try {
+      return await this.readOpenedConversation(opened, target, tracer);
+    } finally {
+      opened.evidence?.detach();
+    }
+  }
+
+  private async readOpenedConversation(opened: OpenedConversation, target: LinkedInSendTarget, tracer: SendTracer): Promise<LinkedInConversationHistory> {
     const { page, scope, container } = opened;
     const slug = linkedInProfileSlug(target.profileUrl) ?? '';
-    const settled = await this.settleThreadHistoryFor(page, scope, container, target, slug, tracer, 'history');
-    tracer.record('history:settled', page, { settled: settled.settled, pollsUsed: settled.pollsUsed, messageCount: settled.messages.length, blockedState: settled.blockedState?.state ?? null, recipientMismatch: settled.recipientMismatch !== null });
+    const settled = await this.settleThreadHistoryFor(page, scope, container, target, slug, tracer, 'history', opened.evidence);
+    tracer.record('history:settled', page, { outcome: settled.outcome, settled: settled.settled, pollsUsed: settled.pollsUsed, messageCount: settled.messages.length, blockedState: settled.blockedState?.state ?? null, recipientMismatch: settled.recipientMismatch !== null });
     const displayTimeZone = await this.detectDisplayTimeZone(scope);
     await this.closeConversationOverlay(scope, container, page);
     tracer.record('history:closed', page);
@@ -583,6 +615,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       ok: true,
       found: settled.messages.length > 0,
       settled: settled.settled,
+      emptiness: settled.outcome,
       pollsUsed: settled.pollsUsed,
       threadUrl: settled.threadUrl,
       participantName: settled.shownName ?? opened.headerName,
@@ -600,7 +633,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
    * challenge or a recipient change is caught mid-settle, not just at the
    * start), and attributes messages the same way for both callers.
    */
-  private async settleThreadHistoryFor(page: Page, scope: Scope, container: Locator | null, target: LinkedInSendTarget, slug: string, tracer?: SendTracer, step = 'settle'): Promise<SettledThreadHistory> {
+  private async settleThreadHistoryFor(page: Page, scope: Scope, container: Locator | null, target: LinkedInSendTarget, slug: string, tracer?: SendTracer, step = 'settle', evidence: ComposeEvidenceRecorder | null = null): Promise<SettledThreadHistory> {
     let poll = 0;
     const readOnce = async (): Promise<ThreadReadOutcome> => {
       const pollIndex = poll++;
@@ -616,7 +649,19 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       const messages = attributeThreadMessages(raw, { expectedFullName: target.expectedFullName, expectedFirstName: target.expectedFirstName, slug, contactHrefs: header.participantHrefs }, new Date(), displayTimeZone);
       return { kind: 'messages', messages, shownName: header.shownName, isNew: header.isNew, threadUrl };
     };
-    return settleThreadHistory(readOnce, (ms) => this.pause(ms));
+    // The page alone never proves emptiness. Only recipient-bound compose evidence (LinkedIn's own responses for this
+    // compose, compose-evidence.ts) can turn a whole window of empty reads into EMPTY_VERIFIED - or overrule it as an
+    // existing conversation. Without evidence (legacy click path) an empty thread is at most EMPTY_OBSERVED.
+    const verifyEmpty = evidence
+      ? async (): Promise<EmptyVerification> => {
+          const result = await evidence.evaluate();
+          tracer?.record(`${step}:compose-evidence`, page, { verdict: result.verdict, responses: evidence.snapshot().length, reason: result.reason.slice(0, 160) });
+          if (result.verdict === 'NEW') return { verified: true, evidence: result.reason };
+          if (result.verdict === 'EXISTING') return { verified: false, existing: true, reason: result.reason };
+          return { verified: false, reason: result.reason };
+        }
+      : undefined;
+    return settleThreadHistory(readOnce, (ms) => this.pause(ms), undefined, verifyEmpty);
   }
 
   // ---------------------------------------------------------------------------
@@ -652,7 +697,24 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
    * inside a messaging-overlay iframe -> conversation header/recipient must
    * identify the same member (profile-slug link, recipient pill or heading).
    */
+  /**
+   * Opens and verifies the conversation (see openVerifiedConversationSteps). Owns the compose-evidence recorder
+   * until it is handed to the caller: on any failure - or an exception - it is detached here, so no listener
+   * outlives a failed open.
+   */
   private async openVerifiedConversation(target: LinkedInSendTarget, tracer?: SendTracer): Promise<OpenedConversation | { ok: false; result: LinkedInSendResult }> {
+    const holder: { recorder: ComposeEvidenceRecorder | null } = { recorder: null };
+    try {
+      const opened = await this.openVerifiedConversationSteps(target, tracer, holder);
+      if (!opened.ok) holder.recorder?.detach();
+      return opened;
+    } catch (err) {
+      holder.recorder?.detach();
+      throw err;
+    }
+  }
+
+  private async openVerifiedConversationSteps(target: LinkedInSendTarget, tracer: SendTracer | undefined, holder: { recorder: ComposeEvidenceRecorder | null }): Promise<OpenedConversation | { ok: false; result: LinkedInSendResult }> {
     const fail = (result: LinkedInSendResult): { ok: false; result: LinkedInSendResult } => ({ ok: false, result });
     const slug = linkedInProfileSlug(target.profileUrl);
     if (!slug) return fail(this.blockedResult('INVALID_PROFILE_URL', 'The profile URL is not a valid LinkedIn profile URL.', 'UNKNOWN'));
@@ -709,6 +771,10 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     let navigatedToCompose = false;
     if (composeUrl) {
       tracer?.record('4:message-control', page, { controlHref: traceUrl(controlHref), method: 'navigate' });
+      // Start observing BEFORE the compose route loads: LinkedIn answers the compose option for this recipient before
+      // the composer renders. Passive only - responses the session already receives, bound to this recipient.
+      const recipientId = composeRecipientId(composeUrl);
+      if (recipientId) holder.recorder = this.createComposeEvidence(page, recipientId);
       try {
         await this.navigate(page, composeUrl);
       } catch (err) {
@@ -756,7 +822,12 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
       await this.closeConversationOverlay(scope, container, page);
       return fail(this.blockedResult('RECIPIENT_MISMATCH', headerCheck.message, state.state));
     }
-    return { ok: true, page, scope, composer, container, state, headerName: headerCheck.shownName, isNewConversation: headerCheck.isNew, participantHrefs: headerCheck.participantHrefs };
+    return { ok: true, page, scope, composer, container, state, headerName: headerCheck.shownName, isNewConversation: headerCheck.isNew, participantHrefs: headerCheck.participantHrefs, evidence: holder.recorder };
+  }
+
+  /** Passive compose-evidence listener on the page (seam for tests). */
+  protected createComposeEvidence(page: Page, recipientId: string): ComposeEvidenceRecorder {
+    return new ComposeEvidenceRecorder(page as unknown as ResponseSource, recipientId);
   }
 
   private blockCodeForState(state: LinkedInAccountState): SendBlockReason {
@@ -1233,54 +1304,18 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
   }
 
   private async launch(): Promise<BrowserContext> {
-    try {
-      ensureWritableDirectory(this.options.profileDir);
-    } catch (err) {
-      throw new BrowserError(`Cannot create or write the LinkedIn browser profile folder: ${this.options.profileDir}`, err);
-    }
-
     const config = this.options.getLaunchConfig();
     this.navigationTimeoutMs = config.navigationTimeoutMs;
-    const channels: ('chrome' | 'msedge')[] = config.channel === 'auto' ? ['chrome', 'msedge'] : [config.channel];
-    let lastError: unknown = null;
-    for (const channel of channels) {
-      try {
-        const ctx = await chromium.launchPersistentContext(this.options.profileDir, {
-          channel,
-          headless: false,
-          viewport: null,
-          timeout: 45_000,
-          // Playwright passes --no-sandbox unless told otherwise. This is a normal Windows desktop
-          // with a system Chrome/Edge: keep the sandbox on (no "unsupported command-line flag" bar).
-          chromiumSandbox: true,
-          args: ['--no-first-run', '--no-default-browser-check', '--window-size=1200,900']
-        });
-        ctx.setDefaultNavigationTimeout(this.navigationTimeoutMs);
-        ctx.setDefaultTimeout(this.navigationTimeoutMs);
-        ctx.on('close', () => {
-          if (this.context === ctx) {
-            this.context = null;
-            this.options.onBrowserClosed?.('The LinkedIn browser window was closed.');
-          }
-        });
-        this.context = ctx;
-        this.resolvedChannel = channel;
-        return ctx;
-      } catch (err) {
-        lastError = err;
+    const { context: ctx, channel } = await launchDedicatedBrowser({ profileDir: this.options.profileDir, label: 'LinkedIn', channel: config.channel, navigationTimeoutMs: this.navigationTimeoutMs });
+    ctx.on('close', () => {
+      if (this.context === ctx) {
+        this.context = null;
+        this.options.onBrowserClosed?.('The LinkedIn browser window was closed.');
       }
-    }
-    const detail = describeError(lastError);
-    if (/executable doesn't exist|Failed to launch|chrome-win|not found/i.test(detail)) {
-      throw new BrowserError(
-        'No supported browser was found. Install Google Chrome or Microsoft Edge, or choose a different channel in Settings.',
-        lastError
-      );
-    }
-    if (/already running|profile.*in use|SingletonLock|ProcessSingleton/i.test(detail)) {
-      throw new BrowserError('The LinkedIn browser profile is already in use by another window. Close it and try again.', lastError);
-    }
-    throw new BrowserError('The LinkedIn browser could not be started.', lastError);
+    });
+    this.context = ctx;
+    this.resolvedChannel = channel;
+    return ctx;
   }
 
   private async ensurePage(): Promise<Page> {

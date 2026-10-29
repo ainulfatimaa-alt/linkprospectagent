@@ -54,7 +54,7 @@ describe('COMPOSER_UNSTABLE is transient, never a deterministic verification fai
   it('20. it is not one of the verification codes that park a prospect for review', () => {
     expect(VERIFICATION_BLOCK_CODES.has('COMPOSER_UNSTABLE')).toBe(false);
     // The deterministic set is unchanged: what LinkedIn showed contradicting the record still parks.
-    expect([...VERIFICATION_BLOCK_CODES].sort()).toEqual(['COMPOSER_NOT_EMPTY', 'CONVERSATION_MISMATCH', 'EXISTING_CONVERSATION', 'INVALID_PROFILE_URL', 'NO_EXISTING_CONVERSATION', 'RECIPIENT_MISMATCH']);
+    expect([...VERIFICATION_BLOCK_CODES].sort()).toEqual(['COMPOSER_NOT_EMPTY', 'CONVERSATION_EMPTY_UNVERIFIED', 'CONVERSATION_MISMATCH', 'EXISTING_CONVERSATION', 'INVALID_PROFILE_URL', 'NO_EXISTING_CONVERSATION', 'RECIPIENT_MISMATCH']);
   });
 
   it('20b. it has an operator-facing explanation like every other block reason', () => {

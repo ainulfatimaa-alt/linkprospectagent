@@ -13,7 +13,7 @@ import type { SendLock } from '../outreach/send-lock';
 import type { ConnectionRecord, ConnectionSyncStatus, ConversationSummary } from '../../shared/types/connections';
 import type { LinkedInAccountState } from '../../shared/types/linkedin';
 import type { ProspectRecord } from '../../shared/types/prospect';
-import { HISTORY_UNSETTLED_REASON, OUTREACH_ACTIONS, REPLY_RECONCILE_AFTER_HOURS, REPLY_RECONCILE_BATCH } from '../../shared/constants/app';
+import { HISTORY_EMPTY_UNVERIFIED_REASON, HISTORY_EXISTING_UNREAD_REASON, HISTORY_UNSETTLED_REASON, OUTREACH_ACTIONS, REPLY_RECONCILE_AFTER_HOURS, REPLY_RECONCILE_BATCH } from '../../shared/constants/app';
 import { toBusinessDate } from '../../shared/utils/time';
 import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
 import { AppError, NotFoundError, ValidationError, describeError } from '../errors';
@@ -538,15 +538,19 @@ export class ConnectionSyncService {
         this.pause(`Could not read the conversation with ${connection.fullName || connection.linkedinProfileUrl} (${history.code}): ${history.message}`, true);
         break;
       }
-      if (!history.settled) {
-        // An empty read that never stabilised (see thread-settle.ts): NEVER_CONTACTED cannot be trusted from this.
-        this.persistClassification(connection, [], true, HISTORY_UNSETTLED_REASON, history.threadUrl, { pollsUsed: history.pollsUsed });
+      const existingUnread = history.emptiness === 'EXISTING_CONVERSATION' && history.messages.length === 0;
+      if (existingUnread || (history.emptiness !== 'EXISTING_CONVERSATION' && history.emptiness !== 'EMPTY_VERIFIED')) {
+        // Only a POSITIVELY verified empty thread may become NEVER_CONTACTED (see thread-settle.ts). An empty observation
+        // (EMPTY_OBSERVED), an unsettled read (UNKNOWN), or a conversation LinkedIn reported as existing although none of
+        // its messages rendered, is UNCLEAR and parked for review.
+        const reason = existingUnread ? HISTORY_EXISTING_UNREAD_REASON : history.emptiness === 'EMPTY_OBSERVED' ? HISTORY_EMPTY_UNVERIFIED_REASON : HISTORY_UNSETTLED_REASON;
+        this.persistClassification(connection, [], true, reason, history.threadUrl, { pollsUsed: history.pollsUsed });
         inspected++;
         await this.wait(1_500 + Math.floor(Math.random() * 1_500));
         if (this.abortBatch || (!opts.explicit && this.deps.syncState.get().status !== 'running')) break;
         continue;
       }
-      this.persistClassification(connection, history.messages, false, null, history.threadUrl, { pollsUsed: history.pollsUsed });
+      this.persistClassification(connection, history.messages, false, null, history.threadUrl, { pollsUsed: history.pollsUsed, emptyVerified: history.emptiness === 'EMPTY_VERIFIED' });
       inspected++;
       // Gentle pacing between threads, in addition to the per-batch delay.
       await this.wait(1_500 + Math.floor(Math.random() * 1_500));
@@ -556,7 +560,7 @@ export class ConnectionSyncService {
   }
 
   /** Persist history + classification + routing for one connection. Exposed for tests via `classifyAndPersist`. */
-  private persistClassification(connection: ConnectionRecord, messages: LinkedInThreadMessage[], unavailable: boolean, unavailableReason: string | null, threadUrl: string | null = null, audit: { pollsUsed?: number; refresh?: boolean } = {}): Classification {
+  private persistClassification(connection: ConnectionRecord, messages: LinkedInThreadMessage[], unavailable: boolean, unavailableReason: string | null, threadUrl: string | null = null, audit: { pollsUsed?: number; refresh?: boolean; emptyVerified?: boolean } = {}): Classification {
     const s = this.deps.settings.getAll();
     const now = this.now();
     const prospect = this.ensureProspect(connection);
@@ -654,7 +658,8 @@ export class ConnectionSyncService {
       lastInboundAt: classification.lastInboundAt,
       lastOutboundAt: connectionLastOutboundAt,
       nextAction: classification.nextAction,
-      historySyncedAt: now.toISOString()
+      historySyncedAt: now.toISOString(),
+      emptyEvidenceVerified: audit.emptyVerified === true
     });
     if (classification.state === 'OPTED_OUT' && !connection.doNotContact) this.deps.connections.setDoNotContact(connection.id, true, classification.reason);
 

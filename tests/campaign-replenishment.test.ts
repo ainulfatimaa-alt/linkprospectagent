@@ -84,9 +84,11 @@ describe('automatic campaign replenishment (RUNNING campaign keeps itself suppli
     expect(h.provider.sendCalls[1].target.expectedFullName).toMatch(/^Jane N/);
     const sentProspect = h.ctx.prospects.list({ limit: 100, offset: 0 }).items.find((p) => p.fullName === h.provider.sendCalls[1].target.expectedFullName)!;
     expect(sentProspect.conversationStage).toBe(1);
-    // Each replenished prospect went through the settled reader (2 stable empty reads) and the same guarded send path.
+    // Each replenished prospect went through the settled reader (an empty thread is watched for the whole settle
+    // window and must be positively verified - never two quick reads) and the same guarded send path.
     const classified = h.ctx.activity.list({ limit: 500, offset: 0, category: 'linkedin' }).items.filter((a) => a.action === 'CONVERSATION_CLASSIFIED' && /Jane N/.test(a.summary));
-    expect(classified.every((a) => (a.metadata as { pollsUsed: number }).pollsUsed === 2)).toBe(true);
+    expect(classified.length).toBeGreaterThan(0);
+    expect(classified.every((a) => (a.metadata as { pollsUsed: number }).pollsUsed > 2)).toBe(true);
   });
 
   it('2. a PAUSED campaign never replenishes (and a resumed one continues from the persisted cursor)', async () => {

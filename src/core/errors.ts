@@ -55,6 +55,14 @@ export class NotFoundError extends AppError {
   }
 }
 
+/** The request is valid but the record is no longer in a state that allows it (already decided, expired, superseded). */
+export class ConflictError extends AppError {
+  constructor(message: string) {
+    super('CONFLICT', message);
+    this.name = 'ConflictError';
+  }
+}
+
 /** Convert anything thrown into a redacted string for logs. */
 export function describeError(err: unknown): string {
   if (err instanceof Error) return redactSecrets(`${err.name}: ${err.message}`);

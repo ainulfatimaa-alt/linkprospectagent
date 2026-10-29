@@ -23,6 +23,30 @@ export interface BrowserProfilePathOptions {
  * - Development: <project>/data/browser/linkedin-profile (git-ignored)
  */
 export function resolveLinkedInProfileDir(options: BrowserProfilePathOptions): string {
+  return resolveDedicatedProfileDir(LINKEDIN_PROFILE_DIR_NAME, options);
+}
+
+export const FACEBOOK_PROFILE_DIR_NAME = 'facebook-profile';
+
+/** Dedicated Facebook research profile: <userData>/browser/facebook-profile (override: LINKPROSPECT_FACEBOOK_PROFILE_DIR). */
+export function resolveFacebookProfileDir(options: BrowserProfilePathOptions): string {
+  return resolveDedicatedProfileDir(FACEBOOK_PROFILE_DIR_NAME, options);
+}
+
+export const INSTAGRAM_PROFILE_DIR_NAME = 'instagram-profile';
+export const REDDIT_PROFILE_DIR_NAME = 'reddit-profile';
+
+/** Dedicated Instagram research profile: <userData>/browser/instagram-profile (override: LINKPROSPECT_INSTAGRAM_PROFILE_DIR). */
+export function resolveInstagramProfileDir(options: BrowserProfilePathOptions): string {
+  return resolveDedicatedProfileDir(INSTAGRAM_PROFILE_DIR_NAME, options);
+}
+
+/** Dedicated Reddit research profile: <userData>/browser/reddit-profile (override: LINKPROSPECT_REDDIT_PROFILE_DIR). */
+export function resolveRedditProfileDir(options: BrowserProfilePathOptions): string {
+  return resolveDedicatedProfileDir(REDDIT_PROFILE_DIR_NAME, options);
+}
+
+function resolveDedicatedProfileDir(name: string, options: BrowserProfilePathOptions): string {
   if (options.override && options.override.trim().length > 0) {
     return resolve(options.override);
   }
@@ -30,9 +54,9 @@ export function resolveLinkedInProfileDir(options: BrowserProfilePathOptions): s
     if (!options.userDataDir) {
       throw new Error('Packaged app requires a userData directory for the browser profile.');
     }
-    return resolve(options.userDataDir, 'browser', LINKEDIN_PROFILE_DIR_NAME);
+    return resolve(options.userDataDir, 'browser', name);
   }
-  return resolve(options.projectRoot, 'data', 'browser', LINKEDIN_PROFILE_DIR_NAME);
+  return resolve(options.projectRoot, 'data', 'browser', name);
 }
 
 /**

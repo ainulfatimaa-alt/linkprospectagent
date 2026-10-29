@@ -2,7 +2,7 @@
   "name": "linkprospect-agent",
   "productName": "LinkProspect Agent",
   "version": "0.1.0",
-  "description": "LinkProspect Agent - Windows desktop assistant for LinkedIn outreach and UAE lead intelligence (Phase 1 foundation)",
+  "description": "LinkProspect Agent - Windows desktop assistant for LinkedIn outreach to existing connections, approval-controlled replies, and UAE lead discovery with Excel reporting",
   "main": "./out/main/index.js",
   "private": true,
   "author": "LinkProspect",
@@ -24,6 +24,7 @@
   "dependencies": {
     "better-sqlite3": "^12.11.1",
     "dotenv": "^16.4.7",
+    "exceljs": "4.4.0",
     "playwright-core": "^1.63.0",
     "zod": "^3.24.1"
   },
@@ -51,21 +52,37 @@
   "build": {
     "appId": "com.linkprospect.agent",
     "productName": "LinkProspect Agent",
+    "copyright": "Copyright (c) 2026 LinkProspect",
     "directories": {
-      "output": "release"
+      "output": "release",
+      "buildResources": "build"
     },
     "files": [
       "out/**/*",
       "package.json"
     ],
+    "npmRebuild": false,
+    "electronDist": "node_modules/electron/dist",
     "win": {
       "target": [
-        "nsis"
-      ]
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "LinkProspect Agent",
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "LinkProspect-Agent-Setup-${version}.${ext}"
     }
   }
 }

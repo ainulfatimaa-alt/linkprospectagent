@@ -107,6 +107,16 @@ export interface NewDraft {
 
 const TOUCH = `updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
 const FIRST_OUTBOUND = `direction = 'outbound' AND message_type = 'first_message'`;
+
+/**
+ * SQL condition (on a linkedin_messages alias) for a row that proves earlier conversation history with the
+ * prospect: any inbound message, any imported history row (with or without a timestamp), or any confirmed sent
+ * outbound message. Drafts, rejected, superseded and cleanly failed rows are not history; rows still in the send
+ * path ('sending' / 'uncertain') keep their own, more specific guards (SEND_IN_PROGRESS, UNCERTAIN_PENDING_REVIEW).
+ */
+export function recordedHistoryCondition(alias: string): string {
+  return `(${alias}.direction = 'inbound' OR ${alias}.imported = 1 OR (${alias}.direction = 'outbound' AND ${alias}.send_status = 'sent'))`;
+}
 const FOLLOWUP_OUTBOUND = `direction = 'outbound' AND message_type = 'followup'`;
 
 export interface NewFollowUpDraft {
@@ -132,6 +142,8 @@ export interface NewReplyDraft {
   reasoningSummary: string;
   generation: DraftGenerationMeta;
   sendFingerprint: string;
+  /** False for text written by the operator (approval EDIT). Defaults to true. */
+  generatedByAi?: boolean;
 }
 
 export interface ImportedHistoryMessage {
@@ -280,7 +292,7 @@ export class MessageRepository {
             generation_json, version, send_fingerprint, send_status, generated_by_ai)
          VALUES
            (@prospect_id, @conversation_id, 'outbound', 'reply', @stage, @body, @reasoning_summary,
-            @generation_json, 1, @send_fingerprint, 'draft', 1)`
+            @generation_json, 1, @send_fingerprint, 'draft', @generated_by_ai)`
       )
       .run({
         prospect_id: draft.prospectId,
@@ -289,7 +301,8 @@ export class MessageRepository {
         body: draft.messageText,
         reasoning_summary: draft.reasoningSummary,
         generation_json: JSON.stringify(draft.generation),
-        send_fingerprint: draft.sendFingerprint
+        send_fingerprint: draft.sendFingerprint,
+        generated_by_ai: draft.generatedByAi === false ? 0 : 1
       });
     const created = this.get(Number(result.lastInsertRowid));
     if (!created) throw new Error('Message row missing after insert');
@@ -415,6 +428,11 @@ export class MessageRepository {
    * signal; connection/conversation `last_inbound_at` columns are NOT (they
    * stay null for untimed imports).
    */
+  /** Messages proving earlier history with the prospect (see recordedHistoryCondition). A FIRST_MESSAGE requires zero. */
+  countRecordedHistory(prospectId: number): number {
+    return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_messages h WHERE h.prospect_id = ? AND ${recordedHistoryCondition('h')}`).get(prospectId) as { c: number }).c;
+  }
+
   countInbound(prospectId: number): number {
     return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_messages WHERE prospect_id = ? AND direction = 'inbound'`).get(prospectId) as { c: number }).c;
   }

@@ -5,7 +5,13 @@ node_modules/
 out/
 dist/
 release/
+release-*/
 *.tsbuildinfo
+# electron-vite's temporary bundled config
+electron.vite.config.*.mjs
+
+# Database backups (contain personal data)
+backups/
 
 # Environment / secrets
 .env

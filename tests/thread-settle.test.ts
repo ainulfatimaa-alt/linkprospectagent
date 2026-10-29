@@ -1,9 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { settleThreadHistory, type ThreadReadOutcome, type ThreadSettleOptions } from '../src/core/linkedin/thread-settle';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NO_EMPTY_VERIFIER_REASON, settleThreadHistory, type EmptyVerification, type ThreadReadOutcome, type ThreadSettleOptions } from '../src/core/linkedin/thread-settle';
 import type { LinkedInAccountStateResult } from '../src/shared/types/linkedin';
 
 const OPTS: ThreadSettleOptions = { maxWaitMs: 10_000, pollIntervalMs: 100, minStableEmptyReads: 2 };
-const noWait = async (): Promise<void> => undefined;
 const empty = (isNew = true, shownName: string | null = 'Jane Doe', threadUrl: string | null = null): ThreadReadOutcome => ({ kind: 'empty', isNew, shownName, threadUrl });
 const withMessages = (n = 1): ThreadReadOutcome => ({
   kind: 'messages',
@@ -13,92 +12,143 @@ const withMessages = (n = 1): ThreadReadOutcome => ({
   messages: Array.from({ length: n }, (_, i) => ({ direction: 'inbound' as const, text: `msg ${i}`, sentAt: null }))
 });
 
-/** Live defect this exists to fix (2026-09-15): a first empty read raced LinkedIn's async thread attachment. */
+// Simulated wall clock: the settle deadline is Date.now()-based; waiting advances the clock without sleeping.
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-09-23T12:15:00.000Z'));
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+const simWait = async (ms: number): Promise<void> => {
+  vi.setSystemTime(Date.now() + ms);
+};
+/** Scripted reads; the last one repeats once the script runs out. */
+const scripted = (reads: ThreadReadOutcome[]): (() => Promise<ThreadReadOutcome>) => {
+  let i = 0;
+  return async () => reads[Math.min(i++, reads.length - 1)];
+};
+
 describe('settleThreadHistory (the one shared settled-history algorithm)', () => {
-  it('1. first read empty -> messages appear on the next read -> settled=true, NOT empty (never NEVER_CONTACTED)', async () => {
-    const reads = [empty(), withMessages(2)];
-    const result = await settleThreadHistory(async () => reads.shift()!, noWait, OPTS);
+  it('1. first read empty -> messages appear on the next read -> EXISTING_CONVERSATION (never NEVER_CONTACTED)', async () => {
+    const result = await settleThreadHistory(scripted([empty(), withMessages(2)]), simWait, OPTS);
+    expect(result.outcome).toBe('EXISTING_CONVERSATION');
     expect(result.settled).toBe(true);
     expect(result.messages).toHaveLength(2);
     expect(result.pollsUsed).toBe(2);
   });
 
-  it('2. first read empty -> second stable empty read for the same verified recipient/thread -> settled empty (NEVER_CONTACTED permitted)', async () => {
-    const reads = [empty(true, 'Jane Doe'), empty(true, 'Jane Doe')];
-    const result = await settleThreadHistory(async () => reads.shift()!, noWait, OPTS);
-    expect(result.settled).toBe(true);
+  it('2. two stable empty reads are NOT proof of an empty thread: the whole window is observed and the result is only EMPTY_OBSERVED', async () => {
+    const started = Date.now();
+    const result = await settleThreadHistory(scripted([empty(true, 'Jane Doe')]), simWait, OPTS);
+    expect(result.outcome).toBe('EMPTY_OBSERVED');
+    expect(result.settled).toBe(false); // never a trustworthy empty
     expect(result.messages).toEqual([]);
+    expect(result.emptyEvidence).toBe(NO_EMPTY_VERIFIER_REASON);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(OPTS.maxWaitMs); // did not stop after two reads
+    expect(result.pollsUsed).toBeGreaterThan(2);
   });
 
   it('3. a "New message" compose (isNew=true) that resolves into an existing thread (isNew=false, messages) is inspected, not trusted empty', async () => {
-    const reads: ThreadReadOutcome[] = [empty(true, null), empty(false, 'Jane Doe'), withMessages(20)];
-    // First read: empty compose. Second: identity changed (isNew flips) - resets stability, does not count toward "stable empty". Third: the resolved thread has messages.
-    const result = await settleThreadHistory(async () => reads.shift()!, noWait, OPTS);
-    expect(result.settled).toBe(true);
+    const result = await settleThreadHistory(scripted([empty(true, null), empty(false, 'Jane Doe'), withMessages(20)]), simWait, OPTS);
+    expect(result.outcome).toBe('EXISTING_CONVERSATION');
     expect(result.messages).toHaveLength(20);
   });
 
-  it('4. thread identity changes between empty reads -> stability resets; a same-identity empty read afterwards still needs its own confirmation', async () => {
-    // isNew flips true -> false -> false: the first "false" read starts a fresh stability count (1), the second false read confirms it (2).
-    const reads = [empty(true, 'Jane Doe'), empty(false, 'Jane Doe'), empty(false, 'Jane Doe')];
-    const result = await settleThreadHistory(async () => reads.shift()!, noWait, OPTS);
-    expect(result.settled).toBe(true);
-    expect(result.pollsUsed).toBe(3); // the identity change consumed a read without confirming anything
+  it('4. the "New message" heading is never evidence of emptiness: an all-isNew empty window is still only EMPTY_OBSERVED', async () => {
+    const result = await settleThreadHistory(scripted([empty(true, 'Jane Doe')]), simWait, OPTS);
+    expect(result.outcome).toBe('EMPTY_OBSERVED');
   });
 
-  it('5. thread history stays unstable (identity keeps changing) through the bounded timeout -> settled=false (UNCLEAR), never treated as empty', async () => {
-    const realWait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  it('5. thread identity keeps changing through the bounded window -> UNKNOWN, never treated as empty', async () => {
     let toggle = true;
     const readOnce = async (): Promise<ThreadReadOutcome> => {
       toggle = !toggle;
       return empty(toggle, toggle ? 'A' : 'B');
     };
-    // maxWaitMs=300, pollIntervalMs=50: identity flips every read, so stability never reaches 2 before the deadline.
-    const result = await settleThreadHistory(readOnce, realWait, { maxWaitMs: 300, pollIntervalMs: 50, minStableEmptyReads: 2 });
+    const result = await settleThreadHistory(readOnce, simWait, OPTS);
+    expect(result.outcome).toBe('UNKNOWN');
     expect(result.settled).toBe(false);
     expect(result.blockedState).toBeNull();
     expect(result.recipientMismatch).toBeNull();
   });
 
+  it('5b. a thread anchor appearing mid-window (threadUrl changes) resets stability like any other identity change', async () => {
+    const reads = [empty(true, 'Jane Doe', null), ...Array.from({ length: 200 }, () => empty(true, 'Jane Doe', 'https://www.linkedin.com/messaging/thread/2-x/'))];
+    const result = await settleThreadHistory(scripted(reads), simWait, OPTS);
+    expect(result.outcome).toBe('EMPTY_OBSERVED');
+    expect(result.threadUrl).toBe('https://www.linkedin.com/messaging/thread/2-x/');
+  });
+
   it('6. an inbound-only existing conversation is decisive on the first read (no polling needed)', async () => {
-    const reads = [withMessages(1)];
-    const result = await settleThreadHistory(async () => reads.shift()!, noWait, OPTS);
-    expect(result.settled).toBe(true);
+    const result = await settleThreadHistory(scripted([withMessages(1)]), simWait, OPTS);
+    expect(result.outcome).toBe('EXISTING_CONVERSATION');
     expect(result.pollsUsed).toBe(1);
     expect(result.messages).toHaveLength(1);
   });
 
   it('7. an outbound-only existing conversation (no reply) is equally decisive on the first read', async () => {
     const outboundOnly: ThreadReadOutcome = { kind: 'messages', shownName: 'Jane Doe', isNew: false, threadUrl: null, messages: [{ direction: 'outbound', text: 'hi', sentAt: null }] };
-    const reads = [outboundOnly];
-    const result = await settleThreadHistory(async () => reads.shift()!, noWait, OPTS);
-    expect(result.settled).toBe(true);
+    const result = await settleThreadHistory(scripted([outboundOnly]), simWait, OPTS);
+    expect(result.outcome).toBe('EXISTING_CONVERSATION');
     expect(result.messages).toHaveLength(1);
   });
 
-  it('8. a recipient mismatch discovered mid-settle stops immediately (not treated as empty, not retried as unstable)', async () => {
-    const reads: ThreadReadOutcome[] = [empty(), { kind: 'recipient_mismatch', message: 'The open conversation is with someone else.' }];
-    const result = await settleThreadHistory(async () => reads.shift()!, noWait, OPTS);
+  it('8. a recipient mismatch discovered mid-settle stops immediately as UNKNOWN (not empty, not retried)', async () => {
+    const result = await settleThreadHistory(scripted([empty(), { kind: 'recipient_mismatch', message: 'The open conversation is with someone else.' }]), simWait, OPTS);
+    expect(result.outcome).toBe('UNKNOWN');
     expect(result.settled).toBe(false);
     expect(result.recipientMismatch).toMatch(/someone else/);
     expect(result.messages).toEqual([]);
   });
 
-  it('9. a challenge/checkpoint observed mid-settle stops immediately with the account state surfaced (existing safety-stop handling applies)', async () => {
+  it('9. a challenge/checkpoint observed mid-settle stops immediately with the account state surfaced', async () => {
     const state: LinkedInAccountStateResult = { state: 'CHECKPOINT', isAuthenticated: false, currentUrl: null, reason: 'checkpoint', detectedAt: new Date().toISOString() };
-    const reads: ThreadReadOutcome[] = [empty(), { kind: 'blocked', state }];
-    const result = await settleThreadHistory(async () => reads.shift()!, noWait, OPTS);
-    expect(result.settled).toBe(false);
+    const result = await settleThreadHistory(scripted([empty(), { kind: 'blocked', state }]), simWait, OPTS);
+    expect(result.outcome).toBe('UNKNOWN');
     expect(result.blockedState?.state).toBe('CHECKPOINT');
   });
 
   it('the deadline is respected even when reads never stabilise at all (no infinite loop)', async () => {
-    const realWait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
     let n = 0;
-    const readOnce = async (): Promise<ThreadReadOutcome> => empty(true, `contact-${n++}`);
-    const startedAt = Date.now();
-    const result = await settleThreadHistory(readOnce, realWait, { maxWaitMs: 300, pollIntervalMs: 50, minStableEmptyReads: 2 });
-    expect(result.settled).toBe(false);
-    expect(Date.now() - startedAt).toBeLessThan(2_000); // bounded, never hangs
+    const started = Date.now();
+    const result = await settleThreadHistory(async () => empty(true, `contact-${n++}`), simWait, OPTS);
+    expect(result.outcome).toBe('UNKNOWN');
+    expect(Date.now() - started).toBeLessThan(OPTS.maxWaitMs + 2 * OPTS.pollIntervalMs);
+  });
+});
+
+describe('positive empty verification (the only route to EMPTY_VERIFIED)', () => {
+  const positive = async (): Promise<EmptyVerification> => ({ verified: true, evidence: 'test: positive no-conversation signal' });
+
+  it('a stable empty window + positive evidence + a confirming empty read -> EMPTY_VERIFIED (settled)', async () => {
+    const result = await settleThreadHistory(scripted([empty()]), simWait, OPTS, positive);
+    expect(result.outcome).toBe('EMPTY_VERIFIED');
+    expect(result.settled).toBe(true);
+    expect(result.emptyEvidence).toMatch(/positive no-conversation signal/);
+  });
+
+  it('a verifier that declines leaves the thread EMPTY_OBSERVED with its reason', async () => {
+    const result = await settleThreadHistory(scripted([empty()]), simWait, OPTS, async () => ({ verified: false, reason: 'no list container' }));
+    expect(result.outcome).toBe('EMPTY_OBSERVED');
+    expect(result.emptyEvidence).toBe('no list container');
+  });
+
+  it('messages appearing on the confirming read after positive evidence win: EXISTING_CONVERSATION', async () => {
+    let verified = false;
+    const readOnce = async (): Promise<ThreadReadOutcome> => (verified ? withMessages(1) : empty());
+    const result = await settleThreadHistory(readOnce, simWait, OPTS, async () => {
+      verified = true;
+      return { verified: true, evidence: 'x' };
+    });
+    expect(result.outcome).toBe('EXISTING_CONVERSATION');
+  });
+
+  it('the verifier is never consulted for an unstable window (UNKNOWN stays UNKNOWN)', async () => {
+    const verify = vi.fn(positive);
+    let n = 0;
+    const result = await settleThreadHistory(async () => empty(true, `contact-${n++}`), simWait, OPTS, verify);
+    expect(result.outcome).toBe('UNKNOWN');
+    expect(verify).not.toHaveBeenCalled();
   });
 });

@@ -2,7 +2,8 @@ import type { LinkedInProvider } from '../providers';
 import type { ActivityService } from '../activity/activity.service';
 import type { SettingsService } from '../settings/settings.service';
 import type { LinkedInAccountState, LinkedInAccountStateResult, LinkedInSessionStatus } from '../../shared/types/linkedin';
-import { AppError, describeError } from '../errors';
+import { AppError, BrowserError, describeError } from '../errors';
+import { OperationTimeoutError, withTimeout } from '../../shared/utils/with-timeout';
 import { decidePause, isChallengeState, type DetectionContext } from './pause-policy';
 
 export interface LinkedInSessionServiceOptions {
@@ -13,7 +14,17 @@ export interface LinkedInSessionServiceOptions {
   setTimeoutFn?: typeof setTimeout;
   clearTimeoutFn?: typeof clearTimeout;
   now?: () => Date;
+  /**
+   * Upper bounds for one browser operation. A hung page (renderer frozen,
+   * machine out of memory) must never hold the session lock forever: the
+   * operation is abandoned, the state becomes UNKNOWN (automation stops) and
+   * the caller gets a clear error. Defaults: check 90 s, pre-send verify 60 s.
+   */
+  operationTimeoutMs?: { check?: number; verify?: number };
 }
+
+const DEFAULT_CHECK_TIMEOUT_MS = 90_000;
+const DEFAULT_VERIFY_TIMEOUT_MS = 60_000;
 
 const ACTIVITY_ACTION: Record<LinkedInAccountState, string> = {
   DISCONNECTED: 'LINKEDIN_BROWSER_CLOSED',
@@ -46,6 +57,9 @@ export class LinkedInSessionService {
   private watchTimer: ReturnType<typeof setTimeout> | null = null;
   private watchDeadline = 0;
   private busy: Promise<unknown> | null = null;
+  /** Incremented when an operation is abandoned after a timeout, so its late result is ignored. */
+  private opToken = 0;
+  private unresponsiveSince: string | null = null;
   private readonly setTimeoutFn: typeof setTimeout;
   private readonly clearTimeoutFn: typeof clearTimeout;
   private readonly now: () => Date;
@@ -82,7 +96,9 @@ export class LinkedInSessionService {
       sessionPaused: this.sessionPaused,
       sessionPausedReason: this.sessionPausedReason,
       automationPausedSetting: this.settings.get('pauseAutomation'),
-      lastError: this.lastError
+      lastError: this.lastError,
+      unresponsiveSince: this.unresponsiveSince,
+      operationInProgress: this.busy !== null
     };
   }
 
@@ -97,7 +113,7 @@ export class LinkedInSessionService {
 
   /** Open the dedicated browser on LinkedIn and watch until the user is signed in. */
   async openLogin(): Promise<LinkedInSessionStatus> {
-    return this.exclusive(async () => {
+    return this.exclusive('Opening the LinkedIn login browser', this.options.operationTimeoutMs?.check ?? DEFAULT_CHECK_TIMEOUT_MS, async () => {
       this.stopWatching();
       this.lastError = null;
       const wasOpen = this.provider.isBrowserOpen();
@@ -122,21 +138,26 @@ export class LinkedInSessionService {
 
   /** Re-inspect the current page (opening the browser if needed). */
   async checkConnection(): Promise<LinkedInSessionStatus> {
-    return this.exclusive(async () => {
+    return this.exclusive('LinkedIn connection check', this.options.operationTimeoutMs?.check ?? DEFAULT_CHECK_TIMEOUT_MS, async (isCurrent) => {
       this.lastError = null;
       const wasOpen = this.provider.isBrowserOpen();
       try {
         if (!wasOpen) {
           await this.provider.initialize();
+          if (!isCurrent()) return this.getStatus();
           this.activity.info('linkedin', 'LINKEDIN_BROWSER_OPENED', 'Dedicated LinkedIn browser opened for a connection check.', {
             metadata: { profilePath: this.options.profilePath }
           });
         }
         const result = await this.provider.getAccountState({ navigate: true });
+        // Abandoned after a timeout: a late answer must not overwrite what happened since.
+        if (!isCurrent()) return this.getStatus();
+        this.unresponsiveSince = null;
         const keepWaiting = this.applyResult(result, this.loginInProgress ? 'login-flow' : 'check');
         // A user-initiated check that resolves the state (CONNECTED, or a stop condition) ends the login watcher.
         if (this.loginInProgress && (result.state === 'CONNECTED' || !keepWaiting)) this.stopWatching();
       } catch (err) {
+        if (!isCurrent()) return this.getStatus();
         this.recordError(err, 'LINKEDIN_BROWSER_ERROR', 'Connection check failed.');
         throw err;
       }
@@ -146,7 +167,7 @@ export class LinkedInSessionService {
 
   /** Close the browser. The persistent profile stays on disk. */
   async closeBrowser(): Promise<LinkedInSessionStatus> {
-    return this.exclusive(async () => {
+    return this.exclusive('Closing the LinkedIn browser', this.options.operationTimeoutMs?.check ?? DEFAULT_CHECK_TIMEOUT_MS, async () => {
       this.stopWatching();
       const wasOpen = this.provider.isBrowserOpen();
       await this.provider.close();
@@ -165,19 +186,27 @@ export class LinkedInSessionService {
    * Any challenge state goes through the normal pause policy.
    */
   async verifyForAutomation(): Promise<LinkedInSessionStatus> {
-    return this.exclusive(async () => {
-      if (!this.provider.isBrowserOpen()) {
-        this.last = null;
+    try {
+      return await this.exclusive('Pre-send LinkedIn check', this.options.operationTimeoutMs?.verify ?? DEFAULT_VERIFY_TIMEOUT_MS, async (isCurrent) => {
+        if (!this.provider.isBrowserOpen()) {
+          this.last = null;
+          return this.getStatus();
+        }
+        try {
+          const result = await this.provider.getAccountState({});
+          if (!isCurrent()) return this.getStatus();
+          this.unresponsiveSince = null;
+          this.applyResult(result, 'check');
+        } catch (err) {
+          if (isCurrent()) this.recordError(err, 'LINKEDIN_BROWSER_ERROR', 'Pre-send connection check failed.');
+        }
         return this.getStatus();
-      }
-      try {
-        const result = await this.provider.getAccountState({});
-        this.applyResult(result, 'check');
-      } catch (err) {
-        this.recordError(err, 'LINKEDIN_BROWSER_ERROR', 'Pre-send connection check failed.');
-      }
-      return this.getStatus();
-    });
+      });
+    } catch (err) {
+      // Timed out (already recorded as UNKNOWN): the caller sees a state that blocks sending.
+      if (err instanceof BrowserError) return this.getStatus();
+      throw err;
+    }
   }
 
   /** The provider observed a state during a send; feed it through the pause policy. */
@@ -319,12 +348,32 @@ export class LinkedInSessionService {
     }
   }
 
-  /** Serialise browser operations so two UI clicks cannot race the same context. */
-  private async exclusive<T>(fn: () => Promise<T>): Promise<T> {
+  /**
+   * Serialise browser operations so two UI clicks cannot race the same
+   * context, and bound each one. On timeout the operation is abandoned (its
+   * late result is ignored via `isCurrent`), the lock is released, the state
+   * becomes UNKNOWN so nothing is sent on a stale CONNECTED, and a
+   * BrowserError explains what happened. A timeout is not proof that the page
+   * is broken - the next check re-establishes the real state.
+   */
+  private async exclusive<T>(label: string, timeoutMs: number, fn: (isCurrent: () => boolean) => Promise<T>): Promise<T> {
     while (this.busy) {
       await this.busy.catch(() => undefined);
     }
-    const run = fn();
+    const token = this.opToken;
+    const isCurrent = (): boolean => this.opToken === token;
+    const run = withTimeout(fn(isCurrent), timeoutMs, label).catch((err: unknown) => {
+      if (!(err instanceof OperationTimeoutError)) throw err;
+      this.opToken++;
+      const at = this.now().toISOString();
+      this.unresponsiveSince ??= at;
+      const reason = `${err.message} The LinkedIn page may be frozen or the computer overloaded; automation is stopped until a connection check succeeds.`;
+      this.last = { state: 'UNKNOWN', isAuthenticated: false, currentUrl: this.last?.currentUrl ?? null, reason, detectedAt: at };
+      this.lastCheckedAt = at;
+      this.lastError = reason;
+      this.activity.warning('linkedin', 'LINKEDIN_OPERATION_TIMEOUT', reason, { metadata: { label, timeoutMs } });
+      throw new BrowserError(reason, err);
+    });
     this.busy = run;
     try {
       return await run;

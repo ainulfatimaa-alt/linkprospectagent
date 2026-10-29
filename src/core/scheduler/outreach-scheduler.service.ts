@@ -12,12 +12,15 @@ import type { SchedulerService } from '../providers';
 import type { CampaignService } from '../campaigns/campaign.service';
 import type { CampaignReplenishmentService } from '../campaigns/replenishment.service';
 import type { InboundReplyService } from '../replies/inbound-reply.service';
+import type { ApprovalService } from '../approvals/approval.service';
 import { LINKEDIN_CHALLENGE_STATES } from '../../shared/types/linkedin';
 import type { SchedulerStatus, SendOutcome } from '../../shared/types/outreach';
 import type { CampaignRecord } from '../../shared/types/campaigns';
 import type { LinkedInSessionStatus } from '../../shared/types/linkedin';
 import { OUTREACH_ACTIONS } from '../../shared/constants/app';
 import { AppError, describeError } from '../errors';
+import type { CampaignSendingStatus } from '../../shared/types/campaigns';
+import { describeSendingStatus } from './sending-status';
 
 export interface OutreachSchedulerDeps {
   settings: SettingsService;
@@ -32,8 +35,13 @@ export interface OutreachSchedulerDeps {
   campaigns: CampaignService;
   /** Persisted auto-send halt, so the brake survives a restart or a crash. */
   haltState: SchedulerHaltRepository;
-  /** Inbound replies: detection, reconciliation and drafting (never sends; sending goes through the guarded send path). */
+  /** Inbound replies: detection, reconciliation, classification and drafting. Never sent by the scheduler: a reply needs an operator's approval. */
   replies: InboundReplyService;
+  /**
+   * Reply approvals. The scheduler keeps the approval queue in sync and hands an operator-APPROVED reply to the
+   * guarded send path at a paced slot; it never approves anything itself. Optional so older wiring keeps working.
+   */
+  approvals?: ApprovalService;
   /** Keeps the running campaign supplied with prospects (read-only LinkedIn work, after the outbound step). */
   replenishment: CampaignReplenishmentService;
   activity: ActivityService;
@@ -50,6 +58,13 @@ const MAX_FOLLOWUP_DRAFTS_PER_CYCLE = 2;
 const MAX_REPLY_DRAFTS_PER_CYCLE = 2;
 /** After this many consecutive FAILED sends the scheduler halts auto-sending until the operator clears it. */
 const MAX_CONSECUTIVE_FAILURES = 2;
+/**
+ * A cycle that has not settled after this long is reported as stalled and no
+ * longer blocks the next cycle (live 2026-10-27: one LinkedIn page stopped
+ * answering and the scheduler went silent for an hour). Safe because every
+ * send still needs the single send lock, which a stuck send keeps holding.
+ */
+export const CYCLE_STALL_MS = 15 * 60_000;
 
 /**
  * Local outreach scheduler. Runs only while the app is open and only works
@@ -62,6 +77,10 @@ const MAX_CONSECUTIVE_FAILURES = 2;
  * from DailyCounterService.nextEligibleSendAt (>= minimum delay, spread
  * over the remaining active window). The daily cap it respects is the
  * GLOBAL outbound count (first messages + follow-ups + replies).
+ *
+ * Replies: inbound messages are detected, reconciled and (optionally) drafted
+ * every cycle, but a reply to a contact who has responded is NEVER sent by the
+ * scheduler - it needs an operator's approval (client rule).
  *
  * Follow-ups: every cycle it makes sure app-sent conversations that fell
  * silent get a follow-up candidate once the timing allows, re-evaluates
@@ -81,6 +100,11 @@ export class OutreachSchedulerService implements SchedulerService {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private cycleInFlight: Promise<void> | null = null;
+  private cycleStartedAt: string | null = null;
+  private stallReported = false;
+  private watchdog: ReturnType<typeof setTimeout> | null = null;
+  private lastSendCode: string | null = null;
+  private lastSendMessage: string | null = null;
   private lastCycleAt: string | null = null;
   private nextCycleAt: string | null = null;
   private lastCycleSummary: string | null = null;
@@ -134,8 +158,55 @@ export class OutreachSchedulerService implements SchedulerService {
       haltedReason: this.haltedReason,
       haltedAt: this.haltedAt,
       sendInProgress: this.deps.sending.sendInProgress,
-      replenishment: this.deps.replenishment.getStatus(running)
+      replenishment: this.deps.replenishment.getStatus(running),
+      cycleInProgressSince: this.cycleInFlight ? this.cycleStartedAt : null,
+      cycleStalled: this.isCycleStalled(),
+      lastSendCode: this.lastSendCode,
+      lastSendMessage: this.lastSendMessage
     };
+  }
+
+  /**
+   * Why this campaign is or is not sending right now (database + in-memory
+   * state only; never opens or reads the browser). Shown on the campaign page.
+   */
+  describeSending(campaign: CampaignRecord): CampaignSendingStatus {
+    const now = this.now();
+    const ramp = this.deps.dailyCounter.getStatus(now);
+    const session = this.deps.session.getStatus();
+    const status = this.getStatus();
+    const isMember = (prospectId: number): boolean => this.deps.campaigns.isMember(campaign.id, prospectId);
+    const followUpsAuto = !campaign.requireApprovalAfterFirstMessage;
+    const eligibleFollowUps = followUpsAuto ? this.deps.followUps.listSendableForScheduler(isMember, 200, now).length : 0;
+    const eligibleFirst = campaign.autoSendFirstMessage ? this.deps.campaigns.listSendable(campaign.id, 200).length : 0;
+    const coolingDown = followUpsAuto ? this.deps.followUps.countCoolingDown(isMember, now) : 0;
+    const approvedWaiting = this.deps.approvals?.dispatchableCount() ?? 0;
+    return describeSendingStatus({
+      now,
+      campaignStatus: campaign.status,
+      halted: this.haltedReason,
+      automationPaused: this.deps.settings.get('pauseAutomation'),
+      linkedin: { state: session.state, browserOpen: session.browserOpen, sessionPaused: session.sessionPaused, reason: session.reason, unresponsiveSince: session.unresponsiveSince ?? null, lastError: session.lastError },
+      scheduler: { running: status.running, pollSeconds: status.pollSeconds, lastCycleAt: status.lastCycleAt, lastCycleSummary: status.lastCycleSummary, cycleInProgressSince: status.cycleInProgressSince ?? null, cycleStalled: status.cycleStalled ?? false, sendInProgress: status.sendInProgress },
+      withinActiveHours: ramp.withinActiveHours,
+      remainingToday: ramp.remainingMessagesToday,
+      sentToday: ramp.messagesSentToday,
+      dailyLimit: ramp.dailyMessageLimit,
+      nextEligibleSendAt: ramp.nextEligibleSendAt,
+      pacingIntervalSeconds: ramp.pacingIntervalSeconds,
+      eligibleRecipients: eligibleFollowUps + eligibleFirst + approvedWaiting,
+      coolingDownRecipients: coolingDown,
+      blockedRecipients: this.deps.campaigns.stateCounts(campaign.id).NEEDS_REVIEW,
+      approvedRepliesWaiting: approvedWaiting,
+      approvedRepliesSentToday: this.deps.approvals?.stats().sentToday ?? 0,
+      lastSuccessfulSendAt: ramp.lastMessageSentAt,
+      lastAttempt: this.lastSendOutcome && this.lastSendAt ? { outcome: this.lastSendOutcome, code: this.lastSendCode ?? this.lastSendOutcome, message: this.lastSendMessage ?? '', at: this.lastSendAt } : null
+    });
+  }
+
+  /** The cycle in progress has run past the stall limit. */
+  isCycleStalled(): boolean {
+    return this.cycleInFlight !== null && this.cycleStartedAt !== null && this.now().getTime() - Date.parse(this.cycleStartedAt) >= CYCLE_STALL_MS;
   }
 
   start(): void {
@@ -151,6 +222,10 @@ export class OutreachSchedulerService implements SchedulerService {
     if (this.timer) {
       this.clearTimeoutFn(this.timer);
       this.timer = null;
+    }
+    if (this.watchdog) {
+      this.clearTimeoutFn(this.watchdog);
+      this.watchdog = null;
     }
     this.nextCycleAt = null;
     this.deps.activity.info('scheduler', OUTREACH_ACTIONS.SCHEDULER_STOPPED, 'Outreach scheduler stopped.');
@@ -181,11 +256,26 @@ export class OutreachSchedulerService implements SchedulerService {
 
   /** Run one cycle now (still fully guarded). Used by the UI "Run now" and by tests. */
   async runCycle(): Promise<void> {
-    if (this.cycleInFlight) return this.cycleInFlight;
-    this.cycleInFlight = this.cycle().finally(() => {
-      this.cycleInFlight = null;
+    if (this.cycleInFlight) {
+      if (!this.isCycleStalled()) return this.cycleInFlight;
+      // A stalled cycle no longer blocks the scheduler. It keeps any send lock it holds, so nothing can double-send.
+      this.reportStall();
+    }
+    this.cycleStartedAt = this.now().toISOString();
+    this.stallReported = false;
+    const run: Promise<void> = this.cycle().finally(() => {
+      if (this.cycleInFlight === run) this.cycleInFlight = null;
     });
-    return this.cycleInFlight;
+    this.cycleInFlight = run;
+    return run;
+  }
+
+  private reportStall(): void {
+    if (this.stallReported) return;
+    this.stallReported = true;
+    this.deps.activity.warning('scheduler', 'SCHEDULER_CYCLE_STALLED', `A scheduler cycle started at ${this.cycleStartedAt} has not finished after ${Math.round(CYCLE_STALL_MS / 60_000)} min (a LinkedIn page or AI request did not answer). The scheduler continues with new cycles; a send still in progress keeps the send lock, so nothing is sent twice.`, {
+      metadata: { cycleStartedAt: this.cycleStartedAt, lastCycleSummary: this.lastCycleSummary }
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -196,7 +286,24 @@ export class OutreachSchedulerService implements SchedulerService {
     this.nextCycleAt = new Date(this.now().getTime() + delayMs).toISOString();
     this.timer = this.setTimeoutFn(() => {
       this.timer = null;
-      void this.runCycle().finally(() => this.schedule(this.deps.settings.get('schedulerPollSeconds') * 1000));
+      // The next cycle is scheduled when this one settles - or by the watchdog if it never does.
+      let rescheduled = false;
+      const next = (): void => {
+        if (rescheduled) return;
+        rescheduled = true;
+        if (this.watchdog) {
+          this.clearTimeoutFn(this.watchdog);
+          this.watchdog = null;
+        }
+        this.schedule(this.deps.settings.get('schedulerPollSeconds') * 1000);
+      };
+      void this.runCycle().finally(next);
+      this.watchdog = this.setTimeoutFn(() => {
+        this.watchdog = null;
+        if (rescheduled) return;
+        this.reportStall();
+        next();
+      }, CYCLE_STALL_MS);
     }, delayMs);
   }
 
@@ -228,11 +335,14 @@ export class OutreachSchedulerService implements SchedulerService {
         this.deps.activity.info('scheduler', OUTREACH_ACTIONS.FOLLOWUP_CANDIDATES_ENSURED, `${ensured} follow-up candidate(s) created for campaign "${campaign.name}" members whose first message has had no reply for the minimum follow-up interval.`, { metadata: { campaignId: campaign.id, ensured } });
       }
       this.deps.followUps.refreshEligibility();
-      // Inbound replies come first, in drafting as in sending: detection and reconciliation always run (database-only,
-      // no browser, no model) and are what closes a waiting inbound the operator answered on LinkedIn by hand.
-      // Drafting only happens when automatic replies are switched on - with the setting off nothing is generated and
-      // nothing can be sent.
+      // Inbound replies: detection and reconciliation always run (database-only, no browser, no model) and are what
+      // closes a waiting inbound the operator answered on LinkedIn by hand. Drafting (for operator approval) only
+      // happens with autoReplyToInbound on. Either way the scheduler never sends a reply.
       const repliesDrafted = await this.replyStep(campaign, s.autoReplyToInbound);
+      // Approvals follow the reply queue (database only): new suggestions open approvals, stale ones are cancelled/expired.
+      this.deps.approvals?.sync();
+      // Approvals that opened without a suggestion (e.g. messages the rules keep for a person) get one automatic attempt.
+      await this.deps.approvals?.autoSuggest();
       const followUpsDrafted = await this.draftFollowUps(campaign, s.autoDraftFirstMessages);
       if (drafted + followUpsDrafted + ensured + repliesDrafted > 0) this.deps.campaigns.refreshMemberStates(campaign.id);
 
@@ -267,35 +377,51 @@ export class OutreachSchedulerService implements SchedulerService {
     const isMember = (prospectId: number): boolean => this.deps.campaigns.isMember(campaign.id, prospectId);
     const followUpsAuto = !campaign.requireApprovalAfterFirstMessage;
     const firstMessageCandidate = campaign.autoSendFirstMessage ? this.deps.campaigns.listSendable(campaign.id, 1)[0] ?? null : null;
-    const followUpCandidate = followUpsAuto ? this.deps.followUps.listSendableForScheduler(isMember, 1)[0] ?? null : null;
-    // An inbound reply outranks cold outreach: someone who wrote to us waits for an answer before anyone else is chased.
-    const replyCandidate = this.deps.settings.get('autoReplyToInbound') ? this.deps.replies.nextSendable(isMember) : null;
-    const hasSendable = replyCandidate !== null || firstMessageCandidate !== null || followUpCandidate !== null;
+    const followUpCandidate = followUpsAuto ? this.deps.followUps.listSendableForScheduler(isMember, 1, this.now())[0] ?? null : null;
+    // Replies to a contact who has responded are NEVER sent from here: they wait for an operator's approval, whatever
+    // the autoReplyToInbound setting says. Only first messages and genuine no-reply follow-ups are automatic.
+    const hasSendable = firstMessageCandidate !== null || followUpCandidate !== null || (this.deps.approvals?.nextDispatchable() ?? null) !== null;
     const sendDueAt = ramp.nextEligibleSendAt;
-    if (!replyCandidate && !campaign.autoSendFirstMessage && !followUpsAuto) return yes(`${drafted} drafted. Campaign "${campaign.name}" has auto-send off: drafts wait for manual Send Now.`);
+    if (!campaign.autoSendFirstMessage && !followUpsAuto && !this.deps.approvals?.nextDispatchable()) return yes(`${drafted} drafted. Campaign "${campaign.name}" has auto-send off: drafts wait for manual Send Now.`);
     if (ramp.remainingMessagesToday <= 0) return yes(`${drafted} drafted. Daily limit reached (${ramp.messagesSentToday}/${ramp.dailyMessageLimit}).`);
     if (sendDueAt && Date.parse(sendDueAt) > this.now().getTime()) {
       return yes(`${drafted} drafted. Pacing: next send eligible at ${sendDueAt}.`, { hasSendable, sendDueAt });
     }
     if (this.deps.sending.sendInProgress) return no('A send is already in progress.');
 
-    // ONE outbound action per cycle, in priority order: an inbound reply first, then a first message to a
-    // never-contacted member, then one due follow-up. Whichever is chosen, the cycle is spent: a reply that turns out
-    // to be blocked or stale does NOT fall through to sending a different prospect.
-    if (!replyCandidate && !firstMessageCandidate && !followUpCandidate) return yes(`${drafted} drafted. No sendable drafts in campaign "${campaign.name}".`);
-    const what = replyCandidate
-      ? `reply #${replyCandidate.id} to #${replyCandidate.prospectId}`
-      : firstMessageCandidate
-        ? `#${firstMessageCandidate.id}`
-        : `follow-up #${followUpCandidate!.id} to #${followUpCandidate!.prospectId}`;
-    const result = replyCandidate
-      ? await this.deps.sending.sendReply(replyCandidate.id, 'scheduler')
-      : firstMessageCandidate
-        ? await this.deps.sending.sendFirstMessage(firstMessageCandidate.id, 'scheduler')
-        : await this.deps.sending.sendFollowUp(followUpCandidate!.id, 'scheduler');
-    const candidate = { id: replyCandidate?.prospectId ?? firstMessageCandidate?.id ?? followUpCandidate!.prospectId };
+    // ONE outbound action per cycle, in priority order: a first message to a never-contacted member, then one due
+    // follow-up. Whichever is chosen, the cycle is spent: a send that turns out to be blocked does NOT fall through
+    // to sending a different prospect.
+    // An operator-approved reply goes first: a person already decided it, and the contact is waiting. It still passes
+    // every pacing / hours / cap / halt check above and the full guarded send path.
+    const approved = this.deps.approvals?.nextDispatchable() ?? null;
+    if (approved) {
+      const dispatched = await this.deps.approvals!.dispatch(approved.id);
+      this.lastSendOutcome = dispatched.send?.outcome ?? null;
+      this.lastSendAt = dispatched.send?.at ?? null;
+      this.lastSendCode = dispatched.send?.code ?? null;
+      this.lastSendMessage = dispatched.send?.message ?? dispatched.message;
+      if (dispatched.send?.outcome === 'CONFIRMED') {
+        this.confirmedSendsThisSession++;
+        this.consecutiveFailures = 0;
+      } else if (dispatched.send?.outcome === 'UNCERTAIN') {
+        this.halt(`UNCERTAIN approved reply ${approved.code} (${dispatched.send.code}). Review it in LinkedIn, resolve it, then clear the halt.`);
+      } else if (dispatched.send?.outcome === 'FAILED') {
+        this.consecutiveFailures++;
+        if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) this.halt(`${this.consecutiveFailures} consecutive failed sends (last: ${dispatched.send.code}). Check the LinkedIn browser, then clear the halt.`);
+      }
+      return no(`${drafted} drafted. Approved reply ${approved.code}: ${dispatched.outcome}.`);
+    }
+    if (!firstMessageCandidate && !followUpCandidate) return yes(`${drafted} drafted. No sendable drafts in campaign "${campaign.name}".`);
+    const what = firstMessageCandidate ? `#${firstMessageCandidate.id}` : `follow-up #${followUpCandidate!.id} to #${followUpCandidate!.prospectId}`;
+    const result = firstMessageCandidate
+      ? await this.deps.sending.sendFirstMessage(firstMessageCandidate.id, 'scheduler')
+      : await this.deps.sending.sendFollowUp(followUpCandidate!.id, 'scheduler');
+    const candidate = { id: firstMessageCandidate?.id ?? followUpCandidate!.prospectId };
     this.lastSendOutcome = result.outcome;
     this.lastSendAt = result.at;
+    this.lastSendCode = result.code;
+    this.lastSendMessage = result.message;
     switch (result.outcome) {
       case 'CONFIRMED':
         this.confirmedSendsThisSession++;
@@ -352,9 +478,10 @@ export class OutreachSchedulerService implements SchedulerService {
    *    arrived). This runs whatever the setting says: it only reads the
    *    database and closes rows, and it is what keeps the waiting-reply list
    *    honest.
-   *  - with automatic replies ON, draft a bounded number of due candidates
-   *    (classification decides AUTO_REPLY or REQUIRE_APPROVAL; anything unsafe
-   *    is parked for review, an opt-out stops outreach and is never answered).
+   *  - with reply drafting ON (autoReplyToInbound), classify and draft a
+   *    bounded number of due candidates for the operator to approve (anything
+   *    unsafe is parked for review, an opt-out stops outreach and is never
+   *    answered). A drafted reply is NEVER sent by the scheduler.
    * Returns how many replies were drafted.
    */
   private async replyStep(campaign: CampaignRecord, autoReplyEnabled: boolean): Promise<number> {

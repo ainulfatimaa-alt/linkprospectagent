@@ -279,7 +279,7 @@ export class FollowUpService {
    * accepts and whose policy allows a scheduler send (approval off for that
    * prospect, timing, max, no unanswered inbound...). Oldest draft first.
    */
-  listSendableForScheduler(accept: (prospectId: number) => boolean, limit: number): FollowUpCandidate[] {
+  listSendableForScheduler(accept: (prospectId: number) => boolean, limit: number, now: Date = this.now()): FollowUpCandidate[] {
     const out: FollowUpCandidate[] = [];
     for (const c of [...this.deps.candidates.list({ limit: 200, offset: 0, status: 'DRAFTED' }).items].sort((a, b) => a.id - b.id)) {
       if (!accept(c.prospectId)) continue;
@@ -287,11 +287,26 @@ export class FollowUpService {
       if (!prospect || prospect.doNotContact || prospect.requiresReview) continue;
       const draft = this.deps.messages.currentFollowUpDraft(c.id);
       if (!draft || draft.status !== 'draft') continue;
+      // A recipient whose last attempt was stopped by a transient browser problem waits its cooldown, so the queue
+      // moves on to the next contact instead of retrying the same profile every cycle (head-of-line starvation).
+      if (recipientCoolingDown(draft, prospect, now)) continue;
       if (!this.evaluate(c, prospect, 'scheduler').eligible) continue;
       out.push(c);
       if (out.length >= limit) break;
     }
     return out;
+  }
+
+  /** DRAFTED candidates whose recipient is in its cooldown after a transient browser block (campaign view only). */
+  countCoolingDown(accept: (prospectId: number) => boolean, now: Date = this.now()): number {
+    let n = 0;
+    for (const c of this.deps.candidates.list({ limit: 200, offset: 0, status: 'DRAFTED' }).items) {
+      if (!accept(c.prospectId)) continue;
+      const draft = this.deps.messages.currentFollowUpDraft(c.id);
+      const prospect = this.deps.prospects.get(c.prospectId);
+      if (draft && prospect && draft.status === 'draft' && recipientCoolingDown(draft, prospect, now)) n++;
+    }
+    return n;
   }
 
   /** Re-evaluate timing for NOT_YET_ELIGIBLE candidates (called by the scheduler; never sends). */
@@ -490,4 +505,21 @@ function wordOverlapRatio(a: string, b: string): number {
   let shared = 0;
   for (const w of wa) if (wb.has(w)) shared++;
   return shared / wa.size;
+}
+
+/** Browser-path block codes that may clear by themselves (page still loading, composer re-rendering, state not proven). */
+export const RECIPIENT_COOLDOWN_CODES: ReadonlySet<string> = new Set(['COMPOSER_UNSTABLE', 'LINKEDIN_STATE_UNKNOWN', 'CONVERSATION_HISTORY_UNCLEAR', 'BROWSER_BUSY', 'SEND_CONTROL_UNAVAILABLE']);
+/** How long such a recipient steps aside before the scheduler tries it again. */
+export const RECIPIENT_COOLDOWN_MINUTES = 30;
+
+/**
+ * Is this draft's recipient still in its cooldown after a transient browser
+ * block? The draft's error code says why it was stopped; the prospect's last
+ * recorded action (written with the app's clock) says when.
+ */
+export function recipientCoolingDown(draft: { errorCode: string | null }, prospect: { lastAction: string | null; lastActionAt: string | null }, now: Date): boolean {
+  if (!draft.errorCode || !RECIPIENT_COOLDOWN_CODES.has(draft.errorCode)) return false;
+  if (prospect.lastAction !== OUTREACH_ACTIONS.FOLLOWUP_BLOCKED || !prospect.lastActionAt) return false;
+  const elapsed = now.getTime() - Date.parse(prospect.lastActionAt);
+  return Number.isFinite(elapsed) && elapsed >= 0 && elapsed < RECIPIENT_COOLDOWN_MINUTES * 60_000;
 }

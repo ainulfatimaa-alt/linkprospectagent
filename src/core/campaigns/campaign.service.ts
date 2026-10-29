@@ -10,6 +10,7 @@ import type { ConversationRepository } from '../database/repositories/conversati
 import type { FollowUpRepository } from '../database/repositories/followup.repository';
 import type { ReplyCandidateRepository } from '../database/repositories/reply-candidate.repository';
 import type { SyncStateRepository } from '../database/repositories/sync-state.repository';
+import type { SchedulerHaltRepository } from '../database/repositories/scheduler-halt.repository';
 import type {
   CampaignActionResult,
   CampaignAudiencePreview,
@@ -20,7 +21,8 @@ import type {
   CampaignProspectState,
   CampaignProspectStateCounts,
   CampaignRecord,
-  CampaignScheduleUpdate
+  CampaignScheduleUpdate,
+  CampaignSendingStatus
 } from '../../shared/types/campaigns';
 import type { ProspectRecord } from '../../shared/types/prospect';
 import type { CampaignSchedule } from '../linkedin/daily-counter.service';
@@ -29,7 +31,7 @@ import { LINKEDIN_CHALLENGE_STATES } from '../../shared/types/linkedin';
 import { LINKEDIN_HARD_DAILY_CEILING } from '../../shared/constants/app';
 import { isValidTimeZone, toBusinessDate } from '../../shared/utils/time';
 import { describeActiveWindow, validateActiveWindow } from '../../shared/utils/active-hours';
-import { AppError, ValidationError } from '../errors';
+import { AppError, ValidationError, describeError } from '../errors';
 import { deriveMemberState } from './campaign-state';
 
 export const CAMPAIGN_ACTIONS = {
@@ -70,10 +72,14 @@ export interface CampaignServiceDeps {
   /** Inbound reply queue counts for the campaign view (optional: wired after construction). */
   replies?: ReplyCandidateRepository;
   syncState: SyncStateRepository;
+  /** Persisted scheduler halt, surfaced in the campaign view (optional so older callers keep working). */
+  haltState?: SchedulerHaltRepository;
   settings: SettingsService;
   session: LinkedInSessionService;
   dailyCounter: DailyCounterService;
   activity: ActivityService;
+  /** True while a message is inside the browser send path (the shared send lock). A health check would navigate away from it. */
+  sendInProgress?: () => boolean;
   now?: () => Date;
 }
 
@@ -86,6 +92,14 @@ export interface CampaignServiceDeps {
  */
 export class CampaignService {
   private readonly now: () => Date;
+  /** Start / resume run a live LinkedIn check; one at a time per campaign, a second click is refused, never queued. */
+  private readonly transitions = new Set<number>();
+  /** The scheduler's view of why a campaign is (not) sending; attached after the scheduler exists. */
+  private sendingStatus: ((c: CampaignRecord) => CampaignSendingStatus) | null = null;
+
+  attachSendingStatus(fn: (c: CampaignRecord) => CampaignSendingStatus): void {
+    this.sendingStatus = fn;
+  }
 
   constructor(private readonly deps: CampaignServiceDeps) {
     this.now = deps.now ?? (() => new Date());
@@ -156,12 +170,16 @@ export class CampaignService {
     const ramp = this.deps.dailyCounter.getStatus(this.now());
     const session = this.deps.session.getStatus();
     const allowance = this.allowance(c, isLive, ramp);
+    const halt = this.deps.haltState?.get() ?? null;
     return {
       campaignId: c.id,
       status: c.status,
       linkedinState: session.state,
       linkedinSessionPaused: session.sessionPaused,
       automationPaused: this.deps.settings.get('pauseAutomation'),
+      schedulerHalted: halt?.halted ?? false,
+      schedulerHaltReason: halt?.halted ? halt.reason : null,
+      schedulerHaltedAt: halt?.halted ? halt.haltedAt : null,
       safetyStopReason: c.safetyStopReason,
       audienceCount: this.deps.campaigns.memberCount(c.id),
       states: counts,
@@ -187,7 +205,9 @@ export class CampaignService {
       activeHoursStart: c.activeHoursStart,
       activeHoursEnd: c.activeHoursEnd,
       businessTimezone: c.businessTimezone,
-      campaignConfirmedSends: this.deps.campaigns.confirmedSends(c.id)
+      campaignConfirmedSends: this.deps.campaigns.confirmedSends(c.id),
+      sending: this.sendingStatus ? this.sendingStatus(c) : null,
+      transitionInProgress: this.transitions.has(c.id)
     };
   }
 
@@ -310,7 +330,12 @@ export class CampaignService {
    * Day 1 regardless of earlier testing; never bursts (pacing applies).
    */
   async start(id: number): Promise<CampaignActionResult> {
+    return this.transition(id, 'start', () => this.startNow(id));
+  }
+
+  private async startNow(id: number): Promise<CampaignActionResult> {
     const c = this.get(id);
+    if (c.status === 'RUNNING') return { ok: true, campaign: c, problems: [], alreadyInState: true };
     if (c.status !== 'DRAFT') throw new CampaignStateError(`Only a draft campaign can be started (status is ${c.status}). Use Resume for a paused campaign.`);
     const live = this.deps.campaigns.getLive();
     if (live && live.id !== c.id) throw new CampaignStateError(`Campaign "${live.name}" is ${live.status}; only one campaign can be live at a time.`);
@@ -322,7 +347,13 @@ export class CampaignService {
     if (counts.ELIGIBLE + counts.QUEUED === 0) problems.push('The campaign has no eligible prospects (never-contacted connections). Refresh the audience or classify more connections first.');
     if (problems.length > 0) {
       this.deps.activity.warning('campaign', CAMPAIGN_ACTIONS.CAMPAIGN_START_REFUSED, `Campaign "${c.name}" was not started: ${problems.join(' ')}`, { entityType: 'campaign', entityId: String(id), metadata: { campaignId: id, problems } });
-      return { ok: false, campaign: c, problems };
+      return { ok: false, campaign: this.get(id), problems };
+    }
+    // Re-read after the (slow) health check: only the state as it is NOW may be changed.
+    const fresh = this.get(id);
+    if (fresh.status !== 'DRAFT') {
+      const running = fresh.status === 'RUNNING';
+      return { ok: running, campaign: fresh, problems: running ? [] : [`The campaign changed to ${fresh.status} while LinkedIn was being checked; nothing was changed.`], alreadyInState: running };
     }
     const nowIso = this.now().toISOString();
     const rampStartDate = c.rampStartDate ?? toBusinessDate(this.now(), c.businessTimezone);
@@ -347,23 +378,53 @@ export class CampaignService {
     return updated;
   }
 
-  /** Resume a PAUSED or SAFETY_STOPPED campaign after a fresh LinkedIn health check. Pacing prevents any catch-up burst. */
+  /**
+   * Resume a PAUSED or SAFETY_STOPPED campaign after a fresh LinkedIn health
+   * check. Idempotent: an already RUNNING campaign is reported as running and
+   * nothing changes. Only one start/resume runs per campaign at a time; the
+   * health check is bounded (LinkedInSessionService), so this always settles.
+   * Pacing prevents any catch-up burst; nothing is sent by resuming itself.
+   */
   async resume(id: number): Promise<CampaignActionResult> {
+    return this.transition(id, 'resume', () => this.resumeNow(id));
+  }
+
+  /** Is a start / resume for this campaign in progress right now (the UI shows it instead of guessing). */
+  transitionInProgress(id: number): boolean {
+    return this.transitions.has(id);
+  }
+
+  private async resumeNow(id: number): Promise<CampaignActionResult> {
     const c = this.get(id);
+    if (c.status === 'RUNNING') return { ok: true, campaign: c, problems: [], alreadyInState: true };
     if (c.status !== 'PAUSED' && c.status !== 'SAFETY_STOPPED') throw new CampaignStateError(`Only a paused or safety-stopped campaign can be resumed (status is ${c.status}).`);
     const problems = await this.healthProblems();
     if (problems.length > 0) {
       this.deps.activity.warning('campaign', CAMPAIGN_ACTIONS.CAMPAIGN_RESUME_REFUSED, `Campaign "${c.name}" was not resumed: ${problems.join(' ')}`, { entityType: 'campaign', entityId: String(id), metadata: { campaignId: id, problems } });
-      return { ok: false, campaign: c, problems };
+      return { ok: false, campaign: this.get(id), problems };
     }
+    // Re-read after the (slow) health check: the operator may have stopped it meanwhile.
+    const fresh = this.get(id);
+    if (fresh.status === 'RUNNING') return { ok: true, campaign: fresh, problems: [], alreadyInState: true };
+    if (fresh.status !== 'PAUSED' && fresh.status !== 'SAFETY_STOPPED') return { ok: false, campaign: fresh, problems: [`The campaign changed to ${fresh.status} while LinkedIn was being checked; it was not resumed.`] };
     this.refreshMemberStates(c.id);
     const updated = this.deps.campaigns.update(id, { status: 'RUNNING', pausedAt: null, safetyStopReason: null });
-    this.deps.activity.info('campaign', CAMPAIGN_ACTIONS.CAMPAIGN_RESUMED, `Campaign "${c.name}" resumed${c.status === 'SAFETY_STOPPED' ? ' after a safety stop' : ''}. Sending continues at the normal pace; no catch-up.`, {
+    this.deps.activity.info('campaign', CAMPAIGN_ACTIONS.CAMPAIGN_RESUMED, `Campaign "${c.name}" resumed${fresh.status === 'SAFETY_STOPPED' ? ' after a safety stop' : ''}. Sending continues at the normal pace; no catch-up.`, {
       entityType: 'campaign',
       entityId: String(id),
-      metadata: { campaignId: id, previousStatus: c.status }
+      metadata: { campaignId: id, previousStatus: fresh.status }
     });
     return { ok: true, campaign: updated, problems: [] };
+  }
+
+  private async transition(id: number, what: 'start' | 'resume', fn: () => Promise<CampaignActionResult>): Promise<CampaignActionResult> {
+    if (this.transitions.has(id)) throw new CampaignStateError(`A ${what} for this campaign is already in progress (LinkedIn is being checked). Wait for it to finish; the page shows the real status.`);
+    this.transitions.add(id);
+    try {
+      return await fn();
+    } finally {
+      this.transitions.delete(id);
+    }
   }
 
   stop(id: number): CampaignRecord {
@@ -450,7 +511,8 @@ export class CampaignService {
         unansweredInbound,
         followUpCandidateStatus: this.deps.followUps.liveForProspect(p.id)?.status ?? null,
         followUpAutoSend: !this.get(id).requireApprovalAfterFirstMessage,
-        conversationStatus: (conversation?.status as 'open' | 'awaiting_reply' | 'awaiting_approval' | 'paused' | 'closed' | undefined) ?? null
+        conversationStatus: (conversation?.status as 'open' | 'awaiting_reply' | 'awaiting_approval' | 'paused' | 'closed' | undefined) ?? null,
+        hasRecordedHistory: p.conversationStage === 0 && this.deps.messages.countRecordedHistory(p.id) > 0
       });
       this.deps.campaigns.setMemberState(id, p.id, result.state, result.reason);
     }
@@ -535,7 +597,15 @@ export class CampaignService {
   /** Fresh LinkedIn check (opens the dedicated browser if needed) + safety flags. */
   private async healthProblems(): Promise<string[]> {
     const problems: string[] = [];
-    const status = await this.deps.session.checkConnection();
+    // The check navigates the LinkedIn window; never do that underneath a message being typed or confirmed.
+    if (this.deps.sendInProgress?.()) return ['The LinkedIn browser is busy (a message is being sent or a conversation read). Nothing was changed; try again in a minute.'];
+    let status: ReturnType<LinkedInSessionService['getStatus']>;
+    try {
+      status = await this.deps.session.checkConnection();
+    } catch (err) {
+      // A failed or timed-out check is a refusal with a reason, never an unhandled error: the UI must always settle.
+      return [`The LinkedIn check did not complete: ${err instanceof AppError ? err.userMessage : describeError(err)}`];
+    }
     if (status.state !== 'CONNECTED') problems.push(`LinkedIn is ${status.state}${status.reason ? ` (${status.reason})` : ''}; connect LinkedIn first.`);
     if (LINKEDIN_CHALLENGE_STATES.includes(status.state)) problems.push('LinkedIn is showing a security challenge or restriction; resolve it in the browser before starting.');
     if (status.sessionPaused) problems.push(`The LinkedIn session is paused: ${status.sessionPausedReason ?? 'manual attention required'}.`);

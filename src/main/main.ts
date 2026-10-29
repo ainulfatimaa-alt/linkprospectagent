@@ -1,12 +1,20 @@
-import { app, BrowserWindow, dialog, shell } from 'electron';
+import { app, BrowserWindow, dialog, safeStorage, shell } from 'electron';
 import { join, resolve } from 'node:path';
 import { AppContext } from '../core/app-context';
 import { AppError, describeError } from '../core/errors';
 import { resolveDatabasePath } from '../core/database/paths';
-import { resolveLinkedInProfileDir } from '../core/linkedin/browser-paths';
+import { resolveFacebookProfileDir, resolveInstagramProfileDir, resolveLinkedInProfileDir, resolveRedditProfileDir } from '../core/linkedin/browser-paths';
 import { APP_DISPLAY_NAME } from '../shared/constants/app';
 import { loadEnv } from './env';
 import { registerAllIpc } from './ipc/register';
+import type { SecretCipher } from '../core/secrets/secret-store';
+
+/** Windows DPAPI via Electron: ciphertext only the same Windows user on this machine can decrypt. */
+const safeStorageCipher: SecretCipher = {
+  isAvailable: () => safeStorage.isEncryptionAvailable(),
+  encrypt: (plain) => safeStorage.encryptString(plain).toString('base64'),
+  decrypt: (cipherText) => safeStorage.decryptString(Buffer.from(cipherText, 'base64'))
+};
 
 let context: AppContext | null = null;
 let mainWindow: BrowserWindow | null = null;
@@ -38,10 +46,36 @@ function bootstrap(): AppContext {
     projectRoot: root
   });
 
+  const facebookProfileDir = resolveFacebookProfileDir({
+    override: env.facebookProfileDirOverride,
+    userDataDir: app.getPath('userData'),
+    isPackaged: app.isPackaged,
+    projectRoot: root
+  });
+
+  const instagramProfileDir = resolveInstagramProfileDir({
+    override: env.instagramProfileDirOverride,
+    userDataDir: app.getPath('userData'),
+    isPackaged: app.isPackaged,
+    projectRoot: root
+  });
+
+  const redditProfileDir = resolveRedditProfileDir({
+    override: env.redditProfileDirOverride,
+    userDataDir: app.getPath('userData'),
+    isPackaged: app.isPackaged,
+    projectRoot: root
+  });
+
   const ctx = AppContext.create({
     databasePath,
     linkedinProfileDir,
-    env: { groqApiKey: env.groqApiKey, groqModel: env.groqModel }
+    facebookProfileDir,
+    instagramProfileDir,
+    redditProfileDir,
+    env: { groqApiKey: env.groqApiKey, groqModel: env.groqModel },
+    secretCipher: safeStorageCipher,
+    reportFolder: join(app.getPath('userData'), 'reports')
   });
   ctx.activity.info('system', 'app_started', `${APP_DISPLAY_NAME} started.`, {
     metadata: {
@@ -49,11 +83,15 @@ function bootstrap(): AppContext {
       packaged: app.isPackaged,
       databasePath,
       linkedinProfileDir,
-      groqConfigured: Boolean(env.groqApiKey)
+      facebookProfileDir,
+      instagramProfileDir,
+      redditProfileDir,
+      groqConfigured: ctx.groq.isConfigured(),
+      secureStorage: ctx.secrets.available
     }
   });
-  if (!env.groqApiKey) {
-    ctx.activity.warning('groq', 'not_configured', 'GROQ_API_KEY is not set. AI features are disabled until it is configured.');
+  if (!ctx.groq.isConfigured()) {
+    ctx.activity.warning('groq', 'not_configured', 'No Groq API key is set (Settings > AI, or GROQ_API_KEY in .env). AI features are disabled until it is configured.');
   }
   return ctx;
 }
@@ -118,6 +156,8 @@ app.whenReady().then(() => {
   // (campaign lifecycle is the authoritative switch). A campaign restored as RUNNING waits for the
   // LinkedIn health check below before any send can happen; PAUSED / SAFETY_STOPPED stay as they are.
   context.scheduler.start();
+  // Daily social discovery: separate from LinkedIn outreach, off until enabled in Settings.
+  context.discoveryScheduler.start();
   const restored = context.campaigns.restoreAfterRestart();
   if (restored) {
     void context.linkedinSession.checkConnection().catch((err) => {

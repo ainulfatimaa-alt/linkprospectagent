@@ -26,6 +26,25 @@ import type {
   FollowUpListResult,
   FollowUpStatus
 } from './connections';
+import type { ApprovalActionResult, ApprovalDetail, ApprovalListItem, ApprovalState, ApprovalStats } from './approvals';
+import type { WhatsAppLogEntry, WhatsAppStatusView } from './whatsapp';
+import type { BusinessLead, DiscoveryJob, DiscoveryOverview, DiscoverySource, DiscoverySourceKind, ImportSummary, LeadFilter, ManualImportItem, PropertyLead } from './discovery';
+import type { SocialConnectionsSummary, SocialPlatform, SocialResearchOverview, SocialResearchProgress, SocialResearchTask, SocialSessionStatus } from './social';
+import type { ResearchOverview, ResearchPlan, ResearchRunDetail, SavedResearch, SourceDiscoveryResult } from './research';
+
+export type SecretName = 'groqApiKey' | 'redditClientId' | 'redditClientSecret' | 'metaAccessToken';
+export interface SecretsView {
+  /** Windows secure storage is usable; when false nothing can be saved. */
+  available: boolean;
+  secrets: Record<SecretName, { configured: boolean; hint: string | null; updatedAt: string | null; unreadable: boolean }>;
+}
+export interface ReportCountsView {
+  realEstate: number;
+  businesses: number;
+  highPriority: number;
+  sources: number;
+  jobs: number;
+}
 
 /**
  * The complete, explicit surface exposed to the renderer via contextBridge as
@@ -132,6 +151,98 @@ export interface LinkProspectApi {
     setDoNotContact(connectionId: number, on: boolean, reason: string | null): Promise<IpcResult<ConnectionRecord>>;
     markEligible(connectionId: number): Promise<IpcResult<ConnectionRecord>>;
     getConversationSummary(connectionId: number): Promise<IpcResult<ConversationSummary>>;
+  };
+  /**
+   * Reply approvals: once a contact has replied, nothing is sent without one of these decisions. approve() sends the
+   * AI suggestion exactly as shown; edit() sends the operator's exact text; reject() guarantees nothing is sent.
+   * Every send runs the full guarded LinkedIn send path.
+   */
+  approvals: {
+    list(query?: { states?: ApprovalState[]; limit?: number; offset?: number }): Promise<IpcResult<{ items: ApprovalListItem[]; total: number }>>;
+    get(approvalId: number): Promise<IpcResult<ApprovalDetail>>;
+    stats(): Promise<IpcResult<ApprovalStats>>;
+    approve(approvalId: number): Promise<IpcResult<ApprovalActionResult>>;
+    edit(approvalId: number, text: string): Promise<IpcResult<ApprovalActionResult>>;
+    reject(approvalId: number, reason?: string | null): Promise<IpcResult<ApprovalActionResult>>;
+    /** Try an approved reply again now (it waits for a send slot otherwise). */
+    send(approvalId: number): Promise<IpcResult<ApprovalActionResult>>;
+    /** Retry a cleanly FAILED send (never available for UNCERTAIN). */
+    retry(approvalId: number): Promise<IpcResult<ApprovalActionResult>>;
+    generateSuggestion(approvalId: number): Promise<IpcResult<ApprovalListItem>>;
+  };
+  /** WhatsApp approval channel: connection status, linking and the command audit log (masked numbers only). */
+  whatsapp: {
+    getStatus(): Promise<IpcResult<WhatsAppStatusView>>;
+    connect(): Promise<IpcResult<WhatsAppStatusView>>;
+    disconnect(forget?: boolean): Promise<IpcResult<WhatsAppStatusView>>;
+    log(): Promise<IpcResult<WhatsAppLogEntry[]>>;
+  };
+  /** Social lead discovery: sources, leads, search history and manual import. Social posts come from supervised browser research (social.*). Never publishes anything. */
+  discovery: {
+    overview(): Promise<IpcResult<DiscoveryOverview>>;
+    addSource(input: { kind: Exclude<DiscoverySourceKind, 'manual_import'>; name?: string; target: string; query?: string | null }): Promise<IpcResult<DiscoverySource>>;
+    updateSource(sourceId: number, fields: { name?: string; query?: string | null; enabled?: boolean }): Promise<IpcResult<DiscoverySource>>;
+    removeSource(sourceId: number): Promise<IpcResult<boolean>>;
+    /** The daily job now: classify waiting posts and write the daily report (reads no platform). */
+    runNow(): Promise<IpcResult<DiscoveryJob>>;
+    listJobs(limit?: number): Promise<IpcResult<DiscoveryJob[]>>;
+    importPosts(items: ManualImportItem[]): Promise<IpcResult<ImportSummary>>;
+    importCsv(csv: string): Promise<IpcResult<ImportSummary>>;
+    propertyLeads(filter?: LeadFilter): Promise<IpcResult<{ items: PropertyLead[]; total: number }>>;
+    businessLeads(filter?: LeadFilter): Promise<IpcResult<{ items: BusinessLead[]; total: number }>>;
+    setLeadStatus(kind: 'property' | 'business', leadId: number, status: 'new' | 'reviewed' | 'contacted' | 'converted' | 'ignored'): Promise<IpcResult<boolean>>;
+  };
+  /**
+   * Facebook / Instagram / Reddit research in the operator's own signed-in, visible browser windows
+   * (one dedicated profile per platform). Read-only: nothing posts, comments, likes, votes, messages,
+   * follows, joins or sends requests. Sources are discovery sources (discovery.addSource); the
+   * research settings are app settings. Runs start only here; the daily schedule just queues them.
+   */
+  /** One-prompt AI lead research: plan, sources, supervised runs, saved daily research. */
+  research: {
+    overview(): Promise<IpcResult<ResearchOverview>>;
+    previewPlan(prompt: string): Promise<IpcResult<ResearchPlan>>;
+    createRun(input: { prompt: string; plan?: ResearchPlan }): Promise<IpcResult<ResearchRunDetail>>;
+    get(runId: number): Promise<IpcResult<ResearchRunDetail>>;
+    updatePlan(input: { runId: number; plan: ResearchPlan }): Promise<IpcResult<ResearchRunDetail>>;
+    discoverSources(input: { runId: number; platform: SocialPlatform }): Promise<IpcResult<SourceDiscoveryResult>>;
+    setSourceSelected(input: { sourceId: number; selected: boolean }): Promise<IpcResult<ResearchRunDetail>>;
+    /** Start a prepared run. Facebook without a selected group searches for groups first (the run is returned not started), unless skipPlatforms names it. */
+    start(input: { runId: number; skipPlatforms?: SocialPlatform[] }): Promise<IpcResult<ResearchRunDetail>>;
+    stop(): Promise<IpcResult<boolean>>;
+    cancel(runId: number): Promise<IpcResult<ResearchRunDetail>>;
+    saveDaily(input: { runId: number; name?: string; dailyTime?: string | null; exportFolder?: string | null; platforms?: SocialPlatform[]; lookbackDays?: number }): Promise<IpcResult<SavedResearch>>;
+    setSavedEnabled(input: { savedId: number; enabled: boolean }): Promise<IpcResult<SavedResearch>>;
+    updateSaved(input: { savedId: number; name?: string; dailyTime?: string | null; exportFolder?: string | null; enabled?: boolean }): Promise<IpcResult<SavedResearch>>;
+    /** Folder picker for the daily Excel destination (main-process dialog); null when cancelled. */
+    chooseFolder(): Promise<IpcResult<string | null>>;
+    deleteSaved(savedId: number): Promise<IpcResult<boolean>>;
+  };
+  social: {
+    connections(): Promise<IpcResult<SocialConnectionsSummary>>;
+    overview(platform: SocialPlatform): Promise<IpcResult<SocialResearchOverview>>;
+    openLogin(platform: SocialPlatform): Promise<IpcResult<SocialSessionStatus>>;
+    checkConnection(platform: SocialPlatform): Promise<IpcResult<SocialSessionStatus>>;
+    closeBrowser(platform: SocialPlatform): Promise<IpcResult<SocialSessionStatus>>;
+    /** Close the window and delete the platform's dedicated profile (its saved sign-in). The account itself is not changed. */
+    disconnect(platform: SocialPlatform): Promise<IpcResult<SocialSessionStatus>>;
+    startResearch(platform: SocialPlatform, taskId?: number): Promise<IpcResult<SocialResearchTask>>;
+    stopResearch(platform: SocialPlatform): Promise<IpcResult<SocialResearchProgress | null>>;
+    cancelTask(platform: SocialPlatform, taskId: number): Promise<IpcResult<SocialResearchTask>>;
+  };
+  /** Excel export through the native save dialog; reveal() only works for files written in this session. */
+  reports: {
+    exportExcel(filter?: LeadFilter): Promise<IpcResult<{ saved: boolean; path: string | null; counts: ReportCountsView | null }>>;
+    reveal(path: string): Promise<IpcResult<boolean>>;
+  };
+  /** Credentials in Windows secure storage: set / clear / masked status. A value can never be read back. */
+  secrets: {
+    status(): Promise<IpcResult<SecretsView>>;
+    set(name: SecretName, value: string): Promise<IpcResult<SecretsView>>;
+    clear(name: SecretName): Promise<IpcResult<SecretsView>>;
+  };
+  backup: {
+    create(): Promise<IpcResult<{ saved: boolean; path: string | null }>>;
   };
   /** Phase 3.5: follow-up candidates. `sendNow` uses the SAME guarded send path; there is no auto-send. */
   followups: {

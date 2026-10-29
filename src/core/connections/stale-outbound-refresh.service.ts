@@ -310,8 +310,12 @@ export class StaleOutboundRefreshService {
           : null;
       return { result: this.result(connection, 'failed', `READ_FAILED:${history.code}`, detail), stop };
     }
-    if (!history.settled) {
+    if (history.emptiness === 'UNKNOWN') {
       return { result: this.result(connection, 'skipped', 'HISTORY_UNSETTLED', 'The thread did not settle within the bounded window; nothing was written and it stays due for the next refresh.'), stop: null };
+    }
+    if (history.emptiness === 'EXISTING_CONVERSATION' && history.messages.length === 0) {
+      // LinkedIn confirmed the conversation exists but none of it rendered: not a contradiction, just an unread thread.
+      return { result: this.result(connection, 'skipped', 'HISTORY_NOT_RENDERED', 'LinkedIn reported the conversation but its messages did not load; nothing was written and it stays due for the next refresh.'), stop: null };
     }
     if (history.messages.some((m) => m.direction === null)) {
       const reason = 'Stale-outbound refresh: some messages in this thread could not be attributed to a sender; an operator must review it before any follow-up.';

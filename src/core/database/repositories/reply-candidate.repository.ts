@@ -74,6 +74,12 @@ export class ReplyCandidateRepository {
     return row ? toCandidate(row) : null;
   }
 
+  /** The candidate whose draft is the given outbound message (REPLY sends), if any. */
+  byDraftMessage(messageId: number): ReplyCandidate | null {
+    const row = this.db.prepare('SELECT * FROM linkedin_reply_candidates WHERE draft_message_id = ? ORDER BY id DESC LIMIT 1').get(messageId) as Row | undefined;
+    return row ? toCandidate(row) : null;
+  }
+
   /** The live (not yet terminal) row for a prospect, if any. */
   liveForProspect(prospectId: number): ReplyCandidate | null {
     const row = this.db

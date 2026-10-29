@@ -12,14 +12,23 @@ import type { FollowUpRepository } from '../database/repositories/followup.repos
 import type { MessageRecord } from '../../shared/types/outreach';
 import type { ProspectRecord } from '../../shared/types/prospect';
 import type { ReplyCandidate, ReplyQueueStats } from '../../shared/types/replies';
+import type { SuggestionFailureCode } from '../../shared/types/approvals';
 import { OUTREACH_ACTIONS } from '../../shared/constants/app';
-import { AppError, ConfigurationError, GroqError, NotFoundError, describeError } from '../errors';
+import { ConfigurationError, GroqError, NotFoundError } from '../errors';
 import { REPLY_SYSTEM, buildReplyPrompt } from '../groq/prompts/reply';
 import { inboundFingerprint } from '../linkedin/reply-thread-check';
 import { computeSendFingerprint } from '../outreach/send-fingerprint';
 import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
 import { classifyInbound, mayAutoSend, type ReplyClassification } from './reply-intent';
 import { validateReply } from './reply-validation';
+import { isRetryableGeneration, suggestionFailureOf } from './suggestion-failure';
+
+/** Outcome of an operator-requested (or automatic) suggestion for an approval. */
+export type SuggestionResult =
+  | { ok: true; message: MessageRecord }
+  | { ok: false; code: SuggestionFailureCode; detail: string; attempts: number };
+
+type GenerationResult = { ok: true; reply: string; reasoningSummary: string } | { ok: false; code: SuggestionFailureCode; detail: string; attempts: number; error: unknown };
 
 /** Strict Groq contract for a reply. */
 export const ReplyDraftSchema = z
@@ -45,10 +54,12 @@ export interface InboundReplyServiceDeps {
 }
 
 /**
- * Automatic replies to inbound LinkedIn messages: detection, reconciliation,
- * classification and drafting. It NEVER touches a browser and never sends -
- * sending is `OutboundSendService.sendReply`, i.e. exactly the same guarded,
- * stabilised composer path every other outbound message uses.
+ * Replies to inbound LinkedIn messages: detection, reconciliation,
+ * classification and drafting. It NEVER touches a browser and never sends.
+ * A reply to a contact who has responded is only ever sent by an explicit
+ * operator action (`OutboundSendService.sendReply(id, 'manual')`, the same
+ * guarded, stabilised composer path every other outbound message uses); the
+ * scheduler cannot send one.
  *
  * The pipeline:
  *   detect an unanswered inbound (from the settled history the classification
@@ -57,11 +68,11 @@ export interface InboundReplyServiceDeps {
  *   -> reconcile: an inbound that the operator answered on LinkedIn by hand is
  *      closed as handled and never answered again
  *   -> classify intent by rule (opt-out, sensitive, unsupported fact, ...)
- *   -> AUTO_REPLY or REQUIRE_APPROVAL
+ *   -> AUTO_REPLY (safe to draft) or REQUIRE_APPROVAL (a person answers)
  *   -> generate ONE reply with the recent settled conversation as context
  *   -> validate deterministically; bounded regeneration
- *   -> the scheduler hands the drafted reply to the guarded send path at the
- *      next eligible global pacing slot
+ *   -> the drafted reply waits for an operator's approval; nothing is sent
+ *      automatically
  *
  * Every step that cannot be proven safe routes to review instead of sending.
  */
@@ -132,7 +143,8 @@ export class InboundReplyService {
   reconcile(candidateId: number): { stillActionable: boolean; reason: string } {
     const candidate = this.deps.replies.get(candidateId);
     if (!candidate) return { stillActionable: false, reason: 'The reply candidate no longer exists.' };
-    if (candidate.status !== 'CANDIDATE' && candidate.status !== 'DRAFTED') return { stillActionable: false, reason: `The reply candidate is ${candidate.status}.` };
+    // Parked (REQUIRES_REVIEW) and cleanly failed replies are still unanswered: an operator may still answer them.
+    if (!['CANDIDATE', 'DRAFTED', 'REQUIRES_REVIEW', 'FAILED'].includes(candidate.status)) return { stillActionable: false, reason: `The reply candidate is ${candidate.status}.` };
     const prospect = this.deps.prospects.get(candidate.prospectId);
     if (!prospect) return { stillActionable: false, reason: 'The prospect no longer exists.' };
     if (prospect.doNotContact) {
@@ -192,11 +204,6 @@ export class InboundReplyService {
     return this.deps.replies.listByStatus('CANDIDATE', limit * 4).filter((c) => isMember(c.prospectId)).slice(0, limit);
   }
 
-  /** The drafted reply the scheduler should send next, if any (oldest inbound first). */
-  nextSendable(isMember: (prospectId: number) => boolean): ReplyCandidate | null {
-    return this.deps.replies.listByStatus('DRAFTED', 50).find((c) => c.decisionMode === 'AUTO_REPLY' && isMember(c.prospectId)) ?? null;
-  }
-
   stats(): ReplyQueueStats {
     return this.deps.replies.stats();
   }
@@ -207,7 +214,7 @@ export class InboundReplyService {
    * `autoReplyMaxDraftAttempts` rejected generations the candidate is parked
    * REQUIRES_REVIEW, so a model that keeps failing validation can never loop.
    */
-  async draft(candidateId: number): Promise<MessageRecord | null> {
+  async draft(candidateId: number, opts: { forApproval?: boolean } = {}): Promise<MessageRecord | null> {
     const candidate = this.deps.replies.get(candidateId);
     if (!candidate) throw new NotFoundError(`Reply candidate #${candidateId} was not found.`);
     const prospect = this.deps.prospects.get(candidate.prospectId);
@@ -225,20 +232,71 @@ export class InboundReplyService {
       this.applyOptOut(prospect, candidate, classification);
       return null;
     }
-    if (!mayAutoSend(classification)) {
+    // Without an explicit operator request, messages that need a person get no AI text (they are parked). When the
+    // operator asks for a suggestion on the approval screen, one is generated - it is only ever sent after approval.
+    if (!mayAutoSend(classification) && !opts.forApproval) {
       this.park(prospect, candidate, classification.reason);
       return null;
     }
     if (candidate.draftAttempts >= s.autoReplyMaxDraftAttempts) {
-      this.park(prospect, candidate, `Reply generation failed validation ${candidate.draftAttempts} time(s); it will not be retried automatically.`);
+      this.park(prospect, candidate, `${candidate.draftAttempts} reply generation attempt(s) produced no usable reply; it will not be retried automatically.`);
       return null;
     }
 
+    const result = await this.generate(prospect, candidate, classification, s.autoReplyMaxDraftAttempts - candidate.draftAttempts, Boolean(opts.forApproval));
+    if (result.ok) return this.persistDraft(prospect, candidate, classification, result.reply, result.reasoningSummary);
+    if (!isRetryableGeneration(result.code)) {
+      // A model/config outage is not the prospect's fault: leave the candidate for a later cycle.
+      throw result.error instanceof ConfigurationError || result.error instanceof GroqError ? result.error : new GroqError(result.detail);
+    }
+    // Every bounded attempt produced nothing usable: a person decides.
+    this.park(prospect, this.deps.replies.get(candidate.id) ?? candidate, `No usable reply was generated in ${s.autoReplyMaxDraftAttempts} attempt(s) (last: ${result.code}); it will not be retried automatically.`);
+    return null;
+  }
+
+  /**
+   * A suggestion for the approval screen (asked for by the operator, or tried
+   * once automatically when an approval opens without one). Never sends and
+   * never parks: on failure the candidate stays as it is and the caller gets
+   * the failure category to show. Each request is bounded on its own
+   * (autoReplyMaxDraftAttempts model calls), so earlier failed attempts never
+   * lock the operator out of trying again.
+   */
+  async suggestForApproval(candidateId: number): Promise<SuggestionResult> {
+    const candidate = this.deps.replies.get(candidateId);
+    if (!candidate) throw new NotFoundError(`Reply candidate #${candidateId} was not found.`);
+    const prospect = this.deps.prospects.get(candidate.prospectId);
+    if (!prospect) throw new NotFoundError(`Prospect #${candidate.prospectId} was not found.`);
+    const fresh = this.reconcile(candidateId);
+    if (!fresh.stillActionable) return { ok: false, code: 'NOT_ANSWERABLE', detail: fresh.reason, attempts: 0 };
+
+    const persona = this.deps.persona.getPersona();
+    const classification = classifyInbound(candidate.inboundText, { supportsPricing: /price|pricing|cost|aed|usd|fee/i.test(persona.rawPersonaText ?? '') });
+    this.deps.replies.setClassification(candidate.id, classification.intent, classification.mode);
+    if (classification.intent === 'OPT_OUT') {
+      this.applyOptOut(prospect, candidate, classification);
+      return { ok: false, code: 'NOT_ANSWERABLE', detail: 'The contact asked not to be contacted; no reply will be suggested or sent.', attempts: 0 };
+    }
+    const result = await this.generate(prospect, candidate, classification, this.deps.settings.get('autoReplyMaxDraftAttempts'), true);
+    if (result.ok) return { ok: true, message: this.persistDraft(prospect, this.deps.replies.get(candidate.id) ?? candidate, classification, result.reply, result.reasoningSummary) };
+    return { ok: false, code: result.code, detail: result.detail, attempts: result.attempts };
+  }
+
+  /**
+   * Up to `maxAttempts` model calls. Unusable output (empty, wrong format,
+   * rejected by validation) is retried with the problem fed back; a service
+   * or configuration failure stops at once. Every failed call is counted on
+   * the candidate and logged with its category. Nothing is persisted here.
+   */
+  private async generate(prospect: ProspectRecord, candidate: ReplyCandidate, classification: ReplyClassification, maxAttempts: number, operatorRequested: boolean): Promise<GenerationResult> {
+    const s = this.deps.settings.getAll();
+    const persona = this.deps.persona.getPersona();
     const conversation = this.recentConversation(prospect.id, s.autoReplyHistoryMessages);
     const previousOutbound = conversation.filter((m) => m.direction === 'outbound').map((m) => m.text);
     const problems: string[] = [];
+    let last: Extract<GenerationResult, { ok: false }> = { ok: false, code: 'AI_ERROR', detail: 'No attempt was made.', attempts: 0, error: null };
 
-    for (let attempt = candidate.draftAttempts; attempt < s.autoReplyMaxDraftAttempts; attempt++) {
+    for (let attempt = 0; attempt < Math.max(0, maxAttempts); attempt++) {
       let draft: ReplyDraft;
       try {
         const { data } = await this.deps.groq.generateStructured(ReplyDraftSchema, buildReplyPrompt({
@@ -249,21 +307,22 @@ export class InboundReplyService {
           intent: classification.intent,
           maxChars: s.firstMessageMaxChars,
           allowEmoji: s.firstMessageAllowEmoji,
-          previousProblems: problems
+          previousProblems: problems,
+          operatorRequested
         }), { system: REPLY_SYSTEM, temperature: 0.4 });
         draft = data;
       } catch (err) {
         this.deps.replies.recordDraftAttempt(candidate.id);
-        if (err instanceof ConfigurationError || err instanceof GroqError) {
-          // A model/config outage is not the prospect's fault: leave the candidate for a later cycle.
-          this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.REPLY_DRAFT_REJECTED, `Could not generate a reply to ${this.who(prospect)}: ${describeError(err)}`, {
-            entityType: 'prospect',
-            entityId: String(prospect.id),
-            metadata: { prospectId: prospect.id, replyCandidateId: candidate.id, error: describeError(err) }
-          });
-          throw err instanceof AppError ? err : new GroqError(describeError(err));
-        }
-        throw err;
+        const failure = suggestionFailureOf(err);
+        last = { ok: false, code: failure.code, detail: failure.detail, attempts: attempt + 1, error: err };
+        this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.REPLY_DRAFT_REJECTED, `Could not generate a reply to ${this.who(prospect)} (${failure.code}): ${failure.detail}`, {
+          entityType: 'prospect',
+          entityId: String(prospect.id),
+          metadata: { prospectId: prospect.id, replyCandidateId: candidate.id, code: failure.code, error: failure.detail, attempt: attempt + 1, operatorRequested }
+        });
+        if (!isRetryableGeneration(failure.code)) return last;
+        problems.push(failure.code === 'AI_EMPTY_RESPONSE' ? 'The previous "message" was empty. Write a non-empty reply.' : 'The previous response was not the required JSON object.');
+        continue;
       }
 
       const validation = validateReply({
@@ -277,20 +336,17 @@ export class InboundReplyService {
       if (!validation.ok) {
         this.deps.replies.recordDraftAttempt(candidate.id);
         problems.push(...validation.codes);
+        last = { ok: false, code: 'VALIDATION_REJECTED', detail: `Rejected by the safety checks: ${validation.codes.join(', ')}.`, attempts: attempt + 1, error: null };
         this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.REPLY_DRAFT_REJECTED, `Generated reply to ${this.who(prospect)} rejected by validation (${validation.codes.join(', ')}); nothing was sent.`, {
           entityType: 'prospect',
           entityId: String(prospect.id),
-          metadata: { prospectId: prospect.id, replyCandidateId: candidate.id, codes: validation.codes, attempt: attempt + 1 }
+          metadata: { prospectId: prospect.id, replyCandidateId: candidate.id, codes: validation.codes, attempt: attempt + 1, operatorRequested }
         });
         continue;
       }
-
-      return this.persistDraft(prospect, candidate, classification, validation.reply, draft.reasoningSummary);
+      return { ok: true, reply: validation.reply, reasoningSummary: draft.reasoningSummary };
     }
-
-    // Every bounded attempt failed validation: a person decides.
-    this.park(prospect, this.deps.replies.get(candidate.id) ?? candidate, `No reply passed validation in ${s.autoReplyMaxDraftAttempts} attempt(s); it will not be retried automatically.`);
-    return null;
+    return last;
   }
 
   private persistDraft(prospect: ProspectRecord, candidate: ReplyCandidate, classification: ReplyClassification, reply: string, reasoningSummary: string): MessageRecord {
@@ -314,7 +370,7 @@ export class InboundReplyService {
       })
     });
     this.deps.replies.attachDraft(candidate.id, row.id);
-    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.REPLY_DRAFTED, `Drafted an automatic reply to ${this.who(prospect)} (${classification.intent}). ${classification.mode === 'AUTO_REPLY' ? 'Queued for automatic paced sending after send-time verification.' : 'Waiting for operator approval.'}`, {
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.REPLY_DRAFTED, `Drafted a reply to ${this.who(prospect)} (${classification.intent}). Waiting for operator approval; replies are never sent automatically.`, {
       entityType: 'prospect',
       entityId: String(prospect.id),
       metadata: { prospectId: prospect.id, replyCandidateId: candidate.id, messageId: row.id, intent: classification.intent, decisionMode: classification.mode, chars: reply.length }

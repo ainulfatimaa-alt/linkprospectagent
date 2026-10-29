@@ -10,6 +10,11 @@ import { registerProspectsIpc } from './prospects.ipc';
 import { registerOutreachIpc, registerSchedulerIpc } from './outreach.ipc';
 import { registerConnectionsIpc } from './connections.ipc';
 import { registerCampaignsIpc } from './campaigns.ipc';
+import { registerApprovalsIpc } from './approvals.ipc';
+import { registerWhatsAppIpc } from './whatsapp.ipc';
+import { registerDiscoveryIpc } from './discovery.ipc';
+import { registerSocialIpc } from './social.ipc';
+import { registerResearchIpc } from './research.ipc';
 
 /** Registers every IPC handler. This is the complete list of what the renderer can call. */
 export function registerAllIpc(ctx: AppContext): void {
@@ -25,4 +30,9 @@ export function registerAllIpc(ctx: AppContext): void {
   registerSchedulerIpc(ctx);
   registerConnectionsIpc(ctx);
   registerCampaignsIpc(ctx);
+  registerApprovalsIpc(ctx);
+  registerWhatsAppIpc(ctx);
+  registerDiscoveryIpc(ctx);
+  registerSocialIpc(ctx);
+  registerResearchIpc(ctx);
 }

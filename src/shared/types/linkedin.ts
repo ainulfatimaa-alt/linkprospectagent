@@ -60,4 +60,8 @@ export interface LinkedInSessionStatus {
   automationPausedSetting: boolean;
   /** Last user-facing error from a browser operation, if any. */
   lastError: string | null;
+  /** Set when a browser operation timed out (the page did not respond); cleared by the next successful check. */
+  unresponsiveSince?: string | null;
+  /** A browser operation (check / pre-send verify / login) is running right now. */
+  operationInProgress?: boolean;
 }

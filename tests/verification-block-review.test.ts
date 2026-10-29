@@ -89,7 +89,7 @@ describe('a verification block parks the prospect for review instead of being re
   });
 
   it('every browser verification code parks the prospect (first messages only); transient blocks and challenge states do not', async () => {
-    expect([...VERIFICATION_BLOCK_CODES].sort()).toEqual(['COMPOSER_NOT_EMPTY', 'CONVERSATION_MISMATCH', 'EXISTING_CONVERSATION', 'INVALID_PROFILE_URL', 'NO_EXISTING_CONVERSATION', 'RECIPIENT_MISMATCH']);
+    expect([...VERIFICATION_BLOCK_CODES].sort()).toEqual(['COMPOSER_NOT_EMPTY', 'CONVERSATION_EMPTY_UNVERIFIED', 'CONVERSATION_MISMATCH', 'EXISTING_CONVERSATION', 'INVALID_PROFILE_URL', 'NO_EXISTING_CONVERSATION', 'RECIPIENT_MISMATCH']);
     const id = await prospectWithDraft(h);
 
     // RECIPIENT_MISMATCH: parked.

@@ -14,6 +14,13 @@ import type { LinkedInAccountState, LinkedInAccountStateResult } from '../../sha
 export type { LinkedInAccountState, LinkedInAccountStateResult };
 
 import type { SendBlockReason, SendFailureCode, SendMode, SendUncertainCode } from '../../shared/types/outreach';
+import type { ThreadHistoryOutcome } from '../linkedin/thread-settle';
+import type { FacebookGroupOutcome, FacebookStateResult } from '../../shared/types/facebook';
+import type { RawFacebookArticle } from '../facebook/facebook-page';
+import type { SocialStateResult, SourceReadOutcome } from '../../shared/types/social';
+import type { ResearchPlan, ResearchSourceCandidate } from '../../shared/types/research';
+import type { DiscoverySource } from '../../shared/types/discovery';
+import type { NormalizedPost } from '../discovery/lead-classifier';
 
 /** What the provider must verify before it types anything. */
 export interface LinkedInSendTarget {
@@ -124,16 +131,15 @@ export interface LinkedInThreadMessage {
 }
 
 /**
- * Result of reading the thread with one connection. `found=false` with
- * ok=true means an empty/no thread. `settled=false` means an empty result
- * could NOT be confirmed stable within the bounded settle window (see
- * settleThreadHistory) and MUST NOT be treated as proof of "never
- * contacted" - callers should classify it UNCLEAR, never NEVER_CONTACTED.
- * `settled` is always true when `found` is true (finding messages is
- * decisive on its own). Never throws.
+ * Result of reading the thread with one connection. `emptiness` is what the
+ * settled read proves (see thread-settle.ts): only EXISTING_CONVERSATION and
+ * EMPTY_VERIFIED are trustworthy. An EMPTY_OBSERVED or UNKNOWN read MUST NOT
+ * be treated as proof of "never contacted" - callers classify it UNCLEAR
+ * (review), never NEVER_CONTACTED. `settled` is true exactly for the two
+ * trustworthy outcomes; `found` is true when messages were read. Never throws.
  */
 export type LinkedInConversationHistory = (
-  | { ok: true; found: boolean; settled: boolean; /** Settle polls the read took (audit: 1 = decisive/first read, 2+ = stable-empty confirmation, deadline hit when settled=false). */ pollsUsed: number; threadUrl: string | null; participantName: string | null; messages: LinkedInThreadMessage[]; displayTimeZone: string | null; accountState: LinkedInAccountState }
+  | { ok: true; found: boolean; settled: boolean; emptiness: ThreadHistoryOutcome; /** Settle polls the read took (audit: 1 = decisive first read; an empty thread is watched for the whole settle window). */ pollsUsed: number; threadUrl: string | null; participantName: string | null; messages: LinkedInThreadMessage[]; displayTimeZone: string | null; accountState: LinkedInAccountState }
   | { ok: false; code: SendBlockReason | SendFailureCode; accountState: LinkedInAccountState; message: string }
 ) & {
   /** Diagnostic step trace of the read (same bounded, secret-free format as a send trace). Optional: fakes may omit it. */
@@ -224,10 +230,139 @@ export interface WhatsAppInboundCommand {
   receivedAt: string;
 }
 
+/**
+ * NOT_AVAILABLE: no linked-device provider is installed in this build (see
+ * docs: WhatsApp's terms do not offer a supported QR-linked automation API,
+ * so adding one is a deliberate client decision). The other states describe a
+ * provider that is present.
+ */
+export type WhatsAppConnectionState = 'NOT_AVAILABLE' | 'DISCONNECTED' | 'QR_REQUIRED' | 'CONNECTING' | 'CONNECTED' | 'ERROR';
+
+export interface WhatsAppConnectionStatus {
+  state: WhatsAppConnectionState;
+  /** Human explanation; never contains session material. */
+  detail: string;
+  /** A QR code image (data: URL) to scan with the phone while state is QR_REQUIRED. Display only, never stored. */
+  qrDataUrl: string | null;
+  /** Masked number of the linked account, when connected. */
+  account: string | null;
+  updatedAt: string;
+}
+
 export interface WhatsAppProvider {
   readonly name: string;
-  send(message: WhatsAppOutboundMessage): Promise<{ status: 'sent' | 'failed'; externalMessageId?: string | null }>;
+  status(): WhatsAppConnectionStatus;
+  /** Start linking / reconnect from a saved session. Never throws; progress is reported through onStatus. */
+  connect(): Promise<WhatsAppConnectionStatus>;
+  /** Close the session (the saved session may be kept for reconnection unless `forget`). */
+  disconnect(forget?: boolean): Promise<WhatsAppConnectionStatus>;
+  onStatus(listener: (status: WhatsAppConnectionStatus) => void): void;
+  send(message: WhatsAppOutboundMessage): Promise<{ status: 'sent' | 'failed'; externalMessageId?: string | null; error?: string }>;
   onCommand(handler: (command: WhatsAppInboundCommand) => Promise<void>): void;
+}
+
+// ---------------------------------------------------------------------------
+// Social research in the operator's own signed-in browser sessions
+// ---------------------------------------------------------------------------
+
+/**
+ * The session part of every social research browser: a dedicated, visible
+ * profile the operator signs in to by hand. Nothing here can post, message,
+ * follow, join or react.
+ */
+export interface SocialSessionProvider {
+  readonly name: string;
+  isBrowserOpen(): boolean;
+  /** Open (or focus) the window on the platform's normal sign-in page (or home, when already signed in). */
+  openLogin(): Promise<SocialStateResult>;
+  getAccountState(options?: { navigate?: boolean }): Promise<SocialStateResult>;
+  close(): Promise<void>;
+}
+
+export interface SocialReadOptions {
+  /** Stop after this many posts have been looked at. */
+  maxPosts: number;
+  /** Fixed pause after each page load or scroll (plain pacing, no randomization). */
+  pauseMs: number;
+  /** Posts older than this are not opened when the listing already shows their date. */
+  sinceIso: string;
+  now: Date;
+  timeZone: string;
+  /** Checked between steps; true ends the read with outcome STOPPED. */
+  shouldStop: () => boolean;
+  onProgress?: (postsSeen: number) => void;
+}
+
+export interface SocialReadResult {
+  outcome: SourceReadOutcome;
+  state: SocialStateResult;
+  /** Normalized posts that were read (scope filtering happens in the research service). */
+  posts: NormalizedPost[];
+  /** Posts looked at, including ones too short to keep. */
+  seen: number;
+  detail: string | null;
+}
+
+/** A read-only research browser for one platform (Instagram, Reddit). */
+export interface SocialResearchProvider extends SocialSessionProvider {
+  /** Read one configured source (an account, hashtag, subreddit or search) as the signed-in operator sees it. */
+  readSource(source: Pick<DiscoverySource, 'kind' | 'target' | 'query'>, options: SocialReadOptions): Promise<SocialReadResult>;
+  /** Find sources for a research plan on the platform's own search pages (read-only). Optional: not every provider can. */
+  discoverSources?(plan: ResearchPlan, options: SourceDiscoveryOptions): Promise<SourceDiscoveryRead>;
+}
+
+export interface SourceDiscoveryOptions {
+  /** Fixed pause between search pages. */
+  pauseMs: number;
+  shouldStop: () => boolean;
+}
+
+/** What a platform's own search pages showed. Candidates are places to look, never proof of leads. */
+export interface SourceDiscoveryRead {
+  outcome: SourceReadOutcome;
+  state: SocialStateResult;
+  candidates: ResearchSourceCandidate[];
+  detail: string | null;
+}
+
+/** Source discovery for one platform (wired from its browser provider). */
+export interface SourceDiscoveryProvider {
+  discoverSources(plan: ResearchPlan, options: SourceDiscoveryOptions): Promise<SourceDiscoveryRead>;
+}
+
+// ---------------------------------------------------------------------------
+// Facebook group research (operator's own signed-in browser session)
+// ---------------------------------------------------------------------------
+
+export interface FacebookGroupReadOptions {
+  /** Stop after this many top-level posts have been seen. */
+  maxPosts: number;
+  /** Upper bound on feed scrolls (each followed by a fixed pause). */
+  maxScrolls: number;
+  /** Fixed pause after each scroll so the feed can load (plain pacing, no randomization). */
+  scrollPauseMs: number;
+  /** Checked between steps; true ends the read with outcome STOPPED. */
+  shouldStop: () => boolean;
+  onProgress?: (postsSeen: number) => void;
+}
+
+export interface FacebookGroupReadResult {
+  outcome: FacebookGroupOutcome;
+  state: FacebookStateResult;
+  articles: RawFacebookArticle[];
+  detail: string | null;
+}
+
+/**
+ * Read-only Facebook access through a dedicated, visible, signed-in browser
+ * profile. There is deliberately no method that posts, comments, reacts,
+ * messages, joins a group or sends a friend request.
+ */
+export interface FacebookProvider extends SocialSessionProvider {
+  /** Open one group's feed and read the posts it shows, scrolling a bounded number of times. */
+  readGroupPosts(groupId: string, options: FacebookGroupReadOptions): Promise<FacebookGroupReadResult>;
+  /** Search Facebook's own group search for the plan's terms (read-only: never joins). Optional. */
+  discoverSources?(plan: ResearchPlan, options: SourceDiscoveryOptions): Promise<SourceDiscoveryRead>;
 }
 
 // ---------------------------------------------------------------------------

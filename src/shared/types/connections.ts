@@ -58,6 +58,8 @@ export interface ConnectionRecord {
   historySyncedAt: string | null;
   /** True when this classification came from the settled history reader (thread-settle.ts). False = classified by the pre-fix racy reader; a NEVER_CONTACTED state here must not be trusted as Stage-0 eligible without re-verification (the prospect is parked requiresReview). */
   historyVerifiedSettled: boolean;
+  /** NEVER_CONTACTED classified from a positively verified empty thread (compose evidence). False for every legacy row. */
+  emptyEvidenceVerified: boolean;
   createdAt: string;
   updatedAt: string;
 }

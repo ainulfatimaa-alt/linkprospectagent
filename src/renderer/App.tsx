@@ -3,10 +3,12 @@ import { AppLayout } from './components/layout/AppLayout';
 import { Dashboard } from './pages/Dashboard';
 import { Conversations } from './pages/linkedin/Conversations';
 import { ExistingConnections } from './pages/linkedin/ExistingConnections';
-import { Content } from './pages/linkedin/Content';
-import { PostingCalendar } from './pages/linkedin/PostingCalendar';
 import { NewCompanies } from './pages/intelligence/NewCompanies';
 import { PropertyLeads } from './pages/intelligence/PropertyLeads';
+import { Discovery } from './pages/intelligence/Discovery';
+import { SocialResearch } from './pages/intelligence/SocialResearch';
+import { AiResearch } from './pages/intelligence/AiResearch';
+import { Reports } from './pages/Reports';
 import { Approvals } from './pages/Approvals';
 import { PersonaPage } from './pages/Persona';
 import { Activity } from './pages/Activity';
@@ -27,10 +29,16 @@ export function App(): JSX.Element {
           <Route path="/campaigns/:id" element={<CampaignDetail />} />
           <Route path="/linkedin/conversations" element={<Conversations />} />
           <Route path="/linkedin/connections" element={<ExistingConnections />} />
-          <Route path="/linkedin/content" element={<Content />} />
-          <Route path="/linkedin/posting-calendar" element={<PostingCalendar />} />
-          <Route path="/intelligence/new-companies" element={<NewCompanies />} />
-          <Route path="/intelligence/property-leads" element={<PropertyLeads />} />
+          <Route path="/leads/real-estate" element={<PropertyLeads />} />
+          <Route path="/leads/new-business" element={<NewCompanies />} />
+          <Route path="/intelligence/new-companies" element={<Navigate to="/leads/new-business" replace />} />
+          <Route path="/intelligence/property-leads" element={<Navigate to="/leads/real-estate" replace />} />
+          <Route path="/research" element={<AiResearch />} />
+          <Route path="/intelligence/discovery" element={<Discovery />} />
+          <Route path="/intelligence/facebook" element={<SocialResearch key="facebook" platform="facebook" />} />
+          <Route path="/intelligence/instagram" element={<SocialResearch key="instagram" platform="instagram" />} />
+          <Route path="/intelligence/reddit" element={<SocialResearch key="reddit" platform="reddit" />} />
+          <Route path="/reports" element={<Reports />} />
           <Route path="/approvals" element={<Approvals />} />
           <Route path="/persona" element={<PersonaPage />} />
           <Route path="/activity" element={<Activity />} />

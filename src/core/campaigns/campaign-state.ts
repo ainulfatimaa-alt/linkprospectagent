@@ -25,6 +25,8 @@ export interface MemberStateInput {
   /** The campaign auto-sends no-reply follow-ups (requireApprovalAfterFirstMessage = false): a DRAFTED follow-up is QUEUED, not waiting for approval. */
   followUpAutoSend: boolean;
   conversationStatus: 'open' | 'awaiting_reply' | 'awaiting_approval' | 'paused' | 'closed' | null;
+  /** Messages are already recorded with this prospect (inbound, imported or sent outbound). */
+  hasRecordedHistory?: boolean;
 }
 
 export interface MemberStateResult {
@@ -49,6 +51,7 @@ export function deriveMemberState(i: MemberStateInput): MemberStateResult {
       // Classified as already messaged outside the app but the prospect stage was not advanced: never send a "first" message.
       return { state: 'NEEDS_REVIEW', reason: 'History shows an earlier outbound message; stage is inconsistent.' };
     }
+    if (i.hasRecordedHistory) return { state: 'NEEDS_REVIEW', reason: 'Messages with this contact are already recorded; a first message is not appropriate.' };
     if (i.firstMessageStatus === 'rejected') return { state: 'NEEDS_REVIEW', reason: 'The last draft was rejected. Generate a fresh draft to continue.' };
     if (i.firstMessageStatus === 'failed') return { state: 'NEEDS_REVIEW', reason: 'The last send failed; review and re-send or regenerate.' };
     if (i.firstMessageStatus === 'draft') return { state: 'QUEUED', reason: 'Draft ready; waiting for its turn.' };

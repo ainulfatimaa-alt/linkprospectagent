@@ -92,6 +92,76 @@ const api: LinkProspectApi = {
     markEligible: (connectionId) => ipcRenderer.invoke(IPC.connections.markEligible, { connectionId }),
     getConversationSummary: (connectionId) => ipcRenderer.invoke(IPC.connections.getConversationSummary, { connectionId })
   },
+  approvals: {
+    list: (query) => ipcRenderer.invoke(IPC.approvals.list, query),
+    get: (approvalId) => ipcRenderer.invoke(IPC.approvals.get, { approvalId }),
+    stats: () => ipcRenderer.invoke(IPC.approvals.stats),
+    approve: (approvalId) => ipcRenderer.invoke(IPC.approvals.approve, { approvalId }),
+    edit: (approvalId, text) => ipcRenderer.invoke(IPC.approvals.edit, { approvalId, text }),
+    reject: (approvalId, reason) => ipcRenderer.invoke(IPC.approvals.reject, { approvalId, reason }),
+    send: (approvalId) => ipcRenderer.invoke(IPC.approvals.send, { approvalId }),
+    retry: (approvalId) => ipcRenderer.invoke(IPC.approvals.retry, { approvalId }),
+    generateSuggestion: (approvalId) => ipcRenderer.invoke(IPC.approvals.generateSuggestion, { approvalId })
+  },
+  whatsapp: {
+    getStatus: () => ipcRenderer.invoke(IPC.whatsapp.getStatus),
+    connect: () => ipcRenderer.invoke(IPC.whatsapp.connect),
+    disconnect: (forget) => ipcRenderer.invoke(IPC.whatsapp.disconnect, forget === undefined ? undefined : { forget }),
+    log: () => ipcRenderer.invoke(IPC.whatsapp.log)
+  },
+  research: {
+    overview: () => ipcRenderer.invoke(IPC.research.overview),
+    previewPlan: (prompt) => ipcRenderer.invoke(IPC.research.previewPlan, { prompt }),
+    createRun: (input) => ipcRenderer.invoke(IPC.research.createRun, input),
+    get: (runId) => ipcRenderer.invoke(IPC.research.get, runId),
+    updatePlan: (input) => ipcRenderer.invoke(IPC.research.updatePlan, input),
+    discoverSources: (input) => ipcRenderer.invoke(IPC.research.discoverSources, input),
+    setSourceSelected: (input) => ipcRenderer.invoke(IPC.research.setSourceSelected, input),
+    start: (input) => ipcRenderer.invoke(IPC.research.start, input),
+    stop: () => ipcRenderer.invoke(IPC.research.stop),
+    cancel: (runId) => ipcRenderer.invoke(IPC.research.cancel, runId),
+    saveDaily: (input) => ipcRenderer.invoke(IPC.research.saveDaily, input),
+    setSavedEnabled: (input) => ipcRenderer.invoke(IPC.research.setSavedEnabled, input),
+    updateSaved: (input) => ipcRenderer.invoke(IPC.research.updateSaved, input),
+    chooseFolder: () => ipcRenderer.invoke(IPC.research.chooseFolder),
+    deleteSaved: (savedId) => ipcRenderer.invoke(IPC.research.deleteSaved, savedId)
+  },
+  social: {
+    connections: () => ipcRenderer.invoke(IPC.social.connections),
+    overview: (platform) => ipcRenderer.invoke(IPC.social.overview, { platform }),
+    openLogin: (platform) => ipcRenderer.invoke(IPC.social.openLogin, { platform }),
+    checkConnection: (platform) => ipcRenderer.invoke(IPC.social.checkConnection, { platform }),
+    closeBrowser: (platform) => ipcRenderer.invoke(IPC.social.closeBrowser, { platform }),
+    disconnect: (platform) => ipcRenderer.invoke(IPC.social.disconnect, { platform }),
+    startResearch: (platform, taskId) => ipcRenderer.invoke(IPC.social.startResearch, taskId === undefined ? { platform } : { platform, taskId }),
+    stopResearch: (platform) => ipcRenderer.invoke(IPC.social.stopResearch, { platform }),
+    cancelTask: (platform, taskId) => ipcRenderer.invoke(IPC.social.cancelTask, { platform, taskId })
+  },
+  discovery: {
+    overview: () => ipcRenderer.invoke(IPC.discovery.overview),
+    addSource: (input) => ipcRenderer.invoke(IPC.discovery.addSource, input),
+    updateSource: (sourceId, fields) => ipcRenderer.invoke(IPC.discovery.updateSource, { sourceId, ...fields }),
+    removeSource: (sourceId) => ipcRenderer.invoke(IPC.discovery.removeSource, { sourceId }),
+    runNow: () => ipcRenderer.invoke(IPC.discovery.runNow),
+    listJobs: (limit) => ipcRenderer.invoke(IPC.discovery.listJobs, limit ? { limit } : undefined),
+    importPosts: (items) => ipcRenderer.invoke(IPC.discovery.importPosts, { items }),
+    importCsv: (csv) => ipcRenderer.invoke(IPC.discovery.importCsv, { csv }),
+    propertyLeads: (filter) => ipcRenderer.invoke(IPC.discovery.propertyLeads, filter ?? {}),
+    businessLeads: (filter) => ipcRenderer.invoke(IPC.discovery.businessLeads, filter ?? {}),
+    setLeadStatus: (kind, leadId, status) => ipcRenderer.invoke(IPC.discovery.setLeadStatus, { kind, leadId, status })
+  },
+  reports: {
+    exportExcel: (filter) => ipcRenderer.invoke(IPC.reports.exportExcel, filter ?? {}),
+    reveal: (path) => ipcRenderer.invoke(IPC.reports.reveal, { path })
+  },
+  secrets: {
+    status: () => ipcRenderer.invoke(IPC.secrets.status),
+    set: (name, value) => ipcRenderer.invoke(IPC.secrets.set, { name, value }),
+    clear: (name) => ipcRenderer.invoke(IPC.secrets.clear, { name })
+  },
+  backup: {
+    create: () => ipcRenderer.invoke(IPC.backup.create)
+  },
   followups: {
     list: (query) => ipcRenderer.invoke(IPC.followups.list, query),
     getDetail: (candidateId) => ipcRenderer.invoke(IPC.followups.getDetail, { candidateId }),

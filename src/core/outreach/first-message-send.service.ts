@@ -27,6 +27,7 @@ import { SendLock } from './send-lock';
 export const VERIFICATION_BLOCK_CODES: ReadonlySet<SendBlockReason> = new Set<SendBlockReason>([
   'EXISTING_CONVERSATION',
   'NO_EXISTING_CONVERSATION',
+  'CONVERSATION_EMPTY_UNVERIFIED',
   'CONVERSATION_MISMATCH',
   'RECIPIENT_MISMATCH',
   'COMPOSER_NOT_EMPTY',
@@ -136,6 +137,12 @@ export class OutboundSendService {
    * FAILED / UNCERTAIN semantics. There is no reply-specific click path.
    */
   async sendReply(replyCandidateId: number, trigger: SendTrigger): Promise<FirstMessageSendResult> {
+    // A reply after the contact responded needs an operator's approval: an automatic trigger is refused before the
+    // lock, the session check or the browser are touched (the pre-send policy refuses it again on its own).
+    if (trigger !== 'manual') {
+      const candidate = this.deps.replies.get(replyCandidateId);
+      return this.blocked('REPLY', candidate?.prospectId ?? 0, null, 'REPLY_REQUIRES_APPROVAL', BLOCK_MESSAGE.REPLY_REQUIRES_APPROVAL, trigger, null);
+    }
     return this.run('REPLY', trigger, (): LoadedJob => {
       const replyCandidate = this.deps.replies.get(replyCandidateId);
       if (!replyCandidate) return { error: this.blocked('REPLY', 0, null, 'PROSPECT_NOT_FOUND', 'Reply candidate not found.', trigger, null) };
@@ -157,25 +164,30 @@ export class OutboundSendService {
     if (message.status !== 'uncertain') throw new ValidationError('Only UNCERTAIN messages can be resolved manually.');
     const prospect = this.deps.prospects.get(message.prospectId);
     if (!prospect) throw new NotFoundError(`Prospect #${message.prospectId} was not found.`);
-    const candidate = message.candidateId ? this.deps.followUps.get(message.candidateId) : null;
-    const mode: SendMode = message.messageType === 'followup' ? 'FOLLOW_UP' : 'FIRST_MESSAGE';
+    const mode: SendMode = message.messageType === 'followup' ? 'FOLLOW_UP' : message.messageType === 'reply' ? 'REPLY' : 'FIRST_MESSAGE';
+    const candidate = mode === 'FOLLOW_UP' && message.candidateId ? this.deps.followUps.get(message.candidateId) : null;
+    // A reply's link to the inbound it answers lives on the reply candidate (draft_message_id), not on the message row.
+    const replyCandidate = mode === 'REPLY' ? this.deps.replies.byDraftMessage(messageId) : null;
     const nowIso = this.now().toISOString();
     const who = prospect.fullName || prospect.linkedinProfileUrl;
+    const what = mode === 'FOLLOW_UP' ? 'follow-up' : mode === 'REPLY' ? 'reply' : 'first message';
+    const metadata = { prospectId: prospect.id, messageId, resolution, mode, replyCandidateId: replyCandidate?.id ?? null };
     if (resolution === 'sent') {
-      this.applyConfirmed({ mode, prospect, message, candidate }, message.submittedAt ?? nowIso, nowIso, null);
-      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.FIRST_MESSAGE_UNCERTAIN_RESOLVED, `Operator confirmed the uncertain ${mode === 'FOLLOW_UP' ? 'follow-up' : 'first message'} to ${who} was delivered; it now counts as sent.`, {
+      this.applyConfirmed({ mode, prospect, message, candidate, replyCandidate }, message.submittedAt ?? nowIso, nowIso, null);
+      this.deps.activity.info('linkedin', OUTREACH_ACTIONS.FIRST_MESSAGE_UNCERTAIN_RESOLVED, `Operator confirmed the uncertain ${what} to ${who} was delivered; it now counts as sent.`, {
         entityType: 'prospect',
         entityId: String(prospect.id),
-        metadata: { prospectId: prospect.id, messageId, resolution, mode }
+        metadata
       });
     } else {
       this.deps.messages.markFailed(messageId, 'MANUAL_NOT_SENT', 'Operator checked LinkedIn: the message was not delivered.');
       if (candidate) this.deps.followUps.setStatus(candidate.id, 'FAILED', 'Operator confirmed the message was not delivered.');
+      if (replyCandidate) this.deps.replies.setStatus(replyCandidate.id, 'FAILED', 'Operator confirmed the reply was not delivered.');
       this.deps.prospects.recordAction(prospect.id, OUTREACH_ACTIONS.FIRST_MESSAGE_UNCERTAIN_RESOLVED, nowIso);
-      this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.FIRST_MESSAGE_UNCERTAIN_RESOLVED, `Operator confirmed the uncertain ${mode === 'FOLLOW_UP' ? 'follow-up' : 'first message'} to ${who} was NOT delivered; it may be regenerated or sent again.`, {
+      this.deps.activity.warning('linkedin', OUTREACH_ACTIONS.FIRST_MESSAGE_UNCERTAIN_RESOLVED, `Operator confirmed the uncertain ${what} to ${who} was NOT delivered; it may be regenerated or sent again.`, {
         entityType: 'prospect',
         entityId: String(prospect.id),
-        metadata: { prospectId: prospect.id, messageId, resolution, mode }
+        metadata
       });
     }
     const updated = this.deps.messages.get(messageId);
@@ -205,6 +217,8 @@ export class OutboundSendService {
       if (!decision.allowed || !draft) {
         const reason = decision.reason ?? 'DRAFT_NOT_SENDABLE';
         if (draft) this.deps.messages.markBlocked(draft.id, reason, decision.message);
+        // Recorded history contradicts the prospect's "never contacted" stage: deterministic, so park it for review.
+        if (mode === 'FIRST_MESSAGE' && reason === 'RECORDED_HISTORY_EXISTS') this.flagForReview(prospect, reason, decision.message, trigger, mode);
         return this.blocked(mode, prospect.id, draft?.id ?? null, reason, decision.message, trigger, session.state, startedAt);
       }
 
@@ -289,7 +303,6 @@ export class OutboundSendService {
       unansweredInbound = Boolean(lastIn && (!lastOut || Date.parse(lastIn.sentAt ?? lastIn.createdAt) > Date.parse(lastOut.sentAt ?? lastOut.createdAt)));
       if (!replyCandidate) reply = { allowed: false, reason: 'NO_DRAFT', message: 'No reply candidate.' };
       else if (!['DRAFTED', 'FAILED'].includes(replyCandidate.status)) reply = { allowed: false, reason: 'DRAFT_NOT_SENDABLE', message: `The reply candidate is ${replyCandidate.status}; only a DRAFTED reply can be sent.` };
-      else if (replyCandidate.decisionMode !== 'AUTO_REPLY' && trigger === 'scheduler') reply = { allowed: false, reason: 'REQUIRES_REVIEW', message: 'This reply is marked for operator approval, not automatic sending.' };
       else if (this.deps.replies.isHandled(prospect.id, replyCandidate.inboundFingerprint)) reply = { allowed: false, reason: 'INBOUND_ALREADY_ANSWERED', message: BLOCK_MESSAGE.INBOUND_ALREADY_ANSWERED };
       else reply = { allowed: true, reason: null, message: 'Reply candidate is eligible.' };
     }
@@ -336,10 +349,10 @@ export class OutboundSendService {
       prospect: prospect ? { status: prospect.status, conversationStage: prospect.conversationStage, doNotContact: prospect.doNotContact, requiresReview: prospect.requiresReview } : null,
       unansweredInbound,
       followUp: followUp ? { eligible: followUp.allowed, reason: followUp.reason, message: followUp.message } : null,
-      autoReplyEnabled: s.autoReplyToInbound,
       reply: reply ? { eligible: reply.allowed, reason: reply.reason, message: reply.message } : null,
       draft: draft ? { status: draft.status, fingerprint: draft.sendFingerprint } : null,
       hasConfirmedFirstMessage: prospect ? this.deps.messages.hasConfirmedFirstMessage(prospect.id) : false,
+      recordedHistoryCount: mode === 'FIRST_MESSAGE' && prospect ? this.deps.messages.countRecordedHistory(prospect.id) : 0,
       hasUncertainFirstMessage: prospect ? this.deps.messages.hasOutboundInSendPath(prospect.id) && !(draft && draft.status === 'sending') : false,
       duplicateFingerprintExists: draft?.sendFingerprint ? this.deps.messages.findSentWithFingerprint(draft.sendFingerprint, draft.id) !== null : false,
       sendInProgress: lockHeldByUs ? false : this.deps.lock.isLocked,

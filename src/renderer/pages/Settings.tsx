@@ -7,27 +7,89 @@ import { Field } from '../components/forms/Field';
 import { TextInput } from '../components/forms/TextInput';
 import { NumberInput } from '../components/forms/NumberInput';
 import { Toggle } from '../components/forms/Toggle';
+import { ListInput } from '../components/forms/ListInput';
 import { getApi, unwrap, errorMessage, ApiError } from '../api/client';
 import type { AppSettings } from '../../shared/schemas/settings.schema';
 import type { GroqStatus, GroqTestResult } from '../../shared/schemas/groq.schema';
 import { DEFAULT_GROQ_MODEL } from '../../shared/constants/app';
 import type { DailyRampStatus } from '../../shared/types/ramp';
 import type { AppInfo } from '../../shared/types/ipc';
+import type { SecretName, SecretsView } from '../../shared/types/api';
+import type { WhatsAppLogEntry, WhatsAppStatusView } from '../../shared/types/whatsapp';
 import { LINKEDIN_HARD_DAILY_CEILING } from '../../shared/constants/app';
 import { LinkedInStatusPanel } from '../components/linkedin/LinkedInStatusPanel';
 import { Select } from '../components/forms/Select';
+import { fmtDate } from '../components/outreach/outreach-labels';
+import { SocialConnections } from '../components/social/SocialConnections';
+import type { SocialConnectionsSummary } from '../../shared/types/social';
 
-type Section = 'general' | 'groq' | 'linkedin' | 'whatsapp' | 'scheduler' | 'intelligence';
+type Section = 'general' | 'groq' | 'linkedin' | 'approvals' | 'discovery' | 'security';
 type Status = { kind: 'success' | 'error' | 'info' | 'warning'; message: string; details?: string[] } | null;
 
 const SECTIONS: { id: Section; label: string }[] = [
   { id: 'general', label: 'General' },
-  { id: 'groq', label: 'Groq' },
-  { id: 'linkedin', label: 'LinkedIn Automation' },
-  { id: 'whatsapp', label: 'WhatsApp' },
-  { id: 'scheduler', label: 'Scheduler' },
-  { id: 'intelligence', label: 'Intelligence' }
+  { id: 'groq', label: 'AI (Groq)' },
+  { id: 'linkedin', label: 'LinkedIn automation' },
+  { id: 'approvals', label: 'Approvals & WhatsApp' },
+  { id: 'discovery', label: 'Lead discovery' },
+  { id: 'security', label: 'Security & backup' }
 ];
+
+const SECRET_LABEL: Record<SecretName, string> = {
+  groqApiKey: 'Groq API key',
+  redditClientId: 'Reddit app client id (retired)',
+  redditClientSecret: 'Reddit app secret (retired)',
+  metaAccessToken: 'Meta access token (retired)'
+};
+/** API credentials from the former Reddit / Instagram API integration: kept (encrypted) if saved earlier, never used, removable. */
+const RETIRED_SECRETS: SecretName[] = ['redditClientId', 'redditClientSecret', 'metaAccessToken'];
+
+/** Write-only credential field: the value is sent to Windows secure storage and never shown again. */
+function SecretField({ name, view, help, onChange }: { name: SecretName; view: SecretsView | null; help: string; onChange: (v: SecretsView) => void }): JSX.Element {
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const s = view?.secrets[name];
+  const save = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    try {
+      onChange(await unwrap(getApi().secrets.set(name, value)));
+      setValue('');
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const clear = async (): Promise<void> => {
+    setBusy(true);
+    try {
+      onChange(await unwrap(getApi().secrets.clear(name)));
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Field label={SECRET_LABEL[name]} htmlFor={`secret-${name}`} help={help}>
+      <div className="btn-row">
+        <input id={`secret-${name}`} className="input" type="password" autoComplete="off" value={value} placeholder={s?.configured ? `saved (${s.hint ?? 'hidden'})` : 'not set'} onChange={(e) => setValue(e.target.value)} disabled={busy || view?.available === false} />
+        <button className="btn small" onClick={() => void save()} disabled={busy || !value.trim()}>
+          Save
+        </button>
+        {s?.configured && (
+          <button className="btn small" onClick={() => void clear()} disabled={busy}>
+            Remove
+          </button>
+        )}
+      </div>
+      {s?.unreadable && <div className="help">Saved under another Windows user or machine and cannot be read here; save it again.</div>}
+      {error && <div className="help" style={{ color: 'var(--danger, #e5534b)' }}>{error}</div>}
+    </Field>
+  );
+}
 
 export function SettingsPage(): JSX.Element {
   const [section, setSection] = useState<Section>('general');
@@ -36,6 +98,10 @@ export function SettingsPage(): JSX.Element {
   const [ramp, setRamp] = useState<DailyRampStatus | null>(null);
   const [groqStatus, setGroqStatus] = useState<GroqStatus | null>(null);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [secrets, setSecrets] = useState<SecretsView | null>(null);
+  const [whatsapp, setWhatsapp] = useState<WhatsAppStatusView | null>(null);
+  const [waLog, setWaLog] = useState<WhatsAppLogEntry[]>([]);
+  const [social, setSocial] = useState<SocialConnectionsSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -46,17 +112,25 @@ export function SettingsPage(): JSX.Element {
     setLoading(true);
     try {
       const api = getApi();
-      const [settings, rampStatus, groq, info] = await Promise.all([
+      const [settings, rampStatus, groq, info, secretView, wa, log, socialView] = await Promise.all([
         unwrap(api.settings.getAll()),
         unwrap(api.settings.getRampStatus()),
         unwrap(api.groq.getStatus()),
-        unwrap(api.app.getInfo())
+        unwrap(api.app.getInfo()),
+        unwrap(api.secrets.status()),
+        unwrap(api.whatsapp.getStatus()),
+        unwrap(api.whatsapp.log()),
+        unwrap(api.social.connections())
       ]);
+      setSocial(socialView);
       setSaved(settings);
       setForm(settings);
       setRamp(rampStatus);
       setGroqStatus(groq);
       setAppInfo(info);
+      setSecrets(secretView);
+      setWhatsapp(wa);
+      setWaLog(log);
     } catch (err) {
       setStatus({ kind: 'error', message: errorMessage(err) });
     } finally {
@@ -92,6 +166,7 @@ export function SettingsPage(): JSX.Element {
       setForm(next);
       setRamp(await unwrap(api.settings.getRampStatus()));
       setGroqStatus(await unwrap(api.groq.getStatus()));
+      setWhatsapp(await unwrap(api.whatsapp.getStatus()));
       setStatus({ kind: 'success', message: 'Settings saved.' });
     } catch (err) {
       setStatus({
@@ -111,7 +186,7 @@ export function SettingsPage(): JSX.Element {
       setSaved(next);
       setForm(next);
       setRamp(await unwrap(getApi().settings.getRampStatus()));
-      setStatus({ kind: 'warning', message: 'All settings reset to defaults (ramp start date preserved).' });
+      setStatus({ kind: 'warning', message: 'All settings reset to defaults (ramp start date preserved). Saved credentials are not affected.' });
     } catch (err) {
       setStatus({ kind: 'error', message: errorMessage(err) });
     } finally {
@@ -131,11 +206,34 @@ export function SettingsPage(): JSX.Element {
     }
   };
 
+  const onSecrets = (v: SecretsView): void => {
+    setSecrets(v);
+    void unwrap(getApi().groq.getStatus()).then(setGroqStatus).catch(() => undefined);
+  };
+
+  const waAction = async (action: 'connect' | 'disconnect'): Promise<void> => {
+    try {
+      const api = getApi().whatsapp;
+      setWhatsapp(await unwrap(action === 'connect' ? api.connect() : api.disconnect()));
+    } catch (err) {
+      setStatus({ kind: 'error', message: errorMessage(err) });
+    }
+  };
+
+  const backup = async (): Promise<void> => {
+    try {
+      const r = await unwrap(getApi().backup.create());
+      if (r.saved) setStatus({ kind: 'success', message: `Backup saved: ${r.path}` });
+    } catch (err) {
+      setStatus({ kind: 'error', message: errorMessage(err) });
+    }
+  };
+
   return (
     <>
       <PageHeader
         title="Settings"
-        description="Application configuration. Secrets (API keys) live only in the .env file and never in this screen."
+        description="Application configuration. Credentials are stored encrypted with Windows secure storage and can never be read back on screen."
         actions={
           <>
             <button className="btn" onClick={() => saved && setForm(saved)} disabled={!dirty || saving}>
@@ -167,7 +265,7 @@ export function SettingsPage(): JSX.Element {
             <>
               <Panel title="General">
                 <div className="form-grid">
-                  <Field label="Business timezone" htmlFor="businessTimezone" help="Daily counters and active hours use this timezone (IANA name).">
+                  <Field label="Business timezone" htmlFor="businessTimezone" help="Daily counters, active hours, discovery schedule and reports use this timezone (IANA name).">
                     <TextInput id="businessTimezone" value={form.businessTimezone} onChange={(v) => set('businessTimezone', v)} placeholder="Asia/Dubai" />
                   </Field>
                 </div>
@@ -176,9 +274,9 @@ export function SettingsPage(): JSX.Element {
                 <Panel title="Application">
                   <dl className="kv">
                     <dt>Version</dt>
-                    <dd>{appInfo.version} ({appInfo.phase})</dd>
+                    <dd>{appInfo.version}</dd>
                     <dt>Database</dt>
-                    <dd>{appInfo.databasePath}</dd>
+                    <dd className="mono">{appInfo.databasePath}</dd>
                     <dt>Packaged</dt>
                     <dd>{appInfo.isPackaged ? 'yes' : 'no (development)'}</dd>
                   </dl>
@@ -191,25 +289,20 @@ export function SettingsPage(): JSX.Element {
             <>
               <Panel
                 title="Groq"
-                hint="The API key is read from GROQ_API_KEY in .env by the main process only."
-                actions={
-                  groqStatus && (
-                    <Badge kind={groqStatus.configured ? 'success' : 'warning'}>
-                      {groqStatus.configured ? `key ${groqStatus.keyHint ?? 'set'}` : 'key missing'}
-                    </Badge>
-                  )
-                }
+                hint="Used for first messages, follow-ups, reply suggestions and lead classification."
+                actions={groqStatus && <Badge kind={groqStatus.configured ? 'success' : 'warning'}>{groqStatus.configured ? `key ${groqStatus.keyHint ?? 'set'}` : 'key missing'}</Badge>}
               >
                 <div className="form-grid">
+                  <SecretField name="groqApiKey" view={secrets} onChange={onSecrets} help="Saved encrypted. If none is saved here, GROQ_API_KEY from the .env file is used." />
                   <Field label="Model" htmlFor="groqModel" help="Overrides GROQ_MODEL from .env.">
                     <TextInput id="groqModel" value={form.groqModel} onChange={(v) => set('groqModel', v)} placeholder={DEFAULT_GROQ_MODEL} />
                   </Field>
                 </div>
               </Panel>
-              <Panel title="Developer test" hint="Sends a minimal harmless prompt and reports success or failure.">
+              <Panel title="Connection test" hint="Sends a minimal harmless prompt and reports success or failure.">
                 <div className="btn-row">
                   <button className="btn" onClick={() => void onTestGroq()} disabled={testing}>
-                    {testing ? 'Testing...' : 'Test Groq Connection'}
+                    {testing ? 'Testing...' : 'Test Groq connection'}
                   </button>
                   {dirty && <span className="dim">Save the model setting first to test it.</span>}
                 </div>
@@ -247,27 +340,23 @@ export function SettingsPage(): JSX.Element {
                   </Field>
                 </div>
               </Panel>
-              <Panel title="Automation controls" hint="Master controls for the Phase 3 first-message pipeline. Every send passes the pre-send checks regardless of these values.">
+              <Panel title="Automation controls" hint="Scheduled sending runs only while a campaign is Running (Campaigns page). Every send passes all pre-send checks whatever these values are.">
                 <div className="form-grid">
                   <div className="span-2">
                     <Toggle id="pauseAutomation" label="Pause automation" checked={form.pauseAutomation} onChange={(v) => set('pauseAutomation', v)} help="Master switch. Also set automatically if LinkedIn shows any restriction or challenge." />
-                    <Toggle id="autoSendFirstMessage" label="Auto-send first messages" checked={form.autoSendFirstMessage} onChange={(v) => set('autoSendFirstMessage', v)} help="When off, the scheduler only drafts; every send needs a manual 'Send now'. When on, the scheduler may send drafts - still only after all pre-send checks pass." />
-                    <Toggle id="autoDraftFirstMessages" label="Auto-draft first messages" checked={form.autoDraftFirstMessages} onChange={(v) => set('autoDraftFirstMessages', v)} help="Let the scheduler generate drafts for new prospects (max 2 per cycle)." />
+                    <Toggle id="autoDraftFirstMessages" label="Auto-draft messages" checked={form.autoDraftFirstMessages} onChange={(v) => set('autoDraftFirstMessages', v)} help="Let the scheduler generate first-message and follow-up drafts for the running campaign (max 2 each per cycle)." />
                   </div>
-                  <Field label="Approval trigger stage" htmlFor="approvalTriggerStage" help="Conversation stage from which replies require approval (0 = always).">
-                    <NumberInput id="approvalTriggerStage" value={form.approvalTriggerStage} min={0} max={10} onChange={(v) => set('approvalTriggerStage', v)} />
-                  </Field>
-                  <Field label="Reply poll interval (minutes)" htmlFor="linkedinReplyPollMinutes">
-                    <NumberInput id="linkedinReplyPollMinutes" value={form.linkedinReplyPollMinutes} min={1} max={1440} onChange={(v) => set('linkedinReplyPollMinutes', v)} />
-                  </Field>
-                  <Field label="Active hours start" htmlFor="activeHoursStart" help="Business timezone">
+                  <Field label="Default active hours start" htmlFor="activeHoursStart" help="Business timezone; a running campaign's own hours take precedence">
                     <TextInput id="activeHoursStart" type="time" value={form.activeHoursStart} onChange={(v) => set('activeHoursStart', v)} />
                   </Field>
-                  <Field label="Active hours end" htmlFor="activeHoursEnd" help="Business timezone">
+                  <Field label="Default active hours end" htmlFor="activeHoursEnd" help="Business timezone">
                     <TextInput id="activeHoursEnd" type="time" value={form.activeHoursEnd} onChange={(v) => set('activeHoursEnd', v)} />
                   </Field>
-                  <Field label="Minimum delay between messages (seconds)" htmlFor="minimumDelayBetweenMessages">
+                  <Field label="Minimum delay between messages (seconds)" htmlFor="minimumDelayBetweenMessages" help="The interval between any two outbound messages. 100 messages at 300 s need about 8 h 20 min of active hours.">
                     <NumberInput id="minimumDelayBetweenMessages" value={form.minimumDelayBetweenMessages} min={30} max={86400} onChange={(v) => set('minimumDelayBetweenMessages', v)} />
+                  </Field>
+                  <Field label="Scheduler poll interval (seconds)" htmlFor="schedulerPollSeconds" help="Each cycle drafts at most 2 messages and sends at most 1.">
+                    <NumberInput id="schedulerPollSeconds" value={form.schedulerPollSeconds} min={30} max={3600} onChange={(v) => set('schedulerPollSeconds', v)} />
                   </Field>
                 </div>
               </Panel>
@@ -289,34 +378,11 @@ export function SettingsPage(): JSX.Element {
                 </div>
               </Panel>
 
-              <Panel
-                title="Replies to inbound messages"
-                hint="Separate from auto-send first messages and from auto-send no-reply follow-ups. Inbound messages are always detected and reconciled - if you have already replied on LinkedIn yourself, that conversation is closed and never answered again."
-              >
+              <Panel title="No-reply follow-ups and existing connections" hint="Automatic follow-ups are switched on per campaign (Auto-send no-reply follow-ups). A contact who has EVER replied never receives a generic follow-up, whatever these values are. The daily limit counts first messages, follow-ups and approved replies together.">
                 <div className="form-grid">
                   <div className="span-2">
-                    <Toggle
-                      id="autoReplyToInbound"
-                      label="Auto-reply to inbound messages"
-                      checked={form.autoReplyToInbound}
-                      onChange={(v) => set('autoReplyToInbound', v)}
-                      help="When enabled, eligible inbound LinkedIn messages may be replied to automatically without approval. Only safe, clearly unanswered messages qualify: opt-outs stop outreach instead of being answered, and anything sensitive, ambiguous or needing facts that are not configured is routed to review. Replies share the same daily limit, active hours and send interval as all other outbound messages."
-                    />
-                  </div>
-                  <Field label="Max reply generation attempts" htmlFor="autoReplyMaxDraftAttempts">
-                    <NumberInput id="autoReplyMaxDraftAttempts" value={form.autoReplyMaxDraftAttempts} min={1} max={5} onChange={(v) => set('autoReplyMaxDraftAttempts', v)} />
-                  </Field>
-                  <Field label="Conversation messages given to the model" htmlFor="autoReplyHistoryMessages">
-                    <NumberInput id="autoReplyHistoryMessages" value={form.autoReplyHistoryMessages} min={2} max={40} onChange={(v) => set('autoReplyHistoryMessages', v)} />
-                  </Field>
-                </div>
-              </Panel>
-
-              <Panel title="Follow-ups and existing connections" hint="Follow-ups are never sent automatically in this phase; these rules decide which candidates may be drafted and sent by you. The daily ramp below counts first messages AND follow-ups together.">
-                <div className="form-grid">
-                  <div className="span-2">
-                    <Toggle id="followUpEnabled" label="Enable follow-up candidates" checked={form.followUpEnabled} onChange={(v) => set('followUpEnabled', v)} help="Off = no follow-up candidate is ever eligible." />
-                    <Toggle id="followUpRequireApproval" label="Follow-ups require operator approval" checked={form.followUpRequireApproval} onChange={(v) => set('followUpRequireApproval', v)} help="Kept on. Automatic follow-up sending is not implemented in this phase either way." />
+                    <Toggle id="followUpEnabled" label="Enable follow-up candidates" checked={form.followUpEnabled} onChange={(v) => set('followUpEnabled', v)} help="Off = no follow-up is ever eligible, in any campaign." />
+                    <Toggle id="followUpRequireApproval" label="Follow-ups outside a campaign need a manual Send" checked={form.followUpRequireApproval} onChange={(v) => set('followUpRequireApproval', v)} help="Applies to prospects that are not in a live campaign; a campaign's own follow-up setting takes precedence." />
                   </div>
                   <Field label="Minimum hours after last outbound" htmlFor="followUpMinimumHoursAfterOutbound">
                     <NumberInput id="followUpMinimumHoursAfterOutbound" value={form.followUpMinimumHoursAfterOutbound} min={1} max={2160} onChange={(v) => set('followUpMinimumHoursAfterOutbound', v)} />
@@ -339,12 +405,12 @@ export function SettingsPage(): JSX.Element {
                 </div>
               </Panel>
 
-              <Panel title="Daily message ramp" hint={`Hard ceiling for this client: ${LINKEDIN_HARD_DAILY_CEILING} outbound messages per day (first messages + follow-ups combined).`}>
+              <Panel title="Daily message limit and ramp" hint={`Hard ceiling: ${LINKEDIN_HARD_DAILY_CEILING} outbound messages per day (first messages + follow-ups + approved replies). A running campaign's ramp settings take precedence; this ceiling always applies.`}>
                 <div className="form-grid">
                   <div className="span-2">
                     <Toggle id="messageRampEnabled" label="Enable ramp-up" checked={form.messageRampEnabled} onChange={(v) => set('messageRampEnabled', v)} help="Day 1 starts at the start limit and increases daily until the maximum." />
                   </div>
-                  <Field label="Hard daily ceiling (maxFirstMessagesPerDay)" htmlFor="maxFirstMessagesPerDay">
+                  <Field label="Hard daily ceiling" htmlFor="maxFirstMessagesPerDay" help={`0-${LINKEDIN_HARD_DAILY_CEILING}. A target, never a quota: nothing is sent to reach it.`}>
                     <NumberInput id="maxFirstMessagesPerDay" value={form.maxFirstMessagesPerDay} min={0} max={LINKEDIN_HARD_DAILY_CEILING} onChange={(v) => set('maxFirstMessagesPerDay', v)} />
                   </Field>
                   <Field label="Ramp start limit (day 1)" htmlFor="messageRampStartLimit">
@@ -363,85 +429,173 @@ export function SettingsPage(): JSX.Element {
               </Panel>
 
               {ramp && (
-                <Panel title="Today's counter" hint={`Business day ${ramp.businessDate} (${ramp.businessTimezone}). Read-only; only CONFIRMED sends increment the sent counter.`}>
+                <Panel title="Today's counter" hint={`Business day ${ramp.businessDate} (${ramp.businessTimezone}), schedule from ${ramp.scheduleSource === 'campaign' ? 'the running campaign' : 'these settings'}. Only CONFIRMED sends count as sent.`}>
                   <dl className="kv">
-                    <dt>Current ramp day</dt>
-                    <dd>{ramp.currentRampDay}{ramp.rampStartDate ? ` (since ${ramp.rampStartDate})` : ''}</dd>
-                    <dt>Daily message limit</dt>
+                    <dt>Daily limit (ramp day {ramp.currentRampDay})</dt>
                     <dd>{ramp.dailyMessageLimit}</dd>
-                    <dt>Messages eligible today</dt>
-                    <dd>{ramp.messagesEligibleToday}</dd>
-                    <dt>Messages sent today</dt>
-                    <dd>{ramp.messagesSentToday}</dd>
-                    <dt>Uncertain sends (manual review)</dt>
-                    <dd>{ramp.messagesUncertainToday}</dd>
+                    <dt>Sent today</dt>
+                    <dd>
+                      {ramp.messagesSentToday} ({ramp.firstMessagesSentToday} first, {ramp.followUpsSentToday} follow-up)
+                    </dd>
                     <dt>Remaining today</dt>
                     <dd>{ramp.remainingMessagesToday}</dd>
+                    <dt>Uncertain sends (need review)</dt>
+                    <dd>{ramp.messagesUncertainToday}</dd>
                     <dt>Within active hours</dt>
                     <dd>{ramp.withinActiveHours ? 'yes' : 'no'}</dd>
-                    <dt>Pacing interval</dt>
-                    <dd>{ramp.pacingIntervalSeconds != null ? `${ramp.pacingIntervalSeconds}s` : 'n/a'}</dd>
-                    <dt>Next eligible send</dt>
-                    <dd>{ramp.nextEligibleSendAt ? new Date(ramp.nextEligibleSendAt).toLocaleString() : 'blocked'}</dd>
+                    <dt>Next send possible</dt>
+                    <dd>{ramp.nextEligibleSendAt ? new Date(ramp.nextEligibleSendAt).toLocaleString() : 'not today'}</dd>
                     <dt>Last message sent</dt>
                     <dd>{ramp.lastMessageSentAt ? new Date(ramp.lastMessageSentAt).toLocaleString() : 'never'}</dd>
                     <dt>Automation</dt>
-                    <dd>{ramp.automationPaused ? 'paused' : 'active (no LinkedIn provider yet)'}</dd>
+                    <dd>{ramp.automationPaused ? 'paused' : 'not paused (sends only while a campaign runs)'}</dd>
                   </dl>
                 </Panel>
               )}
             </>
           )}
 
-          {section === 'whatsapp' && (
-            <Panel title="WhatsApp approvals" hint="Placeholder. The WhatsApp integration is implemented in a later phase.">
-              <div className="form-grid">
-                <Field label="Approver phone number" htmlFor="whatsappApprover" help="Not yet active.">
-                  <TextInput id="whatsappApprover" value="" onChange={() => undefined} disabled placeholder="+971..." />
-                </Field>
-                <Field label="Provider" htmlFor="whatsappProvider" help="Meta Cloud API credentials will be configured via .env, never stored here.">
-                  <TextInput id="whatsappProvider" value="Not configured" onChange={() => undefined} disabled />
-                </Field>
-              </div>
-            </Panel>
-          )}
-
-          {section === 'scheduler' && (
-            <Panel title="Scheduler" hint="The local outreach scheduler runs only while the app is open. Pacing spreads sends across active hours; it never bursts and never catches up.">
-              <div className="form-grid">
-                <div className="span-2">
-                  <Alert kind="info" message="Scheduled sending is controlled by campaigns: it runs only while a campaign is Running. Start, pause and resume campaigns from the Campaigns page." />
+          {section === 'approvals' && (
+            <>
+              <Panel title="Reply approvals" hint="Once a contact replies, nothing is sent without a decision on the Approvals page (or by WhatsApp when it is linked).">
+                <div className="form-grid">
+                  <div className="span-2">
+                    <Toggle id="autoReplyToInbound" label="Generate reply suggestions automatically" checked={form.autoReplyToInbound} onChange={(v) => set('autoReplyToInbound', v)} help="When on, the scheduler writes an AI suggestion for each new reply (sensitive or unclear messages get none - write those yourself). Suggestions are NEVER sent without approval." />
+                  </div>
+                  <Field label="Approval expires after (hours)" htmlFor="approvalExpiryHours" help="An undecided approval expires; nothing is sent.">
+                    <NumberInput id="approvalExpiryHours" value={form.approvalExpiryHours} min={1} max={720} onChange={(v) => set('approvalExpiryHours', v)} />
+                  </Field>
+                  <Field label="Approved reply must be sent within (hours)" htmlFor="approvalSendWindowHours" help="If campaign hours, limits or pacing keep it waiting longer, it expires instead of going out stale.">
+                    <NumberInput id="approvalSendWindowHours" value={form.approvalSendWindowHours} min={1} max={168} onChange={(v) => set('approvalSendWindowHours', v)} />
+                  </Field>
+                  <Field label="Max suggestion attempts" htmlFor="autoReplyMaxDraftAttempts">
+                    <NumberInput id="autoReplyMaxDraftAttempts" value={form.autoReplyMaxDraftAttempts} min={1} max={5} onChange={(v) => set('autoReplyMaxDraftAttempts', v)} />
+                  </Field>
+                  <Field label="Conversation messages given to the model" htmlFor="autoReplyHistoryMessages">
+                    <NumberInput id="autoReplyHistoryMessages" value={form.autoReplyHistoryMessages} min={2} max={40} onChange={(v) => set('autoReplyHistoryMessages', v)} />
+                  </Field>
                 </div>
-                <Field label="Poll interval (seconds)" htmlFor="schedulerPollSeconds" help="Each cycle drafts at most 2 messages and evaluates at most 1 send.">
-                  <NumberInput id="schedulerPollSeconds" value={form.schedulerPollSeconds} min={30} max={3600} onChange={(v) => set('schedulerPollSeconds', v)} />
-                </Field>
-                <Field label="Active hours start" htmlFor="schedActiveStart">
-                  <TextInput id="schedActiveStart" type="time" value={form.activeHoursStart} onChange={(v) => set('activeHoursStart', v)} />
-                </Field>
-                <Field label="Active hours end" htmlFor="schedActiveEnd">
-                  <TextInput id="schedActiveEnd" type="time" value={form.activeHoursEnd} onChange={(v) => set('activeHoursEnd', v)} />
-                </Field>
-                <Field label="Minimum delay between messages (seconds)" htmlFor="schedMinDelay">
-                  <NumberInput id="schedMinDelay" value={form.minimumDelayBetweenMessages} min={30} max={86400} onChange={(v) => set('minimumDelayBetweenMessages', v)} />
-                </Field>
-                <Field label="LinkedIn reply poll (minutes)" htmlFor="schedPoll">
-                  <NumberInput id="schedPoll" value={form.linkedinReplyPollMinutes} min={1} max={1440} onChange={(v) => set('linkedinReplyPollMinutes', v)} />
-                </Field>
-              </div>
-            </Panel>
+              </Panel>
+              <Panel title="WhatsApp" hint="Approve, reject or edit replies from WhatsApp: APPROVE LP-1042 / REJECT LP-1042 / EDIT LP-1042: your message." actions={whatsapp && <Badge kind={whatsapp.state === 'CONNECTED' ? 'success' : whatsapp.state === 'NOT_AVAILABLE' ? 'neutral' : 'warning'}>{whatsapp.state}</Badge>}>
+                {whatsapp && <Alert kind={whatsapp.state === 'CONNECTED' ? 'success' : 'info'} message={whatsapp.detail} />}
+                {whatsapp?.qrDataUrl && (
+                  <div style={{ margin: '12px 0' }}>
+                    <img src={whatsapp.qrDataUrl} alt="Scan this QR code with WhatsApp > Linked devices" width={240} height={240} />
+                  </div>
+                )}
+                <div className="btn-row" style={{ margin: '8px 0 12px' }}>
+                  <button className="btn" disabled={!whatsapp || whatsapp.state === 'NOT_AVAILABLE' || whatsapp.state === 'CONNECTED'} onClick={() => void waAction('connect')}>
+                    Link / reconnect
+                  </button>
+                  <button className="btn" disabled={!whatsapp || whatsapp.state === 'NOT_AVAILABLE' || whatsapp.state === 'DISCONNECTED'} onClick={() => void waAction('disconnect')}>
+                    Disconnect
+                  </button>
+                </div>
+                <div className="form-grid">
+                  <div className="span-2">
+                    <Toggle id="whatsappEnabled" label="Use WhatsApp for approvals" checked={form.whatsappEnabled} onChange={(v) => set('whatsappEnabled', v)} help="Notifications and commands are only used when a provider is linked. The desktop Approvals page always works." />
+                  </div>
+                  <Field label="Authorized approver numbers" htmlFor="whatsappApproverNumbers" help="One international number per line (e.g. +971501234567). Messages from any other number are ignored without a reply.">
+                    <ListInput id="whatsappApproverNumbers" value={form.whatsappApproverNumbers} onChange={(v) => set('whatsappApproverNumbers', v)} placeholder="+971501234567" />
+                  </Field>
+                  <Field label="Ignore commands older than (minutes)" htmlFor="whatsappCommandMaxAgeMinutes" help="Protects against history re-delivered after a reconnect.">
+                    <NumberInput id="whatsappCommandMaxAgeMinutes" value={form.whatsappCommandMaxAgeMinutes} min={5} max={10080} onChange={(v) => set('whatsappCommandMaxAgeMinutes', v)} />
+                  </Field>
+                </div>
+                {waLog.length > 0 && (
+                  <div className="table-wrap" style={{ marginTop: 12 }}>
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>When</th>
+                          <th>Direction</th>
+                          <th>Number</th>
+                          <th>Command</th>
+                          <th>Approval</th>
+                          <th>Outcome</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {waLog.slice(0, 30).map((e) => (
+                          <tr key={e.id}>
+                            <td className="nowrap">{fmtDate(e.createdAt)}</td>
+                            <td>{e.direction}</td>
+                            <td className="mono">{e.sender ?? '-'}</td>
+                            <td>{e.command ?? '-'}</td>
+                            <td className="mono">{e.approvalCode ?? '-'}</td>
+                            <td>{e.outcome ?? e.status}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </Panel>
+            </>
           )}
 
-          {section === 'intelligence' && (
-            <Panel title="Intelligence scans" hint="Scan intervals for the future UAE company and property-lead sources. No scanning happens in Phase 1.">
-              <div className="form-grid">
-                <Field label="Company scan interval (hours)" htmlFor="companyScanIntervalHours">
-                  <NumberInput id="companyScanIntervalHours" value={form.companyScanIntervalHours} min={1} max={168} onChange={(v) => set('companyScanIntervalHours', v)} />
-                </Field>
-                <Field label="Property lead scan interval (hours)" htmlFor="propertyLeadScanIntervalHours">
-                  <NumberInput id="propertyLeadScanIntervalHours" value={form.propertyLeadScanIntervalHours} min={1} max={168} onChange={(v) => set('propertyLeadScanIntervalHours', v)} />
-                </Field>
-              </div>
-            </Panel>
+          {section === 'discovery' && (
+            <>
+              <Panel title="Social research accounts" hint="Facebook, Instagram and Reddit are researched in your own signed-in browser windows, one separate profile each. No API keys, tokens, developer accounts or OAuth apps are needed. A closed window shows DISCONNECTED until you open it again.">
+                {social ? <SocialConnections summary={social} /> : <div className="dim">Loading…</div>}
+              </Panel>
+              <Panel title="Daily discovery" hint="Separate from LinkedIn messaging. At the daily time, a research task is queued for each platform that has enabled sources (shown as AWAITING_USER_REVIEW): the platforms do not allow unattended collection, so nothing is read until you start it on that platform's page.">
+                <div className="form-grid">
+                  <div className="span-2">
+                    <Toggle id="discoveryEnabled" label="Queue research every day" checked={form.discoveryEnabled} onChange={(v) => set('discoveryEnabled', v)} help="Off by default. Each platform's page can also turn its daily queue off. At the same time, posts still waiting for classification are classified." />
+                    <Toggle id="discoveryAutoReport" label="Save an Excel report after each research run and daily job" checked={form.discoveryAutoReport} onChange={(v) => set('discoveryAutoReport', v)} />
+                  </div>
+                  <Field label="Daily time" htmlFor="discoveryDailyTime" help="Business timezone">
+                    <TextInput id="discoveryDailyTime" type="time" value={form.discoveryDailyTime} onChange={(v) => set('discoveryDailyTime', v)} />
+                  </Field>
+                  <Field label="AI classifications per run" htmlFor="discoveryMaxClassificationsPerJob" help="Cost control; the rest wait for the next run.">
+                    <NumberInput id="discoveryMaxClassificationsPerJob" value={form.discoveryMaxClassificationsPerJob} min={0} max={2000} onChange={(v) => set('discoveryMaxClassificationsPerJob', v)} />
+                  </Field>
+                  <Field label="Minimum score for imported posts" htmlFor="discoveryRelevanceThreshold" help="Each platform sets its own minimum on its research page.">
+                    <NumberInput id="discoveryRelevanceThreshold" value={form.discoveryRelevanceThreshold} min={0} max={100} onChange={(v) => set('discoveryRelevanceThreshold', v)} />
+                  </Field>
+                  <Field label="High-priority score" htmlFor="discoveryHighPriorityThreshold">
+                    <NumberInput id="discoveryHighPriorityThreshold" value={form.discoveryHighPriorityThreshold} min={0} max={100} onChange={(v) => set('discoveryHighPriorityThreshold', v)} />
+                  </Field>
+                  <Field label="Report folder" htmlFor="discoveryReportFolder" help="Leave empty for the app's own reports folder.">
+                    <TextInput id="discoveryReportFolder" value={form.discoveryReportFolder ?? ''} onChange={(v) => set('discoveryReportFolder', v.trim() === '' ? null : v)} placeholder="(default)" />
+                  </Field>
+                </div>
+              </Panel>
+              {secrets && RETIRED_SECRETS.some((n) => secrets.secrets[n].configured) && (
+                <Panel title="Retired API credentials" hint="Saved for the former Reddit / Instagram API integration. They are no longer used by anything; they stay encrypted until you remove them.">
+                  <div className="form-grid">
+                    {RETIRED_SECRETS.filter((n) => secrets.secrets[n].configured).map((n) => (
+                      <SecretField key={n} name={n} view={secrets} onChange={onSecrets} help="Not used. Remove it if you no longer need it." />
+                    ))}
+                  </div>
+                </Panel>
+              )}
+            </>
+          )}
+
+          {section === 'security' && (
+            <>
+              <Panel title="Credentials" hint="Encrypted with Windows secure storage (only this Windows user on this computer can decrypt them). Values are never shown again after saving.">
+                {secrets && !secrets.available && <Alert kind="warning" message="Windows secure storage is not available, so credentials cannot be saved. GROQ_API_KEY in .env still works." />}
+                <dl className="kv">
+                  {secrets &&
+                    (Object.keys(SECRET_LABEL) as SecretName[]).filter((name) => !RETIRED_SECRETS.includes(name) || secrets.secrets[name].configured).map((name) => (
+                      <div key={name} style={{ display: 'contents' }}>
+                        <dt>{SECRET_LABEL[name]}</dt>
+                        <dd>{secrets.secrets[name].configured ? `saved ${secrets.secrets[name].hint ?? ''} · ${fmtDate(secrets.secrets[name].updatedAt)}${secrets.secrets[name].unreadable ? ' · unreadable here' : ''}` : 'not set'}</dd>
+                      </div>
+                    ))}
+                </dl>
+              </Panel>
+              <Panel title="Backup" hint="A consistent copy of the whole database (connections, prospects, messages, campaigns, approvals, leads). Credentials inside it stay encrypted for this Windows user.">
+                <div className="btn-row">
+                  <button className="btn" onClick={() => void backup()}>
+                    Save a backup…
+                  </button>
+                </div>
+              </Panel>
+            </>
           )}
 
           <div className="sticky-actions btn-row">

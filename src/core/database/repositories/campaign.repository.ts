@@ -2,6 +2,7 @@ import type { AppDatabase } from '../database';
 import type { CampaignProspectRecord, CampaignProspectState, CampaignProspectStateCounts, CampaignRecord, CampaignStatus } from '../../../shared/types/campaigns';
 import type { ProspectRecord } from '../../../shared/types/prospect';
 import { rowToRecord as prospectRowToRecord, type ProspectRow } from './prospect.repository';
+import { recordedHistoryCondition } from './message.repository';
 
 interface CampaignRow {
   id: number;
@@ -252,6 +253,7 @@ export class CampaignRepository {
              SELECT 1 FROM linkedin_messages x
              WHERE x.prospect_id = p.id AND x.direction = 'outbound' AND x.send_status IN ('sending','sent','uncertain')
            )
+           AND NOT EXISTS (SELECT 1 FROM linkedin_messages h WHERE h.prospect_id = p.id AND ${recordedHistoryCondition('h')})
          ORDER BY m.created_at ASC, p.id ASC LIMIT ?`
       )
       .all(campaignId, limit) as ProspectRow[];
@@ -272,6 +274,7 @@ export class CampaignRepository {
            AND NOT EXISTS (
              SELECT 1 FROM linkedin_messages m WHERE m.prospect_id = p.id AND m.direction = 'outbound' AND m.message_type = 'first_message'
            )
+           AND NOT EXISTS (SELECT 1 FROM linkedin_messages h WHERE h.prospect_id = p.id AND ${recordedHistoryCondition('h')})
          ORDER BY cp.added_at ASC, p.id ASC LIMIT ?`
       )
       .all(campaignId, limit) as ProspectRow[];

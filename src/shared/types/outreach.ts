@@ -86,6 +86,12 @@ export type SendBlockReason =
   | 'COMPOSER_UNSTABLE'
   /** The thread's message history could not be settled to a stable result (empty-or-not) within the bounded poll window; never treated as proof of an empty thread. Transient: retryable. */
   | 'CONVERSATION_HISTORY_UNCLEAR'
+  /** FIRST_MESSAGE only: the thread showed no messages for the whole settle window, but nothing positively proved it empty (EMPTY_OBSERVED). Deterministic: the prospect is parked for review. */
+  | 'CONVERSATION_EMPTY_UNVERIFIED'
+  /** FIRST_MESSAGE only: the app database already holds messages with this contact (imported or sent). Deterministic: parked for review. */
+  | 'RECORDED_HISTORY_EXISTS'
+  /** REPLY only: a reply to an inbound message is never sent by the scheduler; it needs an explicit operator approval. */
+  | 'REPLY_REQUIRES_APPROVAL'
   | 'DO_NOT_CONTACT'
   | 'REQUIRES_REVIEW'
   | 'UNANSWERED_INBOUND'
@@ -240,6 +246,13 @@ export interface SchedulerStatus {
   sendInProgress: boolean;
   /** Automatic audience replenishment for the running campaign (null when no campaign is running). */
   replenishment: ReplenishmentStatus | null;
+  /** When the cycle now in progress started (null when idle). */
+  cycleInProgressSince?: string | null;
+  /** A cycle has been running longer than the stall limit (waiting on a browser or AI call that did not answer). */
+  cycleStalled?: boolean;
+  /** Code and explanation of the last send attempt's outcome (CONFIRMED, or why it was blocked / failed). */
+  lastSendCode?: string | null;
+  lastSendMessage?: string | null;
 }
 
 export interface ReplenishmentStatus {

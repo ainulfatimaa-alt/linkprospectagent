@@ -34,6 +34,14 @@ export interface ReplyPromptInput {
   maxChars: number;
   allowEmoji: boolean;
   previousProblems?: string[];
+  /**
+   * The operator asked for a suggestion on the approval screen. Messages the
+   * rules keep away from automatic replies (ambiguous, sensitive, needing
+   * facts, a possible opt-out) then get a cautious draft for a person to
+   * review - never sent without approval - instead of "do not write a reply",
+   * which made the model return an empty message.
+   */
+  operatorRequested?: boolean;
 }
 
 /** What the model is allowed to do for each intent; keeps wording guidance out of the validator. */
@@ -47,6 +55,14 @@ const INTENT_GUIDANCE: Record<ReplyIntent, string> = {
   NEEDS_UNSUPPORTED_FACT: 'Do not write a reply.',
   SENSITIVE: 'Do not write a reply.',
   AMBIGUOUS: 'Do not write a reply.'
+};
+
+/** Guidance when the operator explicitly asked for a suggestion they will review (only intents the rules do not answer automatically). */
+const OPERATOR_REQUESTED_GUIDANCE: Partial<Record<ReplyIntent, string>> = {
+  AMBIGUOUS: 'Write a short, courteous reply that acknowledges the final message and fits the conversation. Do not pitch, do not ask for a call or meeting, and do not assume a meaning the message does not state.',
+  SENSITIVE: 'Write a brief, neutral holding reply that acknowledges the message and says the sender will respond personally. Do not address the sensitive substance, give advice or make any commitment.',
+  NEEDS_UNSUPPORTED_FACT: 'Acknowledge the question and say the sender will come back with the specifics. Never state, estimate or hint at the missing facts.',
+  OPT_OUT_AMBIGUOUS: 'Write a brief, polite acknowledgement that respects their wish not to be pressed. No pitch, no question, no call to action.'
 };
 
 export function buildReplyPrompt(input: ReplyPromptInput): string {
@@ -93,7 +109,8 @@ export function buildReplyPrompt(input: ReplyPromptInput): string {
     'THE MESSAGE TO ANSWER (the contact just sent this):',
     JSON.stringify(inboundText),
     '',
-    `HOW TO ANSWER THIS KIND OF MESSAGE: ${INTENT_GUIDANCE[intent]}`,
+    `HOW TO ANSWER THIS KIND OF MESSAGE: ${(input.operatorRequested && OPERATOR_REQUESTED_GUIDANCE[intent]) || INTENT_GUIDANCE[intent]}`,
+    ...(input.operatorRequested ? ['This is a suggestion for the operator, who reviews and approves it before anything is sent. The "message" must not be empty.'] : []),
     '',
     'CONSTRAINTS:',
     `- at most ${input.maxChars} characters`,

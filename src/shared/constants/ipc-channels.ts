@@ -86,6 +86,76 @@ export const IPC = {
     markEligible: 'connections:markEligible',
     getConversationSummary: 'connections:getConversationSummary'
   },
+  approvals: {
+    list: 'approvals:list',
+    get: 'approvals:get',
+    stats: 'approvals:stats',
+    approve: 'approvals:approve',
+    edit: 'approvals:edit',
+    reject: 'approvals:reject',
+    send: 'approvals:send',
+    retry: 'approvals:retry',
+    generateSuggestion: 'approvals:generateSuggestion'
+  },
+  whatsapp: {
+    getStatus: 'whatsapp:getStatus',
+    connect: 'whatsapp:connect',
+    disconnect: 'whatsapp:disconnect',
+    log: 'whatsapp:log'
+  },
+  discovery: {
+    overview: 'discovery:overview',
+    addSource: 'discovery:addSource',
+    updateSource: 'discovery:updateSource',
+    removeSource: 'discovery:removeSource',
+    runNow: 'discovery:runNow',
+    listJobs: 'discovery:listJobs',
+    importPosts: 'discovery:importPosts',
+    importCsv: 'discovery:importCsv',
+    propertyLeads: 'discovery:propertyLeads',
+    businessLeads: 'discovery:businessLeads',
+    setLeadStatus: 'discovery:setLeadStatus'
+  },
+  social: {
+    connections: 'social:connections',
+    overview: 'social:overview',
+    openLogin: 'social:openLogin',
+    checkConnection: 'social:checkConnection',
+    closeBrowser: 'social:closeBrowser',
+    disconnect: 'social:disconnect',
+    startResearch: 'social:startResearch',
+    stopResearch: 'social:stopResearch',
+    cancelTask: 'social:cancelTask'
+  },
+  research: {
+    overview: 'research:overview',
+    previewPlan: 'research:previewPlan',
+    createRun: 'research:createRun',
+    get: 'research:get',
+    updatePlan: 'research:updatePlan',
+    discoverSources: 'research:discoverSources',
+    setSourceSelected: 'research:setSourceSelected',
+    start: 'research:start',
+    stop: 'research:stop',
+    cancel: 'research:cancel',
+    saveDaily: 'research:saveDaily',
+    setSavedEnabled: 'research:setSavedEnabled',
+    updateSaved: 'research:updateSaved',
+    chooseFolder: 'research:chooseFolder',
+    deleteSaved: 'research:deleteSaved'
+  },
+  reports: {
+    exportExcel: 'reports:exportExcel',
+    reveal: 'reports:reveal'
+  },
+  secrets: {
+    status: 'secrets:status',
+    set: 'secrets:set',
+    clear: 'secrets:clear'
+  },
+  backup: {
+    create: 'backup:create'
+  },
   followups: {
     list: 'followups:list',
     getDetail: 'followups:getDetail',
