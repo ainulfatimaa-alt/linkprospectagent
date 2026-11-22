@@ -18,6 +18,7 @@ import { toBusinessDate } from '../../shared/utils/time';
 import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
 import { AppError, NotFoundError, ValidationError, describeError } from '../errors';
 import { isChallengeState } from '../linkedin/pause-policy';
+import { CONNECTIONS_PAGE_TIMEOUT_MS, HISTORY_READ_TIMEOUT_MS, describeTimeout, withReadDeadline } from '../linkedin/read-deadline';
 import { classifyConversation, summariseThread, type Classification } from './conversation-classifier';
 
 export interface ConnectionSyncDeps {
@@ -38,6 +39,8 @@ export interface ConnectionSyncDeps {
   clearTimeoutFn?: typeof clearTimeout;
   /** Intra-batch pacing wait; tests inject an immediate resolver. */
   waitFn?: (ms: number) => Promise<void>;
+  /** Upper bound per browser read (tests shorten it). Defaults: HISTORY_READ_TIMEOUT_MS / CONNECTIONS_PAGE_TIMEOUT_MS. */
+  readTimeouts?: { historyMs?: number; connectionsPageMs?: number };
 }
 
 /** Hard caps for one explicit batch: never an unlimited / all-at-once pass. */
@@ -76,6 +79,10 @@ export class ConnectionSyncService {
   /** Reason the explicit batch in progress was stopped (pause / failure), null while it is healthy. */
   private batchProblem: string | null = null;
   private lastBatchOutcome: ConnectionSyncStatus['lastBatchOutcome'] = null;
+  /** Browser reads that overran their deadline and are still running; the browser lock is held until they settle. */
+  private stragglers: Promise<unknown>[] = [];
+  /** Set while the lock is held for a timed-out read that has not ended yet. */
+  private stuckRead: Promise<void> | null = null;
   private readonly now: () => Date;
   private readonly setTimeoutFn: typeof setTimeout;
   private readonly clearTimeoutFn: typeof clearTimeout;
@@ -261,6 +268,7 @@ export class ConnectionSyncService {
         this.pause(`LinkedIn is not ready (${session.state}${session.sessionPaused ? ', session paused' : ''}). Open LinkedIn Login / Check Connection, then try again.`, true);
         return;
       }
+      if (this.stuckRead) throw new AppError('BROWSER_BUSY', 'The last LinkedIn read timed out and is still running in the browser. Wait for it to end (or close the LinkedIn browser), then try again.');
       const release = this.deps.lock.tryAcquire('sync');
       if (!release) throw new AppError('BROWSER_BUSY', 'The LinkedIn browser is busy with a send. Try again in a moment.');
       this.abortBatch = false;
@@ -273,7 +281,7 @@ export class ConnectionSyncService {
         this.deps.activity.error('linkedin', 'CONNECTION_SYNC_ERROR', `Connection sync batch failed: ${msg}`, { cause: err });
         this.pause(`Batch failed: ${msg}`, true);
       } finally {
-        release();
+        this.releaseAfterStragglers(release);
       }
     })().finally(() => {
       this.batchInFlight = null;
@@ -383,13 +391,48 @@ export class ConnectionSyncService {
       this.deps.activity.error('linkedin', 'CONNECTION_SYNC_ERROR', `Connection sync batch failed: ${msg}`, { cause: err });
       this.pause(`Batch failed: ${msg}`);
     } finally {
-      release();
+      this.releaseAfterStragglers(release);
     }
+  }
+
+  /**
+   * Releases the shared browser lock now, or - when a read overran its deadline and is still running in the
+   * browser - only once that read settles, so a send can never start on a page that is still busy.
+   */
+  private releaseAfterStragglers(release: () => void): void {
+    if (this.stragglers.length === 0) {
+      release();
+      return;
+    }
+    const pending = this.stragglers;
+    this.stragglers = [];
+    this.stuckRead = Promise.all(pending).then(() => undefined).finally(() => {
+      this.stuckRead = null;
+      release();
+    });
+  }
+
+  private timedOut(reason: string): void {
+    this.deps.activity.error('linkedin', 'CONNECTION_SYNC_TIMEOUT', `Connection sync read timed out: ${reason}`, { metadata: { phase: this.deps.syncState.get().phase } });
+    this.deps.syncState.update({ last_error: reason });
+    this.pause(`Read timed out. ${reason}`, true);
+  }
+
+  /** True while a timed-out read still occupies the browser (the lock is held until it ends). */
+  get browserReadStuck(): boolean {
+    return this.stuckRead !== null || this.stragglers.length > 0;
   }
 
   private async connectionsBatch(batchSize: number): Promise<void> {
     const st = this.deps.syncState.get();
-    const page = await this.deps.provider.getExistingConnections({ offset: st.cursor_offset, lastSlug: st.cursor_last_slug }, batchSize);
+    const pageMs = this.deps.readTimeouts?.connectionsPageMs ?? CONNECTIONS_PAGE_TIMEOUT_MS;
+    const read = await withReadDeadline(this.deps.provider.getExistingConnections({ offset: st.cursor_offset, lastSlug: st.cursor_last_slug }, batchSize), pageMs);
+    if (read.timedOut) {
+      this.stragglers.push(read.pending);
+      this.timedOut(`Reading the connections list did not finish within ${describeTimeout(pageMs)}. Nothing from that read was saved; the cursor is unchanged.`);
+      return;
+    }
+    const page = read.value;
     this.observeState(page.accountState);
     if (!page.ok) {
       this.pause(`Could not read the connections list (${page.code}): ${page.message}`, true);
@@ -432,15 +475,19 @@ export class ConnectionSyncService {
       }
     }
     const next = page.nextCursor;
+    // The phase only moves forward. Once the list has been read to the end (phase 'conversations'), an explicit
+    // "Sync next batch" that finds more connections must not send the loop back to re-reading the list: anything new
+    // is simply pending history, which the conversations phase checks anyway.
+    const phase = st.phase === 'conversations' ? 'conversations' : next ? 'connections' : 'conversations';
     const updated = this.deps.syncState.update({
       cursor_offset: next?.offset ?? st.cursor_offset + page.items.length,
       cursor_last_slug: next?.lastSlug ?? st.cursor_last_slug,
       connections_discovered: st.connections_discovered + created,
       batches_run: st.batches_run + 1,
       last_batch_at: nowIso,
-      phase: next ? 'connections' : 'conversations'
+      phase
     });
-    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, `Connections batch: ${page.items.length} read, ${created} new${skipped ? `, ${skipped} skipped (not a profile URL)` : ''} (offset ${updated.cursor_offset}, ${this.deps.connections.count()} total).${next ? '' : ' List complete; inspecting conversations next.'}`, {
+    this.deps.activity.info('linkedin', OUTREACH_ACTIONS.CONNECTION_SYNC_PROGRESS, `Connections batch: ${page.items.length} read, ${created} new${skipped ? `, ${skipped} skipped (not a profile URL)` : ''} (offset ${updated.cursor_offset}, ${this.deps.connections.count()} total).${next || st.phase === 'conversations' ? '' : ' List complete; inspecting conversations next.'}`, {
       metadata: { read: page.items.length, created, skipped, offset: updated.cursor_offset, total: this.deps.connections.count(), phase: updated.phase }
     });
   }
@@ -526,7 +573,14 @@ export class ConnectionSyncService {
     let inspected = 0;
     for (const connection of connections) {
       if (opts.shouldContinue && !opts.shouldContinue()) break;
-      const history = await this.deps.provider.getConversationHistory({ profileUrl: connection.linkedinProfileUrl, expectedFullName: connection.fullName, expectedFirstName: connection.firstName });
+      const historyMs = this.deps.readTimeouts?.historyMs ?? HISTORY_READ_TIMEOUT_MS;
+      const read = await withReadDeadline(this.deps.provider.getConversationHistory({ profileUrl: connection.linkedinProfileUrl, expectedFullName: connection.fullName, expectedFirstName: connection.firstName }), historyMs);
+      if (read.timedOut) {
+        this.stragglers.push(read.pending);
+        this.timedOut(`Reading the conversation with ${connection.fullName || connection.linkedinProfileUrl} did not finish within ${describeTimeout(historyMs)}. Nothing was saved for it; it stays unchecked and is read again later.`);
+        break;
+      }
+      const history = read.value;
       this.observeState(history.accountState);
       if (!history.ok) {
         if (history.code === 'RECIPIENT_MISMATCH' || history.code === 'PROFILE_NOT_FOUND') {

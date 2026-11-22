@@ -1,10 +1,10 @@
 /**
  * Prepares a COPY of the test database for the meetings trial build.
  *
- * Run once, right after the copy is made (start-test-rc3-meetings.cmd does it):
+ * Run before EVERY start of the trial build (start-test-rc3-meetings.cmd does it):
  *   node scripts/electron-node.cjs node_modules/tsx/dist/cli.mjs scripts/prepare-meetings-trial.ts <copy.sqlite>
  *
- * It only makes the copy safe to open: every RUNNING campaign becomes PAUSED and
+ * It only makes the copy safe to open (idempotent): every RUNNING campaign becomes PAUSED and
  * the emergency stop (pauseAutomation) is switched on, so the trial build can
  * never resume a live campaign by itself. Nothing is deleted; message history,
  * connections and campaign membership are untouched. Migrations are applied by
@@ -22,7 +22,8 @@ if (!target || !existsSync(target)) {
   console.error('Usage: prepare-meetings-trial.ts <path to the COPY of the database>');
   process.exit(2);
 }
-if (basename(dirname(target)).toLowerCase() === 'linkprospect-testing') {
+const ACTIVE_TEST_DB = resolve('C:/Users/dell/Desktop/linkprospect-testing/linkprospect.sqlite');
+if (target.toLowerCase() === ACTIVE_TEST_DB.toLowerCase() || basename(dirname(target)).toLowerCase() === 'linkprospect-testing') {
   console.error(`Refusing: ${target} is the active test database, not a copy.`);
   process.exit(2);
 }

@@ -6,6 +6,7 @@ import type { ConnectionRecord, ConversationState, FollowUpCandidate, StaleOutbo
 import { OUTREACH_ACTIONS, STALE_OUTBOUND_REFRESH_AFTER_HOURS, STALE_OUTBOUND_REFRESH_BATCH } from '../../shared/constants/app';
 import { AppError, ValidationError, describeError } from '../errors';
 import { isChallengeState } from '../linkedin/pause-policy';
+import { HISTORY_READ_TIMEOUT_MS, describeTimeout, withReadDeadline } from '../linkedin/read-deadline';
 import { MAX_HISTORY_BATCH } from './connection-sync.service';
 import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
 
@@ -53,6 +54,8 @@ export interface StaleOutboundRefreshDeps {
   lock: SendLock;
   now?: () => Date;
   waitFn?: (ms: number) => Promise<void>;
+  /** Upper bound for one thread read (tests shorten it). Default HISTORY_READ_TIMEOUT_MS. */
+  historyReadTimeoutMs?: number;
 }
 
 export interface StaleOutboundRefreshOptions {
@@ -113,6 +116,8 @@ function boundedTrace(trace: readonly { step: string; at: string; elapsedMs: num
  * which runs only inside a RUNNING campaign's scheduler cycle.
  */
 export class StaleOutboundRefreshService {
+  /** Thread reads that overran their deadline and still occupy the browser (the lock is held until they end). */
+  private stragglers: Promise<unknown>[] = [];
   private inFlight: Promise<StaleOutboundRefreshReport> | null = null;
   private readonly now: () => Date;
 
@@ -214,7 +219,11 @@ export class StaleOutboundRefreshService {
         else if (plan.slice(index + 1).some((next) => 'connection' in next)) await this.wait(1_500 + Math.floor(Math.random() * 1_500));
       }
     } finally {
-      release();
+      // A read that overran its deadline may still be using the browser: keep the lock until it ends.
+      const pending = this.stragglers;
+      this.stragglers = [];
+      if (pending.length === 0) release();
+      else void Promise.all(pending).finally(release);
     }
 
     const final = report({ results, stoppedReason });
@@ -278,8 +287,15 @@ export class StaleOutboundRefreshService {
    */
   private async refreshOne(connection: ConnectionRecord): Promise<{ result: StaleOutboundRefreshResult; stop: string | null }> {
     let history: Awaited<ReturnType<LinkedInProvider['getConversationHistory']>>;
+    const ms = this.deps.historyReadTimeoutMs ?? HISTORY_READ_TIMEOUT_MS;
     try {
-      history = await this.deps.reader.getConversationHistory({ profileUrl: connection.linkedinProfileUrl, expectedFullName: connection.fullName, expectedFirstName: connection.firstName });
+      const read = await withReadDeadline(this.deps.reader.getConversationHistory({ profileUrl: connection.linkedinProfileUrl, expectedFullName: connection.fullName, expectedFirstName: connection.firstName }), ms);
+      if (read.timedOut) {
+        this.stragglers.push(read.pending);
+        const reason = `reading ${connection.fullName || connection.linkedinProfileUrl} did not finish within ${describeTimeout(ms)}; the batch was stopped and the browser is released when that read ends.`;
+        return { result: this.result(connection, 'failed', 'READ_TIMEOUT', `The thread read timed out. Nothing was written for this prospect; it stays due.`), stop: reason };
+      }
+      history = read.value;
     } catch (err) {
       return { result: this.result(connection, 'failed', 'READ_ERROR', `The thread could not be read: ${describeError(err)}`), stop: null };
     }

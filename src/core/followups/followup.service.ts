@@ -16,7 +16,7 @@ import { FOLLOWUP_SYSTEM, buildFollowUpPrompt } from '../groq/prompts/followup';
 import { validateFirstMessage, type FirstMessageRules } from '../outreach/first-message.validation';
 import { computeSendFingerprint } from '../outreach/send-fingerprint';
 import type { Classification } from '../connections/conversation-classifier';
-import { evaluateFollowUp, type FollowUpPolicyDecision } from './followup-policy';
+import { evaluateFollowUp, priorFollowUpCount, type FollowUpPolicyDecision } from './followup-policy';
 
 /** Strict Groq contract for follow-ups. */
 export const FollowUpDraftSchema = z
@@ -255,7 +255,7 @@ export class FollowUpService {
       const lastIn = this.deps.messages.lastInbound(p.id);
       if (lastIn && Date.parse(lastIn.sentAt ?? lastIn.createdAt) > Date.parse(lastOut.sentAt)) continue;
       if (Date.parse(lastOut.sentAt) + s.followUpMinimumHoursAfterOutbound * 3_600_000 > this.now().getTime()) continue;
-      if (this.deps.candidates.sentCount(p.id) >= s.followUpMaximumAttempts) continue;
+      if (this.priorFollowUps(p) >= s.followUpMaximumAttempts) continue;
       if (this.ensureCandidate(p, connection?.id ?? null, `Follow-up due: ${s.followUpMinimumHoursAfterOutbound} h since the last outbound message with no reply.`)) created++;
     }
     return created;
@@ -338,6 +338,11 @@ export class FollowUpService {
     });
   }
 
+  /** Follow-ups already delivered (app-sent and imported history); see priorFollowUpCount. */
+  priorFollowUps(prospect: ProspectRecord): number {
+    return priorFollowUpCount({ appSentFollowUps: this.deps.candidates.sentCount(prospect.id), confirmedOutboundMessages: this.deps.messages.countConfirmedOutbound(prospect.id), conversationStage: prospect.conversationStage });
+  }
+
   private policyFor(prospect: ProspectRecord, ctx: { lastOutboundAt: string | null; lastInboundAt: string | null; conversationState: Classification['state']; trigger: 'manual' | 'scheduler'; excludeCandidateId?: number }): FollowUpPolicyDecision {
     const s = this.deps.settings.getAll();
     const live = this.deps.candidates.liveForProspect(prospect.id);
@@ -352,7 +357,7 @@ export class FollowUpService {
       requiresReview: prospect.requiresReview,
       lastOutboundAt: ctx.lastOutboundAt,
       lastInboundAt: ctx.lastInboundAt,
-      sentFollowUps: this.deps.candidates.sentCount(prospect.id),
+      sentFollowUps: this.priorFollowUps(prospect),
       duplicateStageCandidate: Boolean(live && live.id !== ctx.excludeCandidateId),
       uncertainPending: this.deps.candidates.hasUncertain(prospect.id) || this.deps.messages.hasOutboundInSendPath(prospect.id),
       inboundMessageCount: this.deps.messages.countInbound(prospect.id),

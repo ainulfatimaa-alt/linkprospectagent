@@ -204,6 +204,10 @@ export class GoogleCalendarProvider implements CalendarProvider {
         resolveCode = res;
         rejectCode = rej;
       });
+      // The redirect (or the timeout) can settle `code` before connect() awaits it - e.g. while the browser is still
+      // being opened, or after opening it failed. Observe it now so that is never an unhandled rejection; connect()
+      // still receives the same rejection when it awaits.
+      code.catch(() => undefined);
       const timer = setTimeout(() => rejectCode(new CalendarError('TIMEOUT', 'The Google sign-in was not completed within 5 minutes.')), this.deps.connectTimeoutMs ?? CONNECT_TIMEOUT_MS);
       const finish = (fn: () => void): void => {
         clearTimeout(timer);

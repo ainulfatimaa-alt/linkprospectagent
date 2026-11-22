@@ -190,7 +190,11 @@ const api: LinkProspectApi = {
     listCalendars: () => ipcRenderer.invoke(IPC.meetings.listCalendars),
     selectCalendar: (calendarId) => ipcRenderer.invoke(IPC.meetings.selectCalendar, { calendarId }),
     setClientSecret: (value) => ipcRenderer.invoke(IPC.meetings.setClientSecret, { value }),
-    clearClientSecret: () => ipcRenderer.invoke(IPC.meetings.clearClientSecret)
+    clearClientSecret: () => ipcRenderer.invoke(IPC.meetings.clearClientSecret),
+    testCheck: () => ipcRenderer.invoke(IPC.meetings.testCheck),
+    testCreate: (start, attendeeEmail) => ipcRenderer.invoke(IPC.meetings.testCreate, { start, attendeeEmail }),
+    testReschedule: (start) => ipcRenderer.invoke(IPC.meetings.testReschedule, { start }),
+    testCancel: () => ipcRenderer.invoke(IPC.meetings.testCancel)
   }
 };
 

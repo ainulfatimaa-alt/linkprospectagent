@@ -12,7 +12,7 @@ export interface FollowUpPolicyInput {
   requiresReview: boolean;
   lastOutboundAt: string | null;
   lastInboundAt: string | null;
-  /** Follow-ups already confirmed for this prospect. */
+  /** Follow-ups already delivered to this prospect: use priorFollowUpCount (app-sent AND imported history). */
   sentFollowUps: number;
   /** Another live candidate for the same conversation stage already exists. */
   duplicateStageCandidate: boolean;
@@ -90,4 +90,18 @@ export function evaluateFollowUp(i: FollowUpPolicyInput): FollowUpPolicyDecision
   }
 
   return { eligible: true, status: 'CANDIDATE', reason: null, message: i.followUpRequireApproval ? 'Eligible for a follow-up (operator action required to send).' : 'Eligible for an automatic follow-up.', eligibleAt: eligibleAt.toISOString() };
+}
+
+/**
+ * Follow-ups this contact has already received, for followUpMaximumAttempts.
+ *
+ * The no-reply sequence only applies to contacts who never replied, so every
+ * delivered outbound message after the first one was a follow-up - whether the
+ * app sent it or it was imported from the LinkedIn thread history. Counting
+ * only the app's own SENT candidate rows (the RC4 behaviour) let a contact who
+ * had already been followed up many times by hand receive the full allowance
+ * again. The largest of the three sources is used (conservative).
+ */
+export function priorFollowUpCount(i: { appSentFollowUps: number; confirmedOutboundMessages: number; conversationStage: number }): number {
+  return Math.max(i.appSentFollowUps, i.confirmedOutboundMessages - 1, i.conversationStage - 1, 0);
 }

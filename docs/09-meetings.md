@@ -121,14 +121,30 @@ Defaults on a new installation:
 | Book automatically when the contact confirms one offered time | **off** |
 | Supervised acceptance passed | **off** (required before the two settings above can change) |
 
-Suggested supervised acceptance (with the client present):
+### Supervised calendar test (before any real booking)
 
-1. Connect, choose the calendar, verify the link. Check the badge says CONNECTED with the right account.
-2. On a test contact, approve a proposal; check the three times are free in Google Calendar, on weekdays, ending by 5 PM UAE time.
-3. Reply as the contact choosing one time; book it from Meetings; check the event in Google Calendar, then approve the confirmation.
-4. Repeat with an email in the reply; check the invitation arrives.
-5. Move and cancel that meeting; check Google Calendar follows.
-6. Only then tick *Supervised acceptance passed*, and decide whether to switch on automatic booking.
+**Settings → Meeting Automation → Calendar test (supervised).** Each step is one click; steps 2-4 ask for confirmation. They act only on one event titled **"[LinkProspect TEST] Calendar check - safe to delete"**. It is never a real meeting, never appears in Meetings, and nothing is sent on LinkedIn.
+
+| Step | What it does | Writes to Google? |
+|---|---|---|
+| 1. Check connection and availability | Confirms the account (linkprospectsuae@gmail.com), permissions and selected calendar; reads free/busy; lists the next free slots under the rules (Mon-Fri, 9:00-17:00 UAE time, ending by 17:00, 20 minutes, buffer). | No (read-only) |
+| 2. Create test event | Creates the test event at the chosen free slot. With a *test attendee email*, Google emails that address an invitation; without one, nobody is emailed. | Yes |
+| 3. Move test event | Moves it to another free slot (the test attendee gets an update). | Yes |
+| 4. Cancel test event | Deletes it (the test attendee gets a cancellation). Also the clean-up if a test is interrupted. | Yes |
+
+Use as test attendee only an address the client controls. In Google Calendar, check after each step: the title, the time in UAE time, the location (the Meet link), and the attendee's email. Times outside the rules, busy times and times less than one hour ahead are refused before anything is written.
+
+The trial build starts with the campaign PAUSED and the emergency stop ON (re-applied at every start by the trial launcher), so no LinkedIn message can be sent during these steps.
+
+### Then, with a test contact
+
+1. On a test contact, approve a proposal; check the three times are free in Google Calendar, on weekdays, ending by 5 PM UAE time.
+2. Reply as the contact choosing one time; book it from Meetings; check the event in Google Calendar, then approve the confirmation.
+3. Repeat with an email in the reply; check the invitation arrives.
+4. Move and cancel that meeting; check Google Calendar follows.
+5. Only then tick *Supervised acceptance passed*, and decide whether to switch on automatic booking.
+
+These steps need LinkedIn sending, so they come after a separate approval to lift the emergency stop.
 
 ## 8. Troubleshooting
 

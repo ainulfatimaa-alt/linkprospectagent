@@ -36,3 +36,7 @@ export const MeetingExportSchema = z.object({ format: z.enum(['csv', 'xlsx']), q
 export const CalendarSelectSchema = z.object({ calendarId: z.string().trim().min(1).max(300) }).strict();
 
 export const ClientSecretSchema = z.object({ value: z.string().trim().min(10).max(500) }).strict();
+
+/** Supervised calendar test: create (optional test attendee) / reschedule. */
+export const CalendarTestCreateSchema = z.object({ start: z.string().datetime(), attendeeEmail: z.string().trim().max(254).nullable() }).strict();
+export const CalendarTestRescheduleSchema = z.object({ start: z.string().datetime() }).strict();

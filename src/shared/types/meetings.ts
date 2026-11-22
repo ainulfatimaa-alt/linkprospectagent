@@ -256,3 +256,35 @@ export interface MeetingExportResult {
   path: string | null;
   count: number;
 }
+
+/** Supervised calendar acceptance test: the clearly-labelled test event (never a real meeting). */
+export interface CalendarTestEvent {
+  eventId: string;
+  calendarId: string;
+  start: string;
+  end: string;
+  attendee: string | null;
+  /** True only when Google accepted the write with sendUpdates=all for a test attendee. */
+  invitationSent: boolean;
+  htmlLink: string | null;
+  state: 'CREATED' | 'RESCHEDULED' | 'CANCELLED';
+  at: string;
+}
+
+/** Read-only result of the calendar test check (OAuth, permissions, calendars, free/busy). */
+export interface CalendarTestCheck {
+  ok: boolean;
+  problems: string[];
+  state: CalendarConnectionState;
+  connectedAccount: string | null;
+  expectedAccount: string;
+  calendarId: string | null;
+  calendarName: string | null;
+  calendars: { id: string; name: string; primary: boolean }[];
+  /** Busy intervals Google returned for the look-ahead window (null = not read). */
+  busyIntervals: number | null;
+  freeSlots: (MeetingSlot & { label: string })[];
+  rules: string;
+  current: CalendarTestEvent | null;
+  checkedAt: string;
+}

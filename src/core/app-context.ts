@@ -64,6 +64,7 @@ import { SOCIAL_PLATFORMS, type SocialConnectionsSummary, type SocialPlatform } 
 import { ExcelReportService } from './reports/excel-report.service';
 import { MeetingRepository } from './database/repositories/meeting.repository';
 import { MeetingService } from './meetings/meeting.service';
+import { CalendarTestService } from './meetings/calendar-test.service';
 import { GoogleCalendarProvider } from './meetings/google-calendar.provider';
 import type { CalendarProvider } from './meetings/calendar-provider';
 import { DEFAULT_GROQ_MODEL, OUTREACH_ACTIONS } from '../shared/constants/app';
@@ -107,6 +108,8 @@ export interface AppContextOptions {
   calendarProviderFactory?: () => CalendarProvider;
   /** Test seam: fake fetch for the Google OAuth / Calendar endpoints. */
   googleFetch?: typeof fetch;
+  /** Test seam: shorter upper bounds for LinkedIn browser reads (sync + stale-outbound refresh). */
+  linkedinReadTimeouts?: { historyMs?: number; connectionsPageMs?: number };
 }
 
 /**
@@ -179,6 +182,8 @@ export class AppContext {
   readonly meetingRepo: MeetingRepository;
   readonly calendar: CalendarProvider;
   readonly meetings: MeetingService;
+  /** Supervised calendar acceptance test (operator clicks only). */
+  readonly calendarTest: CalendarTestService;
 
   private constructor(opts: AppContextOptions, db: AppDatabase) {
     const now = opts.now ?? (() => new Date());
@@ -323,7 +328,8 @@ export class AppContext {
       now,
       setTimeoutFn: opts.timers?.setTimeoutFn,
       clearTimeoutFn: opts.timers?.clearTimeoutFn,
-      waitFn: opts.timers?.waitFn
+      waitFn: opts.timers?.waitFn,
+      readTimeouts: opts.linkedinReadTimeouts
     });
     connectionSyncRef = this.connectionSync;
     this.replies = new InboundReplyService({
@@ -388,6 +394,15 @@ export class AppContext {
       now
     });
     this.replies.attachMeetingPlanner(this.meetings);
+    this.calendarTest = new CalendarTestService({
+      calendar: this.calendar,
+      meetingRepo: this.meetingRepo,
+      activity: this.activity,
+      schedule: () => this.meetings.schedule(),
+      linkStatus: () => this.meetings.linkStatus(),
+      freeSlots: (limit) => this.meetings.availability(null, limit),
+      now
+    });
     this.whatsappProvider = opts.whatsappProviderFactory ? opts.whatsappProviderFactory() : new UnavailableWhatsAppProvider();
     this.whatsapp = new WhatsAppService({
       provider: this.whatsappProvider,
@@ -563,7 +578,8 @@ export class AppContext {
       activity: this.activity,
       lock: this.sendLock,
       now,
-      waitFn: opts.timers?.waitFn
+      waitFn: opts.timers?.waitFn,
+      historyReadTimeoutMs: opts.linkedinReadTimeouts?.historyMs
     });
     this.replenishment = new CampaignReplenishmentService({
       campaigns: this.campaigns,

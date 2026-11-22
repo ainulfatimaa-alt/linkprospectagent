@@ -11,7 +11,7 @@ import type { FollowUpRepository } from '../database/repositories/followup.repos
 import type { ReplyCandidateRepository } from '../database/repositories/reply-candidate.repository';
 import type { ReplyCandidate } from '../../shared/types/replies';
 import type { ConnectionRepository } from '../database/repositories/connection.repository';
-import type { FirstMessageSendResult, MessageRecord, SendBlockReason, SendMode, SendTrigger } from '../../shared/types/outreach';
+import type { FirstMessageSendResult, MessageRecord, SendBlockReason, SendMode, SendResultCode, SendTrigger } from '../../shared/types/outreach';
 import type { FollowUpCandidate } from '../../shared/types/connections';
 import type { ProspectRecord } from '../../shared/types/prospect';
 import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
@@ -20,7 +20,7 @@ import { OUTREACH_ACTIONS } from '../../shared/constants/app';
 import { isChallengeState } from '../linkedin/pause-policy';
 import { NotFoundError, ValidationError, describeError } from '../errors';
 import { BLOCK_MESSAGE, evaluatePreSend, type PreSendDecision } from './pre-send-policy';
-import { evaluateFollowUp } from '../followups/followup-policy';
+import { evaluateFollowUp, priorFollowUpCount } from '../followups/followup-policy';
 import { SendLock } from './send-lock';
 
 /** Browser-side verification outcomes that contradict the prospect's record; an automatic retry can never resolve them. */
@@ -33,6 +33,15 @@ export const VERIFICATION_BLOCK_CODES: ReadonlySet<SendBlockReason> = new Set<Se
   'COMPOSER_NOT_EMPTY',
   'INVALID_PROFILE_URL'
 ]);
+
+/**
+ * FAILED codes that describe the recipient, not the browser: LinkedIn says the
+ * profile does not exist or is unavailable. Retrying can never succeed, so the
+ * candidate and prospect are parked for review (live REQUIRES_REVIEW row: no
+ * new candidate is created, nothing is re-drafted or re-sent automatically).
+ * The send itself stays a normal FAILED (it still counts toward the halt).
+ */
+export const PERMANENT_FAILURE_CODES: ReadonlySet<SendResultCode> = new Set<SendResultCode>(['PROFILE_NOT_FOUND']);
 
 export interface OutboundSendDeps {
   provider: LinkedInProvider;
@@ -322,7 +331,7 @@ export class OutboundSendService {
         requiresReview: prospect.requiresReview,
         lastOutboundAt: candidate?.lastOutboundAt ?? lastOut?.sentAt ?? null,
         lastInboundAt: lastIn?.sentAt ?? candidate?.lastInboundAt ?? null,
-        sentFollowUps: this.deps.followUps.sentCount(prospect.id),
+        sentFollowUps: priorFollowUpCount({ appSentFollowUps: this.deps.followUps.sentCount(prospect.id), confirmedOutboundMessages: this.deps.messages.countConfirmedOutbound(prospect.id), conversationStage: prospect.conversationStage }),
         duplicateStageCandidate: false,
         uncertainPending: this.deps.followUps.hasUncertain(prospect.id),
         // Manual "Send now" and the scheduler alike: a contact who has ever replied is never sent a no-reply follow-up.
@@ -415,6 +424,12 @@ export class OutboundSendService {
         }
         this.deps.prospects.recordAction(prospect.id, actions.failed, nowIso);
         this.deps.activity.error('linkedin', actions.failed, `${label} to ${who} failed (${result.code}): ${result.message}`, { entityType: 'prospect', entityId: String(prospect.id), metadata: meta });
+        if (PERMANENT_FAILURE_CODES.has(result.code)) {
+          const why = `${result.code}: ${result.message} Not retried automatically; check the profile on LinkedIn.`;
+          if (candidate) this.deps.followUps.setStatus(candidate.id, 'REQUIRES_REVIEW', why);
+          if (replyCandidate) this.deps.replies.setStatus(replyCandidate.id, 'REQUIRES_REVIEW', why);
+          this.flagForReview(prospect, result.code, result.message, trigger, mode);
+        }
         this.maybeLogSendPaused(result.accountState, who);
         return { ...base, outcome: 'FAILED', code: result.code, message: result.message };
       }
@@ -589,7 +604,7 @@ export class OutboundSendService {
    * flagged and remain retryable by the normal cycle. Follow-ups are
    * approval-gated operator sends and keep their per-attempt block codes.
    */
-  private flagForReview(prospect: ProspectRecord, code: SendBlockReason, message: string, trigger: SendTrigger, mode: SendMode): void {
+  private flagForReview(prospect: ProspectRecord, code: SendResultCode, message: string, trigger: SendTrigger, mode: SendMode): void {
     if (prospect.requiresReview) return;
     const reason = `${code} at send time (${mode}): ${message}`;
     this.deps.prospects.setRequiresReview(prospect.id, true, reason);

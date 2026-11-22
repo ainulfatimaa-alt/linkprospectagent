@@ -184,7 +184,11 @@ export const IPC = {
     listCalendars: 'meetings:listCalendars',
     selectCalendar: 'meetings:selectCalendar',
     setClientSecret: 'meetings:setClientSecret',
-    clearClientSecret: 'meetings:clearClientSecret'
+    clearClientSecret: 'meetings:clearClientSecret',
+    testCheck: 'meetings:testCheck',
+    testCreate: 'meetings:testCreate',
+    testReschedule: 'meetings:testReschedule',
+    testCancel: 'meetings:testCancel'
   }
 } as const;
 

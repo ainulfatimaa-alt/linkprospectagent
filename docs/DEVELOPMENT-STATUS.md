@@ -179,3 +179,37 @@ AI meeting proposals and Google Calendar booking. Operator guide: [09-meetings.m
 The supervised steps are in [09-meetings.md](09-meetings.md#7-safe-rollout).
 
 **Known issues inherited from RC4** (unchanged by this branch, see the earlier diagnoses): a PROFILE_NOT_FOUND follow-up can be retried in a loop and starve replenishment; *Sync next batch* can move the phase from conversations back to connections; connection-sync browser reads have no time bound; the follow-up cap counts only app-sent follow-ups.
+
+## RC3 + Meetings, phase 2 (2026-11-22): RC4 fixes and supervised calendar test
+
+**Four inherited RC4 issues fixed** (regression tests: `tests/rc4-regressions.test.ts`, 13 tests):
+
+1. **PROFILE_NOT_FOUND retry loop.**
+   - *Cause:* a send that failed because LinkedIn says the profile does not exist ended as FAILED. FAILED is not a "live" follow-up status, so `ensureDueCandidates` created a new candidate on the next cycle, which was drafted (Groq call), sent, failed again and halted the scheduler (17 times for one contact).
+   - *Fix:* PROFILE_NOT_FOUND is a permanent failure (`PERMANENT_FAILURE_CODES`). The send stays FAILED and still counts toward the two-failure halt. The follow-up/reply candidate becomes REQUIRES_REVIEW (live, so no new one is created) and the prospect is flagged for review. Nothing is re-drafted or re-sent automatically. Transient failures are unchanged.
+2. **"Sync next batch" returned to the connections phase.**
+   - *Cause:* `connectionsBatch` set `phase = next ? 'connections' : 'conversations'` even when the list had already been completed.
+   - *Fix:* the phase only moves forward. Newly found connections after completion are simply pending history. The cursor still advances; checked history is never reset.
+3. **No upper time bound on LinkedIn reads.**
+   - *Cause:* a read that never returned kept the batch "in progress" and every sync button disabled.
+   - *Fix:* `read-deadline.ts`: 2 minutes per conversation read, 3 minutes per connections page (sync and stale-outbound refresh). On a timeout the batch stops with a clear reason, nothing from the late read is written, and the connection stays unchecked.
+   - The browser lock is held until the stuck read actually ends, so no send can start on a busy page; another batch explains that the read is still running.
+4. **Follow-up cap ignored imported outbound history.**
+   - *Cause:* `followUpMaximumAttempts` counted only the app's own SENT follow-up rows.
+   - *Fix:* `priorFollowUpCount` = max(app-sent follow-ups, delivered outbound messages − 1, conversation stage − 1), used when creating candidates, when drafting (policy) and at send time.
+   - Effect on the testing data: contacts already followed up several times by hand (stages 7-10) get no further automatic follow-up with the default cap of 2.
+
+**Supervised Google Calendar test** (Settings → Meeting Automation → *Calendar test (supervised)*, `calendar-test.service.ts`, `tests/calendar-test.test.ts`, 7 tests):
+- step 1 is read-only (account, permissions, calendars, free/busy, free slots under the rules);
+- steps 2-4 (create / move / cancel) are one confirmed operator click each, on a single event titled "[LinkProspect TEST] Calendar check - safe to delete", id namespace `lp<salt>t…` (never a meeting id);
+- an invitation is sent only to a test attendee typed by the operator (otherwise `sendUpdates=none`); the same schedule rules and free/busy check as real bookings;
+- a lost answer is verified by id, one test event at a time, and its state survives a restart;
+- no meeting row, approval or LinkedIn message is ever created.
+
+**Trial launcher:** the safety preparation (running campaigns → PAUSED, emergency stop ON, in the copy only) now runs before **every** start, not only when the copy is created. `prepare-meetings-trial.ts` refuses the active test database by exact path and by folder.
+
+**Also fixed:** the Google sign-in listener could leave a rejected promise unobserved (a redirect arriving while the browser was still being opened, or a time-out after opening failed). The sign-in was still refused correctly, but Node reported an unhandled rejection; it is now observed when created.
+
+**Checks (2026-11-22):** typecheck and lint clean; full suite 75 files, 1049 tests passing (1029 before this phase + 13 RC4 regressions + 7 calendar test). The sign-in fix was re-verified on the OAuth and meeting-flow files (44 tests, no unhandled errors).
+
+**Not yet done in this phase (disk full, 0.2 GB free):** rebuild of `release-rc3-meetings`, packaged smoke test and on-screen UI check. The build from phase 1 in that folder does **not** contain these fixes.

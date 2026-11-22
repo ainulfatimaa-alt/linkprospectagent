@@ -13,6 +13,7 @@ import type { AppSettings } from '../../../shared/schemas/settings.schema';
 import type { CalendarConnectionStatus, CalendarSummary, MeetingLinkStatus } from '../../../shared/types/meetings';
 import { fmtDate } from '../outreach/outreach-labels';
 import { WEEKDAY_NAMES } from './meeting-labels';
+import { CalendarTestPanel } from './CalendarTestPanel';
 
 interface Props {
   form: AppSettings;
@@ -314,6 +315,8 @@ export function MeetingAutomationPanel({ form, saved, set, onSettingsChanged }: 
           help="Off: the app's own meeting messages (times, clarifications, confirmations) are approved automatically and sent in the next paced slot while the campaign runs. Other replies always need approval."
         />
       </Panel>
+
+      <CalendarTestPanel onChanged={() => void load()} />
 
       <Panel title="Automation activity" hint="The latest meeting-automation events.">
         {activity.length === 0 ? (

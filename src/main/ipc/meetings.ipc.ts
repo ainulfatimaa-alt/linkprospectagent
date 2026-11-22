@@ -4,6 +4,8 @@ import { z } from 'zod';
 import { IPC } from '../../shared/constants/ipc-channels';
 import {
   CalendarSelectSchema,
+  CalendarTestCreateSchema,
+  CalendarTestRescheduleSchema,
   ClientSecretSchema,
   MeetingAttendeeSchema,
   MeetingAvailabilitySchema,
@@ -92,4 +94,10 @@ export function registerMeetingsIpc(ctx: AppContext): void {
     ctx.activity.info('meetings', 'GOOGLE_CLIENT_SECRET_CLEARED', 'Google OAuth client secret removed.');
     return ctx.calendar.status();
   });
+
+  // Supervised calendar test: the check is read-only; each write is one explicit operator click.
+  handleIpc(ctx, IPC.meetings.testCheck, z.undefined(), () => calendarCall(() => ctx.calendarTest.check()));
+  handleIpc(ctx, IPC.meetings.testCreate, CalendarTestCreateSchema, (q) => calendarCall(() => ctx.calendarTest.create(q)));
+  handleIpc(ctx, IPC.meetings.testReschedule, CalendarTestRescheduleSchema, ({ start }) => calendarCall(() => ctx.calendarTest.reschedule(start)));
+  handleIpc(ctx, IPC.meetings.testCancel, z.undefined(), () => calendarCall(() => ctx.calendarTest.cancel()));
 }

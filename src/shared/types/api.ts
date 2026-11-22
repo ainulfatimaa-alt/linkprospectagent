@@ -31,7 +31,7 @@ import type { WhatsAppLogEntry, WhatsAppStatusView } from './whatsapp';
 import type { BusinessLead, DiscoveryJob, DiscoveryOverview, DiscoverySource, DiscoverySourceKind, ImportSummary, LeadFilter, ManualImportItem, PropertyLead } from './discovery';
 import type { SocialConnectionsSummary, SocialPlatform, SocialResearchOverview, SocialResearchProgress, SocialResearchTask, SocialSessionStatus } from './social';
 import type { ResearchOverview, ResearchPlan, ResearchRunDetail, SavedResearch, SourceDiscoveryResult } from './research';
-import type { CalendarConnectionStatus, CalendarSummary, MeetingActionResult, MeetingDetail, MeetingExportResult, MeetingLinkStatus, MeetingListItem, MeetingListQuery, MeetingOverview, MeetingSlot } from './meetings';
+import type { CalendarConnectionStatus, CalendarSummary, CalendarTestCheck, CalendarTestEvent, MeetingActionResult, MeetingDetail, MeetingExportResult, MeetingLinkStatus, MeetingListItem, MeetingListQuery, MeetingOverview, MeetingSlot } from './meetings';
 
 export type SecretName = 'groqApiKey' | 'redditClientId' | 'redditClientSecret' | 'metaAccessToken';
 export interface SecretsView {
@@ -281,5 +281,11 @@ export interface LinkProspectApi {
     selectCalendar(calendarId: string): Promise<IpcResult<CalendarConnectionStatus>>;
     setClientSecret(value: string): Promise<IpcResult<CalendarConnectionStatus>>;
     clearClientSecret(): Promise<IpcResult<CalendarConnectionStatus>>;
+    /** Read-only: OAuth, permissions, calendars and free/busy. Creates nothing. */
+    testCheck(): Promise<IpcResult<CalendarTestCheck>>;
+    /** Creates the clearly-labelled test event; an invitation is sent only when attendeeEmail is given. */
+    testCreate(start: string, attendeeEmail: string | null): Promise<IpcResult<CalendarTestEvent>>;
+    testReschedule(start: string): Promise<IpcResult<CalendarTestEvent>>;
+    testCancel(): Promise<IpcResult<CalendarTestEvent>>;
   };
 }
