@@ -6,6 +6,10 @@
 const SECRET_PATTERNS: RegExp[] = [
   /gsk_[A-Za-z0-9_-]{10,}/g, // Groq keys
   /sk-[A-Za-z0-9_-]{10,}/g,
+  /ya29\.[A-Za-z0-9._-]{10,}/g, // Google OAuth access tokens
+  /1\/\/[A-Za-z0-9._-]{20,}/g, // Google OAuth refresh tokens
+  /GOCSPX-[A-Za-z0-9_-]{10,}/g, // Google OAuth client secrets
+  /\b4\/[0-9A-Za-z_-]{20,}/g, // Google OAuth authorisation codes
   /Bearer\s+[A-Za-z0-9._-]{10,}/gi,
   /(api[_-]?key|token|secret|password|authorization)(["']?\s*[:=]\s*["']?)[^\s"',;]+/gi
 ];

@@ -22,8 +22,9 @@ import { Select } from '../components/forms/Select';
 import { fmtDate } from '../components/outreach/outreach-labels';
 import { SocialConnections } from '../components/social/SocialConnections';
 import type { SocialConnectionsSummary } from '../../shared/types/social';
+import { MeetingAutomationPanel } from '../components/meetings/MeetingAutomationPanel';
 
-type Section = 'general' | 'groq' | 'linkedin' | 'approvals' | 'discovery' | 'security';
+type Section = 'general' | 'groq' | 'linkedin' | 'approvals' | 'meetings' | 'discovery' | 'security';
 type Status = { kind: 'success' | 'error' | 'info' | 'warning'; message: string; details?: string[] } | null;
 
 const SECTIONS: { id: Section; label: string }[] = [
@@ -31,6 +32,7 @@ const SECTIONS: { id: Section; label: string }[] = [
   { id: 'groq', label: 'AI (Groq)' },
   { id: 'linkedin', label: 'LinkedIn automation' },
   { id: 'approvals', label: 'Approvals & WhatsApp' },
+  { id: 'meetings', label: 'Meeting Automation' },
   { id: 'discovery', label: 'Lead discovery' },
   { id: 'security', label: 'Security & backup' }
 ];
@@ -572,6 +574,24 @@ export function SettingsPage(): JSX.Element {
                 </Panel>
               )}
             </>
+          )}
+
+          {section === 'meetings' && saved && (
+            <MeetingAutomationPanel
+              form={form}
+              saved={saved}
+              set={set}
+              onSettingsChanged={() =>
+                void unwrap(getApi().settings.getAll())
+                  .then((fresh) => {
+                    // Keys written by the meeting actions themselves; the rest of the form keeps any unsaved edits.
+                    const keys = ['googleCalendarId', 'googleCalendarName', 'meetingLinkVerifiedAt'] as const;
+                    setSaved((prev) => (prev ? { ...prev, ...Object.fromEntries(keys.map((k) => [k, fresh[k]])) } : fresh));
+                    setForm((prev) => (prev ? { ...prev, ...Object.fromEntries(keys.map((k) => [k, fresh[k]])) } : fresh));
+                  })
+                  .catch(() => undefined)
+              }
+            />
           )}
 
           {section === 'security' && (

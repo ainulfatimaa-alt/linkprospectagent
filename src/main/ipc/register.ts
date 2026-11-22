@@ -15,6 +15,7 @@ import { registerWhatsAppIpc } from './whatsapp.ipc';
 import { registerDiscoveryIpc } from './discovery.ipc';
 import { registerSocialIpc } from './social.ipc';
 import { registerResearchIpc } from './research.ipc';
+import { registerMeetingsIpc } from './meetings.ipc';
 
 /** Registers every IPC handler. This is the complete list of what the renderer can call. */
 export function registerAllIpc(ctx: AppContext): void {
@@ -35,4 +36,5 @@ export function registerAllIpc(ctx: AppContext): void {
   registerDiscoveryIpc(ctx);
   registerSocialIpc(ctx);
   registerResearchIpc(ctx);
+  registerMeetingsIpc(ctx);
 }

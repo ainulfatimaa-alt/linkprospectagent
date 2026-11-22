@@ -88,6 +88,9 @@ export class SettingsService {
     if (!isValidTimeZone(merged.businessTimezone)) {
       problems.push(`Unknown timezone "${merged.businessTimezone}".`);
     }
+    if (!isValidTimeZone(merged.meetingTimezone)) {
+      problems.push(`Unknown meeting timezone "${merged.meetingTimezone}".`);
+    }
     if (problems.length > 0) {
       throw new ValidationError('Settings conflict with each other.', problems);
     }

@@ -14,7 +14,8 @@ export const ActivityCategorySchema = z.enum([
   'approval',
   'scheduler',
   'campaign',
-  'intelligence'
+  'intelligence',
+  'meetings'
 ]);
 export type ActivityCategory = z.infer<typeof ActivityCategorySchema>;
 

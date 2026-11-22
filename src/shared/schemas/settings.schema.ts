@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { DEFAULT_BUSINESS_TIMEZONE, DEFAULT_GROQ_MODEL, LINKEDIN_HARD_DAILY_CEILING } from '../constants/app';
 import { validateActiveWindow } from '../utils/active-hours';
+import { checkMeetLink } from '../utils/meeting-link';
 import { RESEARCH_CATEGORIES } from '../types/social';
 
 const timeHHMM = z
@@ -164,7 +165,54 @@ export const AppSettingsSchema = z.object({
   redditMaxPostsPerSource: z.number().int().min(5).max(100).default(25),
   redditPauseSeconds: z.number().int().min(2).max(60).default(4),
   redditRelevanceThreshold: z.number().int().min(0).max(100).default(40),
-  redditDailyQueue: z.boolean().default(true)
+  redditDailyQueue: z.boolean().default(true),
+
+  // Meeting automation (Google Calendar). Defaults are the client's confirmed schedule; the supervised rollout keeps
+  // booking manual and every LinkedIn message under approval until acceptance is recorded.
+  /** Draft meeting proposals (with real calendar slots) for genuinely interested replies. Drafts only: sending still needs approval. */
+  meetingAutoPropose: z.boolean().default(true),
+  /** Book automatically once a prospect explicitly confirms one offered slot. Requires meetingAcceptanceConfirmed. */
+  meetingAutoBook: z.boolean().default(false),
+  /** Meeting messages (proposal, clarification, confirmation) need an operator's approval. Turning it off requires meetingAcceptanceConfirmed. */
+  meetingRequireApproval: z.boolean().default(true),
+  /** The operator recorded that supervised live acceptance passed (unlocks automatic booking / approval-free meeting messages). */
+  meetingAcceptanceConfirmed: z.boolean().default(false),
+  meetingProposalTrigger: z.enum(['intent', 'first_reply', 'second_reply']).default('intent'),
+  meetingTimezone: z.string().min(1).default('Asia/Dubai'),
+  /** ISO weekdays (1 = Monday ... 7 = Sunday). */
+  meetingWorkingDays: z.array(z.number().int().min(1).max(7)).min(1).max(7).default([1, 2, 3, 4, 5]),
+  meetingWorkStart: timeHHMM.default('09:00'),
+  /** The meeting must END by this time. */
+  meetingWorkEnd: timeHHMM.default('17:00'),
+  meetingDurationMinutes: z.number().int().min(10).max(120).default(20),
+  /** Free time kept before and after every meeting (also between two booked meetings). */
+  meetingBufferMinutes: z.number().int().min(0).max(60).default(10),
+  /** Earliest offered slot, counted from when the proposal is drafted. */
+  meetingMinimumNoticeHours: z.number().int().min(1).max(168).default(12),
+  /** Granularity of offered start times. */
+  meetingSlotStepMinutes: z.number().int().min(10).max(60).default(30),
+  meetingSlotsToOffer: z.number().int().min(2).max(3).default(3),
+  /** How far ahead slots are searched (calendar days). */
+  meetingLookaheadDays: z.number().int().min(2).max(30).default(10),
+  /** Offered slots are kept free for other proposals for this long. */
+  meetingProposalHoldHours: z.number().int().min(1).max(168).default(72),
+  /** Clarifying questions per meeting before an operator takes over. */
+  meetingMaxClarifications: z.number().int().min(1).max(5).default(2),
+  /** The one reusable Google Meet link (meet.google.com > New meeting > Create a meeting for later). */
+  meetingLink: z.string().trim().max(200).nullable().default(null),
+  /** When the operator last confirmed the link opens a working meeting room. */
+  meetingLinkVerifiedAt: z.string().nullable().default(null),
+  meetingAgenda: z
+    .string()
+    .max(1500)
+    .default('Introductions and your current priorities\nHow we help businesses reach relevant decision-makers\nPossible partnership and next steps'),
+  /** The Google account the calendar must belong to; a different account is refused at connection time. */
+  meetingExpectedAccount: z.string().trim().email().default('linkprospectsuae@gmail.com'),
+  /** OAuth client id of the client's own "Desktop app" OAuth client (Google Cloud Console). Not a secret. */
+  googleOAuthClientId: z.string().trim().regex(/^[A-Za-z0-9._-]+\.apps\.googleusercontent\.com$/, 'Paste the client ID ending in .apps.googleusercontent.com').nullable().default(null),
+  /** Selected calendar (an owned calendar of the connected account). */
+  googleCalendarId: z.string().trim().min(1).max(300).nullable().default(null),
+  googleCalendarName: z.string().max(300).nullable().default(null)
 });
 
 export type AppSettings = z.infer<typeof AppSettingsSchema>;
@@ -190,6 +238,22 @@ export function validateSettingsInvariants(settings: AppSettings): string[] {
   }
   if (settings.firstMessageMinChars >= settings.firstMessageMaxChars) {
     problems.push('First message minimum length must be smaller than the maximum length.');
+  }
+  if (settings.meetingWorkStart >= settings.meetingWorkEnd) {
+    problems.push('Meeting working hours must start before they end (overnight meeting hours are not supported).');
+  }
+  if (!settings.meetingAcceptanceConfirmed && settings.meetingAutoBook) {
+    problems.push('Automatic calendar booking stays off until supervised acceptance is recorded (Meeting Automation > "Supervised acceptance passed").');
+  }
+  if (!settings.meetingAcceptanceConfirmed && !settings.meetingRequireApproval) {
+    problems.push('Meeting messages need operator approval until supervised acceptance is recorded.');
+  }
+  if (settings.meetingLink) {
+    const link = checkMeetLink(settings.meetingLink);
+    if (!link.ok) problems.push(`Meeting link: ${link.problem}`);
+  }
+  if (new Set(settings.meetingWorkingDays).size !== settings.meetingWorkingDays.length) {
+    problems.push('Meeting working days contain a duplicate day.');
   }
   return problems;
 }

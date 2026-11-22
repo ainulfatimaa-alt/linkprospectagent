@@ -44,6 +44,11 @@ export interface OutreachSchedulerDeps {
   approvals?: ApprovalService;
   /** Keeps the running campaign supplied with prospects (read-only LinkedIn work, after the outbound step). */
   replenishment: CampaignReplenishmentService;
+  /**
+   * Meeting automation: state refresh each cycle and - only after supervised acceptance with meeting approval
+   * switched off - recording approvals of its own meeting drafts (sent later in the normal paced slot). Optional.
+   */
+  meetings?: { cycle(): Promise<number> };
   activity: ActivityService;
   now?: () => Date;
   setTimeoutFn?: typeof setTimeout;
@@ -341,6 +346,13 @@ export class OutreachSchedulerService implements SchedulerService {
       const repliesDrafted = await this.replyStep(campaign, s.autoReplyToInbound);
       // Approvals follow the reply queue (database only): new suggestions open approvals, stale ones are cancelled/expired.
       this.deps.approvals?.sync();
+      // Meeting state follows delivered / withdrawn messages; meeting drafts are approved automatically only when the
+      // operator switched approval off after supervised acceptance (they are still sent only in a paced slot below).
+      try {
+        await this.deps.meetings?.cycle();
+      } catch (err) {
+        this.deps.activity.warning('meetings', 'MEETING_CYCLE_FAILED', `Meeting automation step failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
       // Approvals that opened without a suggestion (e.g. messages the rules keep for a person) get one automatic attempt.
       await this.deps.approvals?.autoSuggest();
       const followUpsDrafted = await this.draftFollowUps(campaign, s.autoDraftFirstMessages);
@@ -487,7 +499,20 @@ export class OutreachSchedulerService implements SchedulerService {
   private async replyStep(campaign: CampaignRecord, autoReplyEnabled: boolean): Promise<number> {
     const isMember = (prospectId: number): boolean => this.deps.campaigns.isMember(campaign.id, prospectId);
     this.deps.replies.ensureCandidates();
-    if (!autoReplyEnabled || !this.deps.groq.isConfigured()) return 0;
+    if (!autoReplyEnabled || !this.deps.groq.isConfigured()) {
+      // Ordinary reply drafting is off, but meeting matters still get their (template-based) proposal drafted:
+      // nothing else is written, and every draft still waits for approval.
+      if (!this.deps.meetings || !this.deps.settings.get('meetingAutoPropose')) return 0;
+      let meetingDrafts = 0;
+      for (const candidate of this.deps.replies.listDueForMeetingCheck(isMember, MAX_REPLY_DRAFTS_PER_CYCLE)) {
+        try {
+          if (await this.deps.replies.draft(candidate.id, { meetingOnly: true })) meetingDrafts++;
+        } catch {
+          // A calendar or model problem leaves the candidate for the operator; it never stops the cycle.
+        }
+      }
+      return meetingDrafts;
+    }
     let drafted = 0;
     for (const candidate of this.deps.replies.listDueForDrafting(isMember, MAX_REPLY_DRAFTS_PER_CYCLE)) {
       try {

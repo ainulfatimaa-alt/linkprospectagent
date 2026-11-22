@@ -258,6 +258,7 @@ export function Approvals(): JSX.Element {
                       <td>{(a.inboundText ?? '').slice(0, 120)}</td>
                       <td>
                         <Badge kind={stateKind(a.state)}>{a.state}</Badge>
+                        {a.meetingKind && <div className="dim small-text">meeting {a.meetingKind.replace('_', ' ')}</div>}
                         {a.state === 'PENDING' && a.suggestion.state === 'FAILED' && <div className="dim small-text">no suggestion ({a.suggestion.code})</div>}
                         {a.state === 'PENDING' && a.suggestion.state === 'GENERATING' && <div className="dim small-text">generating suggestion…</div>}
                       </td>

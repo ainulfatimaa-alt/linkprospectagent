@@ -22,6 +22,14 @@ import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
 import { classifyInbound, mayAutoSend, type ReplyClassification } from './reply-intent';
 import { validateReply } from './reply-validation';
 import { isRetryableGeneration, suggestionFailureOf } from './suggestion-failure';
+import type { MeetingMessageKind } from '../../shared/types/meetings';
+import type { PlanContext, PlanOutcome } from '../meetings/meeting.service';
+
+/** The meeting automation as the reply pipeline sees it (late-bound: MeetingService depends on this service). */
+export interface MeetingPlanner {
+  plan(ctx: PlanContext): Promise<PlanOutcome>;
+  onOptOut(prospectId: number): void;
+}
 
 /** Outcome of an operator-requested (or automatic) suggestion for an approval. */
 export type SuggestionResult =
@@ -77,7 +85,15 @@ export interface InboundReplyServiceDeps {
  * Every step that cannot be proven safe routes to review instead of sending.
  */
 export class InboundReplyService {
+  private meetings: MeetingPlanner | null = null;
+  /** Candidates the meeting-only pass already looked at this session (it never re-plans the same inbound every cycle). */
+  private readonly meetingChecked = new Set<number>();
+
   constructor(private readonly deps: InboundReplyServiceDeps) {}
+
+  attachMeetingPlanner(planner: MeetingPlanner): void {
+    this.meetings = planner;
+  }
 
   // ---------------------------------------------------------------------------
   // detection + reconciliation
@@ -204,6 +220,14 @@ export class InboundReplyService {
     return this.deps.replies.listByStatus('CANDIDATE', limit * 4).filter((c) => isMember(c.prospectId)).slice(0, limit);
   }
 
+  /** Undrafted candidates the meeting-only pass has not looked at yet this session. */
+  listDueForMeetingCheck(isMember: (prospectId: number) => boolean, limit: number): ReplyCandidate[] {
+    return this.deps.replies
+      .listByStatus('CANDIDATE', 500)
+      .filter((c) => isMember(c.prospectId) && !this.meetingChecked.has(c.id))
+      .slice(0, limit);
+  }
+
   stats(): ReplyQueueStats {
     return this.deps.replies.stats();
   }
@@ -214,11 +238,12 @@ export class InboundReplyService {
    * `autoReplyMaxDraftAttempts` rejected generations the candidate is parked
    * REQUIRES_REVIEW, so a model that keeps failing validation can never loop.
    */
-  async draft(candidateId: number, opts: { forApproval?: boolean } = {}): Promise<MessageRecord | null> {
+  async draft(candidateId: number, opts: { forApproval?: boolean; meetingOnly?: boolean } = {}): Promise<MessageRecord | null> {
     const candidate = this.deps.replies.get(candidateId);
     if (!candidate) throw new NotFoundError(`Reply candidate #${candidateId} was not found.`);
     const prospect = this.deps.prospects.get(candidate.prospectId);
     if (!prospect) throw new NotFoundError(`Prospect #${candidate.prospectId} was not found.`);
+    if (opts.meetingOnly && (this.meetingChecked.has(candidateId) || !this.meetings)) return null;
 
     const fresh = this.reconcile(candidateId);
     if (!fresh.stillActionable) return null;
@@ -232,6 +257,19 @@ export class InboundReplyService {
       this.applyOptOut(prospect, candidate, classification);
       return null;
     }
+
+    // Meeting matters (an interested reply, an answer to offered times, a reschedule) are drafted by the meeting
+    // automation with times taken from the calendar; the result is an ordinary reply draft waiting for approval.
+    if (this.meetings) {
+      if (opts.meetingOnly) this.meetingChecked.add(candidateId);
+      const outcome = await this.meetings.plan({ candidate, prospect, classification, operatorRequested: Boolean(opts.forApproval), persistDraft: this.meetingDraftPersister(prospect, candidate, classification) });
+      if (outcome.handled) {
+        if (outcome.message) return outcome.message;
+        if (outcome.parkReason) this.park(prospect, this.deps.replies.get(candidate.id) ?? candidate, outcome.parkReason);
+        return null;
+      }
+    }
+    if (opts.meetingOnly) return null;
     // Without an explicit operator request, messages that need a person get no AI text (they are parked). When the
     // operator asks for a suggestion on the approval screen, one is generated - it is only ever sent after approval.
     if (!mayAutoSend(classification) && !opts.forApproval) {
@@ -276,6 +314,13 @@ export class InboundReplyService {
     if (classification.intent === 'OPT_OUT') {
       this.applyOptOut(prospect, candidate, classification);
       return { ok: false, code: 'NOT_ANSWERABLE', detail: 'The contact asked not to be contacted; no reply will be suggested or sent.', attempts: 0 };
+    }
+    if (this.meetings) {
+      const outcome = await this.meetings.plan({ candidate, prospect, classification, operatorRequested: true, persistDraft: this.meetingDraftPersister(prospect, candidate, classification) });
+      if (outcome.handled) {
+        if (outcome.message) return { ok: true, message: outcome.message };
+        return { ok: false, code: 'MEETING_ACTION_NEEDED', detail: outcome.parkReason ?? 'A meeting action is needed first (see Meetings).', attempts: 0 };
+      }
     }
     const result = await this.generate(prospect, candidate, classification, this.deps.settings.get('autoReplyMaxDraftAttempts'), true);
     if (result.ok) return { ok: true, message: this.persistDraft(prospect, this.deps.replies.get(candidate.id) ?? candidate, classification, result.reply, result.reasoningSummary) };
@@ -349,7 +394,28 @@ export class InboundReplyService {
     return last;
   }
 
-  private persistDraft(prospect: ProspectRecord, candidate: ReplyCandidate, classification: ReplyClassification, reply: string, reasoningSummary: string): MessageRecord {
+  /** How the meeting automation stores its message as THIS candidate's reply draft (same path as every reply). */
+  private meetingDraftPersister(prospect: ProspectRecord, candidate: ReplyCandidate, classification: ReplyClassification): (text: string, reasoning: string, kind: MeetingMessageKind) => MessageRecord {
+    return (text, reasoning, kind) => this.persistDraft(prospect, this.deps.replies.get(candidate.id) ?? candidate, classification, text, reasoning, { promptVersion: `meeting-${kind}`, generatedByAi: kind === 'proposal' });
+  }
+
+  /**
+   * Attach a meeting message (e.g. the booking confirmation after a manual
+   * booking) to a reply candidate that is still unanswered. Returns null when
+   * the conversation has moved on - nothing is drafted then.
+   */
+  draftFromMeeting(candidateId: number, text: string, reasoning: string, kind: MeetingMessageKind): MessageRecord | null {
+    const candidate = this.deps.replies.get(candidateId);
+    if (!candidate) return null;
+    const prospect = this.deps.prospects.get(candidate.prospectId);
+    if (!prospect || prospect.doNotContact) return null;
+    if (!this.reconcile(candidateId).stillActionable) return null;
+    const fresh = this.deps.replies.get(candidateId) ?? candidate;
+    const classification: ReplyClassification = { intent: fresh.intent ?? 'MEETING_INTEREST', mode: fresh.decisionMode ?? 'REQUIRE_APPROVAL', reason: 'Meeting automation', matched: null };
+    return this.persistDraft(prospect, fresh, classification, text, reasoning, { promptVersion: `meeting-${kind}`, generatedByAi: false });
+  }
+
+  private persistDraft(prospect: ProspectRecord, candidate: ReplyCandidate, classification: ReplyClassification, reply: string, reasoningSummary: string, meta: { promptVersion?: string; generatedByAi?: boolean } = {}): MessageRecord {
     // A new draft replaces any earlier one for the same inbound: one live draft per inbound, always.
     if (candidate.draftMessageId) this.deps.messages.markSuperseded(candidate.draftMessageId);
     const conversation = this.deps.conversations.ensureForProspect(prospect.id);
@@ -361,13 +427,14 @@ export class InboundReplyService {
       stage,
       messageText: reply,
       reasoningSummary,
-      generation: { model: this.deps.settings.get('groqModel'), promptVersion: 'reply-v1', intent: classification.intent, decisionMode: classification.mode } as never,
+      generation: { model: this.deps.settings.get('groqModel'), promptVersion: meta.promptVersion ?? 'reply-v1', intent: classification.intent, decisionMode: classification.mode } as never,
       sendFingerprint: computeSendFingerprint({
         prospectId: prospect.id,
         normalizedProfileUrl: url.ok ? url.value.url : prospect.linkedinProfileUrl,
         stage,
         messageText: reply
-      })
+      }),
+      generatedByAi: meta.generatedByAi
     });
     this.deps.replies.attachDraft(candidate.id, row.id);
     this.deps.activity.info('linkedin', OUTREACH_ACTIONS.REPLY_DRAFTED, `Drafted a reply to ${this.who(prospect)} (${classification.intent}). Waiting for operator approval; replies are never sent automatically.`, {
@@ -383,6 +450,7 @@ export class InboundReplyService {
     if (candidate.draftMessageId) this.deps.messages.markSuperseded(candidate.draftMessageId);
     this.deps.replies.setStatus(candidate.id, 'OPTED_OUT', `${classification.reason}${classification.matched ? ` (matched "${classification.matched}")` : ''}`);
     this.deps.prospects.setDoNotContact(prospect.id, true, 'The contact asked not to be contacted on LinkedIn.');
+    this.meetings?.onOptOut(prospect.id);
     const connection = this.deps.connections.getByProspect(prospect.id);
     if (connection) this.deps.connections.setDoNotContact(connection.id, true, 'The contact asked not to be contacted on LinkedIn.');
     // Cancel anything queued for this prospect: no follow-up, no further outreach.

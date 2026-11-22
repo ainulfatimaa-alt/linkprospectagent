@@ -37,6 +37,7 @@ Everything runs on your computer. Nothing is posted or published anywhere.
 | 20 | Known limitations | [06-operations.md](06-operations.md#known-limitations) |
 | 21 | Client acceptance checklist | [07-acceptance-checklist.md](07-acceptance-checklist.md) |
 | 22 | **AI Lead Research** (one request: plan, sources, runs, daily research) | [08-ai-lead-research.md](08-ai-lead-research.md) |
+| 23 | **Meeting automation and Google Calendar** (setup, proposals, booking, Meetings page, rollout) | [09-meetings.md](09-meetings.md) |
 
 Developer and reviewer status: [DEVELOPMENT-STATUS.md](DEVELOPMENT-STATUS.md).
 

@@ -168,6 +168,29 @@ const api: LinkProspectApi = {
     draft: (candidateId) => ipcRenderer.invoke(IPC.followups.draft, { candidateId }),
     skip: (candidateId, reason) => ipcRenderer.invoke(IPC.followups.skip, { candidateId, reason }),
     sendNow: (candidateId) => ipcRenderer.invoke(IPC.followups.sendNow, { candidateId })
+  },
+  meetings: {
+    overview: () => ipcRenderer.invoke(IPC.meetings.overview),
+    list: (query) => ipcRenderer.invoke(IPC.meetings.list, query),
+    get: (meetingId) => ipcRenderer.invoke(IPC.meetings.get, { meetingId }),
+    availability: (meetingId) => ipcRenderer.invoke(IPC.meetings.availability, { meetingId: meetingId ?? null }),
+    book: (meetingId, slot) => ipcRenderer.invoke(IPC.meetings.book, { meetingId, slot: slot ?? null }),
+    verifyBooking: (meetingId) => ipcRenderer.invoke(IPC.meetings.verifyBooking, { meetingId }),
+    cancel: (meetingId, reason) => ipcRenderer.invoke(IPC.meetings.cancel, { meetingId, reason: reason ?? null }),
+    close: (meetingId) => ipcRenderer.invoke(IPC.meetings.close, { meetingId }),
+    setAttendee: (meetingId, email) => ipcRenderer.invoke(IPC.meetings.setAttendee, { meetingId, email }),
+    setProspectTimezone: (meetingId, timeZone) => ipcRenderer.invoke(IPC.meetings.setProspectTimezone, { meetingId, timeZone }),
+    markLinkVerified: () => ipcRenderer.invoke(IPC.meetings.markLinkVerified),
+    activity: () => ipcRenderer.invoke(IPC.meetings.activity),
+    exportFile: (format, query) => ipcRenderer.invoke(IPC.meetings.exportFile, { format, query }),
+    calendarStatus: () => ipcRenderer.invoke(IPC.meetings.calendarStatus),
+    connectCalendar: () => ipcRenderer.invoke(IPC.meetings.connectCalendar),
+    cancelConnect: () => ipcRenderer.invoke(IPC.meetings.cancelConnect),
+    disconnectCalendar: () => ipcRenderer.invoke(IPC.meetings.disconnectCalendar),
+    listCalendars: () => ipcRenderer.invoke(IPC.meetings.listCalendars),
+    selectCalendar: (calendarId) => ipcRenderer.invoke(IPC.meetings.selectCalendar, { calendarId }),
+    setClientSecret: (value) => ipcRenderer.invoke(IPC.meetings.setClientSecret, { value }),
+    clearClientSecret: () => ipcRenderer.invoke(IPC.meetings.clearClientSecret)
   }
 };
 

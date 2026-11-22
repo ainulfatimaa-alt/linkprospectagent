@@ -124,3 +124,58 @@ AR-1 ran on the RC3 plan. The RC4 plan fixes Instagram and Facebook coverage; th
 
 **Still unverified live:** everything listed under *Not verified* above, plus the automatic Facebook group search against the live Facebook page. The supervised steps are in the acceptance checklist, section N.
 
+
+## RC3 + Meetings (2026-11-21, branch `feature/rc3-meetings`)
+
+AI meeting proposals and Google Calendar booking. Operator guide: [09-meetings.md](09-meetings.md).
+
+**Source base.** RC3 was never committed separately (it exists only as `release-rc3\win-unpacked\resources\app.asar`). This branch is built from `main` at 222a20a, which contains RC3 **and** RC4. The meetings build therefore also carries the RC4 changes and migration 017.
+
+**Design (short).**
+- Meeting messages are ordinary reply drafts (prompt version `meeting-<kind>`) on reply candidates. They go through Approvals and `OutboundSendService` like any reply: same daily limits, pacing, campaign pause, emergency stop, do-not-contact and opt-out checks.
+- Times, duration and link are produced by the app only: free/busy + meetings already holding the room + held offers. Groq writes only the opening sentence and is rejected if it mentions a time or link. Slot choice from a reply is deterministic (`slot-resolver.ts`).
+- Booking: a re-check of free/busy just before the write. A deterministic event id (`lp<install salt>m<meeting>a<attempt>`) is recorded in `meeting_booking_attempts` **before** the API call. A 409 or unanswered write is resolved by reading that id. BOOKED only after Google confirms. On start, `recoverAfterRestart()` verifies every in-flight attempt.
+- Database guards: one active meeting per prospect, one in-flight calendar write per meeting (partial unique indexes).
+- OAuth: installed-app loopback with PKCE and state, `login_hint`, the account checked against `meetingExpectedAccount`, scopes checked; mismatch revokes and stores nothing. Refresh token DPAPI-encrypted in `secrets` (not in `secrets.status()`), access token in memory only, redaction of Google token formats in logs.
+- Rollout defaults: auto-propose on; auto-book off; approval required; both locked until `meetingAcceptanceConfirmed`.
+
+**Tests.** Full suite: **73 files, 1029 tests, all passing** (956 before this feature + 73 new): `meetings-rules` (26), `meetings-flow` (33, fake LinkedIn + fake calendar), `google-calendar-oauth` (11, fake Google over a real loopback), `migration-018` (3). Typecheck and lint clean.
+
+**Migration verified on an isolated copy** of `linkprospect-testing\linkprospect.sqlite` (schema 16):
+- applied `17_daily_research_schedule` and `18_meetings` → schema 18;
+- all 29 existing tables: same row counts and identical content (SHA-256 of every row before/after);
+- integrity_check ok, foreign_key_check empty, a second run applies nothing;
+- the original database files' SHA-256 were unchanged afterwards.
+
+**Packaged smoke test** (`release-rc3-meetings\win-unpacked`, isolated DB copy, empty browser profiles, emergency stop on): starts, migrates, writes the 24 new default settings, restores the campaign PAUSED, logs no error, sends nothing, creates no meeting. The unchanged **RC3** executable was then started on the same upgraded copy: it starts normally (unknown newer migrations are ignored), so swapping executables is a valid rollback.
+
+**Build output (new directory, RC3 untouched).**
+- `release-rc3-meetings\win-unpacked\LinkProspect Agent.exe`
+- `release-rc3-meetings\LinkProspect-Agent-Setup-rc3-meetings.exe` (unsigned). It has the same app id as RC3: running it on a machine replaces the installed LinkProspect Agent. Do not run it on the client machine before approval.
+
+**Trial launcher.** `linkprospect-testing\start-test-rc3-meetings.cmd`:
+- On the first run it copies the test database to `linkprospect-testing\rc3-meetings\`.
+- `scripts\prepare-meetings-trial.ts` then pauses RUNNING campaigns **in the copy** and switches the emergency stop on. That script refuses the active test database.
+- It backs up the copy before every start, and uses the same LinkedIn test profile as RC3, so RC3 must be closed first.
+- `start-test-rc3.cmd` and `linkprospect.sqlite` are not touched.
+- Note: the active test database has the campaign recorded as **RUNNING** (last written 2026-11-05).
+
+**Backup before migrating a real database.** With the app closed, copy `linkprospect.sqlite`, `linkprospect.sqlite-wal` and `linkprospect.sqlite-shm` together to a dated folder. Both launchers already do this.
+
+**Rollback.**
+1. Close the app.
+2. *Keep the data:* start the previous executable (`start-test-rc3.cmd`). Tables 018 adds are ignored by RC3, and nothing in existing tables was changed.
+3. *Exact previous state:* restore the three files from the backup taken before the first meetings start.
+4. In Google: **Disconnect** in the app (revokes the authorisation), or remove access at <https://myaccount.google.com/permissions>. Events already booked stay in the calendar.
+
+**Not verified (needs authorisation and the client):**
+- the live Google sign-in, consent screen and token refresh against Google;
+- real free/busy, event creation, invitations, moving and cancelling;
+- the Meet link opening;
+- proposal and confirmation messages sent on LinkedIn;
+- a visual check of the Meetings page and the Meeting Automation panel in the packaged app (compiled, typechecked and started; not inspected on screen);
+- the 7-day refresh-token expiry while the consent screen is in *Testing*.
+
+The supervised steps are in [09-meetings.md](09-meetings.md#7-safe-rollout).
+
+**Known issues inherited from RC4** (unchanged by this branch, see the earlier diagnoses): a PROFILE_NOT_FOUND follow-up can be retried in a loop and starve replenishment; *Sync next batch* can move the phase from conversations back to connections; connection-sync browser reads have no time bound; the follow-up cap counts only app-sent follow-ups.

@@ -31,6 +31,7 @@ import type { WhatsAppLogEntry, WhatsAppStatusView } from './whatsapp';
 import type { BusinessLead, DiscoveryJob, DiscoveryOverview, DiscoverySource, DiscoverySourceKind, ImportSummary, LeadFilter, ManualImportItem, PropertyLead } from './discovery';
 import type { SocialConnectionsSummary, SocialPlatform, SocialResearchOverview, SocialResearchProgress, SocialResearchTask, SocialSessionStatus } from './social';
 import type { ResearchOverview, ResearchPlan, ResearchRunDetail, SavedResearch, SourceDiscoveryResult } from './research';
+import type { CalendarConnectionStatus, CalendarSummary, MeetingActionResult, MeetingDetail, MeetingExportResult, MeetingLinkStatus, MeetingListItem, MeetingListQuery, MeetingOverview, MeetingSlot } from './meetings';
 
 export type SecretName = 'groqApiKey' | 'redditClientId' | 'redditClientSecret' | 'metaAccessToken';
 export interface SecretsView {
@@ -251,5 +252,34 @@ export interface LinkProspectApi {
     draft(candidateId: number): Promise<IpcResult<MessageRecord>>;
     skip(candidateId: number, reason: string): Promise<IpcResult<FollowUpCandidate>>;
     sendNow(candidateId: number): Promise<IpcResult<FirstMessageSendResult>>;
+  };
+  /**
+   * Meeting automation. LinkedIn meeting messages are reply drafts approved in Approvals; these calls never send a
+   * LinkedIn message. Google tokens and the client secret are never returned.
+   */
+  meetings: {
+    overview(): Promise<IpcResult<MeetingOverview>>;
+    list(query?: MeetingListQuery): Promise<IpcResult<{ items: MeetingListItem[]; total: number }>>;
+    get(meetingId: number): Promise<IpcResult<MeetingDetail>>;
+    availability(meetingId?: number | null): Promise<IpcResult<MeetingSlot[]>>;
+    /** Book the chosen slot (or `slot`, chosen by the operator) after a fresh calendar check; moves a booked meeting. */
+    book(meetingId: number, slot?: MeetingSlot | null): Promise<IpcResult<MeetingActionResult>>;
+    verifyBooking(meetingId: number): Promise<IpcResult<MeetingActionResult>>;
+    cancel(meetingId: number, reason?: string | null): Promise<IpcResult<MeetingActionResult>>;
+    close(meetingId: number): Promise<IpcResult<MeetingActionResult>>;
+    setAttendee(meetingId: number, email: string | null): Promise<IpcResult<MeetingActionResult>>;
+    setProspectTimezone(meetingId: number, timeZone: string | null): Promise<IpcResult<MeetingActionResult>>;
+    markLinkVerified(): Promise<IpcResult<MeetingLinkStatus>>;
+    activity(): Promise<IpcResult<{ at: string; severity: string; action: string; summary: string }[]>>;
+    exportFile(format: 'csv' | 'xlsx', query?: MeetingListQuery): Promise<IpcResult<MeetingExportResult>>;
+    calendarStatus(): Promise<IpcResult<CalendarConnectionStatus>>;
+    /** Opens Google's consent page in the system browser and waits for it (up to 5 minutes). */
+    connectCalendar(): Promise<IpcResult<CalendarConnectionStatus>>;
+    cancelConnect(): Promise<IpcResult<CalendarConnectionStatus>>;
+    disconnectCalendar(): Promise<IpcResult<CalendarConnectionStatus>>;
+    listCalendars(): Promise<IpcResult<CalendarSummary[]>>;
+    selectCalendar(calendarId: string): Promise<IpcResult<CalendarConnectionStatus>>;
+    setClientSecret(value: string): Promise<IpcResult<CalendarConnectionStatus>>;
+    clearClientSecret(): Promise<IpcResult<CalendarConnectionStatus>>;
   };
 }

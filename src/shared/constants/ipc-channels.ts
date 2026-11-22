@@ -162,6 +162,29 @@ export const IPC = {
     draft: 'followups:draft',
     skip: 'followups:skip',
     sendNow: 'followups:sendNow'
+  },
+  meetings: {
+    overview: 'meetings:overview',
+    list: 'meetings:list',
+    get: 'meetings:get',
+    availability: 'meetings:availability',
+    book: 'meetings:book',
+    verifyBooking: 'meetings:verifyBooking',
+    cancel: 'meetings:cancel',
+    close: 'meetings:close',
+    setAttendee: 'meetings:setAttendee',
+    setProspectTimezone: 'meetings:setProspectTimezone',
+    markLinkVerified: 'meetings:markLinkVerified',
+    activity: 'meetings:activity',
+    exportFile: 'meetings:exportFile',
+    calendarStatus: 'meetings:calendarStatus',
+    connectCalendar: 'meetings:connectCalendar',
+    cancelConnect: 'meetings:cancelConnect',
+    disconnectCalendar: 'meetings:disconnectCalendar',
+    listCalendars: 'meetings:listCalendars',
+    selectCalendar: 'meetings:selectCalendar',
+    setClientSecret: 'meetings:setClientSecret',
+    clearClientSecret: 'meetings:clearClientSecret'
   }
 } as const;
 

@@ -16,6 +16,7 @@ import { SettingsPage } from './pages/Settings';
 import { Campaigns } from './pages/campaigns/Campaigns';
 import { NewCampaign } from './pages/campaigns/NewCampaign';
 import { CampaignDetail } from './pages/campaigns/CampaignDetail';
+import { Meetings } from './pages/Meetings';
 
 /** HashRouter works from file:// in packaged builds without server rewrites. */
 export function App(): JSX.Element {
@@ -40,6 +41,7 @@ export function App(): JSX.Element {
           <Route path="/intelligence/reddit" element={<SocialResearch key="reddit" platform="reddit" />} />
           <Route path="/reports" element={<Reports />} />
           <Route path="/approvals" element={<Approvals />} />
+          <Route path="/meetings" element={<Meetings />} />
           <Route path="/persona" element={<PersonaPage />} />
           <Route path="/activity" element={<Activity />} />
           <Route path="/settings" element={<SettingsPage />} />

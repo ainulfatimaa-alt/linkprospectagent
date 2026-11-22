@@ -19,6 +19,8 @@ export type SuggestionFailureCode =
   | 'AI_BAD_FORMAT'
   | 'VALIDATION_REJECTED'
   | 'NOT_ANSWERABLE'
+  /** The reply is a meeting matter waiting for an operator step in Meetings (e.g. book the chosen time). */
+  | 'MEETING_ACTION_NEEDED'
   | 'AI_ERROR';
 
 export const SUGGESTION_FAILURE_LABEL: Record<SuggestionFailureCode, string> = {
@@ -30,6 +32,7 @@ export const SUGGESTION_FAILURE_LABEL: Record<SuggestionFailureCode, string> = {
   AI_BAD_FORMAT: 'The AI returned a reply in an unexpected format.',
   VALIDATION_REJECTED: 'Every generated reply was rejected by the safety checks.',
   NOT_ANSWERABLE: 'This message should not be answered (the conversation moved on or the contact opted out).',
+  MEETING_ACTION_NEEDED: 'A meeting step is needed first (see Meetings).',
   AI_ERROR: 'The AI request failed.'
 };
 
@@ -113,6 +116,8 @@ export interface ApprovalListItem extends ApprovalRecord {
   candidateReason: string | null;
   /** Whether an AI suggestion exists, is being generated, failed (with why) or will not be generated automatically. */
   suggestion: SuggestionStatus;
+  /** Set when the suggestion was written by the meeting automation (proposal, clarification, confirmation, ...). */
+  meetingKind?: string | null;
 }
 
 export interface ApprovalDetail extends ApprovalListItem {

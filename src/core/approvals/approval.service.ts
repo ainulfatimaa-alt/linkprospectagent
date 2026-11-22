@@ -17,6 +17,13 @@ import { computeSendFingerprint } from '../outreach/send-fingerprint';
 import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
 import { toBusinessDate } from '../../shared/utils/time';
 import { ConflictError, NotFoundError, ValidationError } from '../errors';
+import type { MessageRecord } from '../../shared/types/outreach';
+
+/** Meeting-automation drafts carry promptVersion "meeting-<kind>" (see MeetingService). */
+function meetingKindOfMessage(msg: MessageRecord | null): string | null {
+  const pv = (msg?.generation as { promptVersion?: string } | null | undefined)?.promptVersion;
+  return pv && pv.startsWith('meeting-') ? pv.slice('meeting-'.length) : null;
+}
 
 /** LinkedIn's own limit for one message. */
 export const MAX_REPLY_CHARS = 8000;
@@ -275,6 +282,29 @@ export class ApprovalService {
 
   /** APPROVE: send the AI suggestion exactly as shown. */
   async approve(id: number, actor: ApprovalActor): Promise<ApprovalActionResult> {
+    const a = this.approveChecked(id, actor);
+    return this.dispatch(a.id);
+  }
+
+  /**
+   * Record an approval WITHOUT sending: the scheduler dispatches it in its
+   * next paced send slot (hours, pacing, daily cap, campaign state and the
+   * guarded send path all still apply). Used only by the meeting automation
+   * after supervised acceptance, for the app's own meeting messages.
+   */
+  approveForScheduler(id: number, actor: ApprovalActor): ApprovalRecord {
+    return this.approveChecked(id, actor);
+  }
+
+  /** Pending approvals whose suggestion is a meeting-automation draft (proposal, clarification, confirmation...). */
+  pendingMeetingApprovals(): { approvalId: number; draftMessageId: number | null }[] {
+    return this.deps.approvals
+      .listByState('PENDING', 200)
+      .filter((a) => a.draftMessageId && meetingKindOfMessage(this.deps.messages.get(a.draftMessageId)))
+      .map((a) => ({ approvalId: a.id, draftMessageId: a.draftMessageId }));
+  }
+
+  private approveChecked(id: number, actor: ApprovalActor): ApprovalRecord {
     const a = this.requireDecidable(id);
     if (!a.draftMessageId || !a.proposedContent.trim()) throw new ValidationError(`${a.code} has no AI suggestion to approve. Write the reply yourself (Edit) or generate a suggestion first.`);
     const c = this.requireLiveCandidate(a);
@@ -290,8 +320,8 @@ export class ApprovalService {
     if (!this.deps.approvals.decide(a.id, ['pending'], 'approved', { decidedBy: actor.by, channel: actor.channel, finalContent: a.proposedContent, sentMessageId: draft.id, at: this.now().toISOString() })) {
       throw new ConflictError(`${a.code} was already decided; nothing was changed.`);
     }
-    this.log('info', 'APPROVAL_APPROVED', a, `approved via ${actor.channel}`);
-    return this.dispatch(a.id);
+    this.log('info', 'APPROVAL_APPROVED', a, `approved via ${actor.channel}${actor.by === 'meeting-automation' ? ' (meeting automation, sent in the next paced slot)' : ''}`);
+    return a;
   }
 
   /**
@@ -582,7 +612,8 @@ export class ApprovalService {
       decisionMode: c?.decisionMode ?? null,
       candidateStatus: c?.status ?? null,
       candidateReason: c?.statusReason ?? null,
-      suggestion: this.suggestionStatus(a)
+      suggestion: this.suggestionStatus(a),
+      meetingKind: a.draftMessageId ? meetingKindOfMessage(this.deps.messages.get(a.draftMessageId)) : null
     };
   }
 

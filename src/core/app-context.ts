@@ -62,6 +62,10 @@ import { assertIsolatedProfiles, removeDedicatedProfile } from './browser/profil
 import { FACEBOOK_PROFILE_DIR_NAME, INSTAGRAM_PROFILE_DIR_NAME, REDDIT_PROFILE_DIR_NAME } from './linkedin/browser-paths';
 import { SOCIAL_PLATFORMS, type SocialConnectionsSummary, type SocialPlatform } from '../shared/types/social';
 import { ExcelReportService } from './reports/excel-report.service';
+import { MeetingRepository } from './database/repositories/meeting.repository';
+import { MeetingService } from './meetings/meeting.service';
+import { GoogleCalendarProvider } from './meetings/google-calendar.provider';
+import type { CalendarProvider } from './meetings/calendar-provider';
 import { DEFAULT_GROQ_MODEL, OUTREACH_ACTIONS } from '../shared/constants/app';
 
 export interface AppContextOptions {
@@ -97,6 +101,12 @@ export interface AppContextOptions {
   linkedinOperationTimeoutMs?: { check?: number; verify?: number };
   /** Test seam: timers for the scheduler / sync loops and the intra-batch wait. */
   timers?: { setTimeoutFn: typeof setTimeout; clearTimeoutFn: typeof clearTimeout; waitFn?: (ms: number) => Promise<void> };
+  /** Opens a URL in the system browser (Google sign-in). Electron shell.openExternal in the app. */
+  openExternal?: (url: string) => Promise<void> | void;
+  /** Test seam: replace Google Calendar with a scripted calendar. */
+  calendarProviderFactory?: () => CalendarProvider;
+  /** Test seam: fake fetch for the Google OAuth / Calendar endpoints. */
+  googleFetch?: typeof fetch;
 }
 
 /**
@@ -165,6 +175,10 @@ export class AppContext {
   /** One-prompt AI lead research (plans, sources, runs over the three platforms; saved daily research). */
   readonly researchRepo: ResearchRepository;
   readonly aiResearch: AiResearchService;
+  /** Meeting automation (Google Calendar): proposals, bookings, confirmations through the reply approvals. */
+  readonly meetingRepo: MeetingRepository;
+  readonly calendar: CalendarProvider;
+  readonly meetings: MeetingService;
 
   private constructor(opts: AppContextOptions, db: AppDatabase) {
     const now = opts.now ?? (() => new Date());
@@ -339,6 +353,41 @@ export class AppContext {
       aiConfigured: () => this.groq.isConfigured(),
       now
     });
+    this.meetingRepo = new MeetingRepository(db);
+    this.calendar = opts.calendarProviderFactory
+      ? opts.calendarProviderFactory()
+      : new GoogleCalendarProvider({
+          db,
+          secrets: this.secrets,
+          settings: this.settings,
+          activity: this.activity,
+          fetchFn: opts.googleFetch,
+          openExternal: opts.openExternal ?? (() => {
+            throw new Error('Opening the browser is not available in this context.');
+          }),
+          now
+        });
+    const replies = this.replies;
+    const approvals = this.approvals;
+    this.meetings = new MeetingService({
+      meetings: this.meetingRepo,
+      prospects: this.prospectRepo,
+      messages: this.messageRepo,
+      candidates: this.replyCandidateRepo,
+      conversations: this.conversationRepo,
+      calendar: this.calendar,
+      settings: this.settings,
+      persona: this.persona,
+      groq: this.groq,
+      activity: this.activity,
+      attachDraft: (candidateId, text, reasoning, kind) => replies.draftFromMeeting(candidateId, text, reasoning, kind),
+      autoApprove: async (approvalId) => {
+        approvals.approveForScheduler(approvalId, { by: 'meeting-automation', channel: 'desktop' });
+      },
+      pendingMeetingApprovals: () => approvals.pendingMeetingApprovals(),
+      now
+    });
+    this.replies.attachMeetingPlanner(this.meetings);
     this.whatsappProvider = opts.whatsappProviderFactory ? opts.whatsappProviderFactory() : new UnavailableWhatsAppProvider();
     this.whatsapp = new WhatsAppService({
       provider: this.whatsappProvider,
@@ -539,6 +588,7 @@ export class AppContext {
       replies: this.replies,
       approvals: this.approvals,
       replenishment: this.replenishment,
+      meetings: this.meetings,
       activity: this.activity,
       now,
       setTimeoutFn: opts.timers?.setTimeoutFn,
@@ -606,6 +656,7 @@ export class AppContext {
 
   /** Stop the scheduler and sync, close the browser (profile kept) and then the database. */
   async shutdown(): Promise<void> {
+    this.calendar.cancelConnect();
     this.discoveryScheduler.stop();
     this.scheduler.stop();
     this.connectionSync.stop();

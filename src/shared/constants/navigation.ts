@@ -26,6 +26,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { label: 'LinkedIn Campaigns', path: '/campaigns', implemented: true },
       { label: 'Conversations', path: '/linkedin/conversations', implemented: true },
       { label: 'Approvals', path: '/approvals', implemented: true },
+      { label: 'Meetings', path: '/meetings', implemented: true },
       { label: 'Existing Connections', path: '/linkedin/connections', implemented: true }
     ]
   },

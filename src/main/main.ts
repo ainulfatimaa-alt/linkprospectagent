@@ -75,8 +75,15 @@ function bootstrap(): AppContext {
     redditProfileDir,
     env: { groqApiKey: env.groqApiKey, groqModel: env.groqModel },
     secretCipher: safeStorageCipher,
-    reportFolder: join(app.getPath('userData'), 'reports')
+    reportFolder: join(app.getPath('userData'), 'reports'),
+    // Google sign-in happens on Google's own page in the system browser; only an https consent URL is ever opened.
+    openExternal: async (url) => {
+      if (!/^https:\/\/accounts\.google\.com\//.test(url)) throw new Error('Refusing to open an unexpected sign-in URL.');
+      await shell.openExternal(url);
+    }
   });
+  // Calendar writes interrupted by the last shutdown are verified by their event id (never repeated blindly).
+  void ctx.meetings.recoverAfterRestart().catch((err) => ctx.activity.warning('meetings', 'MEETING_RECOVERY_FAILED', `Booking recovery after restart failed: ${describeError(err)}`));
   ctx.activity.info('system', 'app_started', `${APP_DISPLAY_NAME} started.`, {
     metadata: {
       version: app.getVersion(),

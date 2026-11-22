@@ -3,8 +3,15 @@ import { ConfigurationError, ValidationError } from '../errors';
 import { maskKey } from '../../shared/utils/sanitize';
 
 /** Names of the credentials the app keeps. Nothing else can be stored. */
-export const SECRET_NAMES = ['groqApiKey', 'redditClientId', 'redditClientSecret', 'metaAccessToken'] as const;
+export const SECRET_NAMES = ['groqApiKey', 'redditClientId', 'redditClientSecret', 'metaAccessToken', 'googleClientSecret', 'googleRefreshToken'] as const;
 export type SecretName = (typeof SECRET_NAMES)[number];
+/**
+ * Credentials the renderer may see the masked status of. The Google client
+ * secret and refresh token are managed only by the meeting automation in the
+ * main process: not even a masked hint of them leaves it.
+ */
+export const PUBLIC_SECRET_NAMES = ['groqApiKey', 'redditClientId', 'redditClientSecret', 'metaAccessToken'] as const;
+export type PublicSecretName = (typeof PUBLIC_SECRET_NAMES)[number];
 
 /**
  * Operating-system protected encryption. In the app this is Electron's
@@ -89,10 +96,10 @@ export class SecretStore {
     return value;
   }
 
-  status(): Record<SecretName, SecretStatus> {
+  status(): Record<PublicSecretName, SecretStatus> {
     const rows = this.db.prepare('SELECT name, hint, updated_at FROM secrets').all() as { name: SecretName; hint: string | null; updated_at: string }[];
-    const out = {} as Record<SecretName, SecretStatus>;
-    for (const name of SECRET_NAMES) {
+    const out = {} as Record<PublicSecretName, SecretStatus>;
+    for (const name of PUBLIC_SECRET_NAMES) {
       const row = rows.find((r) => r.name === name);
       out[name] = { configured: Boolean(row), hint: row?.hint ?? null, updatedAt: row?.updated_at ?? null, unreadable: Boolean(row) && this.get(name) === null };
     }
