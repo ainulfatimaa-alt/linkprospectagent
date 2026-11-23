@@ -212,4 +212,12 @@ The supervised steps are in [09-meetings.md](09-meetings.md#7-safe-rollout).
 
 **Checks (2026-11-22):** typecheck and lint clean; full suite 75 files, 1049 tests passing (1029 before this phase + 13 RC4 regressions + 7 calendar test). The sign-in fix was re-verified on the OAuth and meeting-flow files (44 tests, no unhandled errors).
 
-**Not yet done in this phase (disk full, 0.2 GB free):** rebuild of `release-rc3-meetings`, packaged smoke test and on-screen UI check. The build from phase 1 in that folder does **not** contain these fixes.
+**Rebuild and packaged checks (2026-11-23), `release-rc3-meetings` from commit b5f7ace:**
+- packaged app driven on an isolated database copy (empty browser profiles, emergency stop on): Meetings page, Meeting Automation and Calendar test panel render with no renderer errors; the read-only check reports NOT_CONFIGURED and *Create test event* stays disabled;
+- against the pre-migration copy, 25 of 30 tables are identical in every original column. The other five are expected: schema_migrations, settings (24 defaults, emergency stop), activity_log, linkedin_campaigns (RUNNING to PAUSED by the trial preparation) and linkedin_daily_counters (one empty row for the day, 0 sent);
+- trial launcher dry-run twice in a scratch folder with the app replaced by a harmless program: copy, backup and preparation work, the campaign is PAUSED and the emergency stop ON; the "already running" guard refuses to start. It now calls Windows' find.exe by full path and uses CRLF line endings;
+- `release-rc3` (124 files) and the active test database files: SHA-256 unchanged.
+
+Not verified live: Google sign-in, free/busy, event and invitation writes, LinkedIn sends.
+
+**Full suite on the final code (2026-11-23):** 75 files, 1049 tests, 0 failed, no unhandled errors, run as 8 shards with 2 workers and JSON reports. Two unsharded runs (and the first try of shard 1) ended early with exit code 0 and no summary on this PC (about 0.4 GB RAM free; cause not proven): always check the totals, not the exit code.
