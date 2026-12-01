@@ -121,7 +121,7 @@ describe('explicit read-only batches (operator-controlled, independent of the au
     h.ctx.settings.update({ pauseAutomation: true });
     st = await h.ctx.connectionSync.runDiscoveryBatch(5);
     expect(st.pausedReason).toMatch(/pauseAutomation/);
-    h.ctx.settings.update({ pauseAutomation: false });
+    h.ctx.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP');
     st = await h.ctx.connectionSync.runDiscoveryBatch(5);
     expect(st.cursor.offset).toBe(5);
     // A challenge reported mid-batch by the provider pauses too.

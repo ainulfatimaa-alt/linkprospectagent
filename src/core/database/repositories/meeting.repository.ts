@@ -11,6 +11,24 @@ import type {
   MeetingStatus
 } from '../../../shared/types/meetings';
 import { ACTIVE_MEETING_STATUSES } from '../../../shared/types/meetings';
+import type { DueMeetingReminder, MeetingReminder } from '../../../shared/types/meetings';
+
+interface ReminderRow {
+  id: number;
+  meeting_id: number;
+  offset_minutes: number;
+  meeting_start: string;
+  due_at: string;
+  status: MeetingReminder['status'];
+  message_text: string | null;
+  reason: string | null;
+  due_noticed_at: string | null;
+  sent_at: string | null;
+}
+
+function toReminder(r: ReminderRow): MeetingReminder {
+  return { id: r.id, meetingId: r.meeting_id, offsetMinutes: r.offset_minutes, meetingStart: r.meeting_start, dueAt: r.due_at, status: r.status, messageText: r.message_text, reason: r.reason, dueNoticedAt: r.due_noticed_at, sentAt: r.sent_at };
+}
 
 interface MeetingRow {
   id: number;
@@ -237,7 +255,7 @@ export class MeetingRepository {
       query.statuses.forEach((s, i) => (params[`s${i}`] = s));
     }
     if (query.search && query.search.trim()) {
-      where.push(`(p.full_name LIKE @q OR p.company_name LIKE @q OR p.linkedin_profile_url LIKE @q OR m.attendee_email LIKE @q)`);
+      where.push(`(p.full_name LIKE @q OR p.company LIKE @q OR p.linkedin_url LIKE @q OR m.attendee_email LIKE @q)`);
       params.q = `%${query.search.trim().replace(/[%_]/g, '')}%`;
     }
     // Dates compare on the meeting time (or the creation time) as UTC ISO strings; the service converts local dates.
@@ -422,6 +440,79 @@ export class MeetingRepository {
     return (this.db
       .prepare(`SELECT created_at AS at, severity, summary FROM activity_log WHERE entity_type = 'meeting' AND entity_id = ? ORDER BY id DESC LIMIT ?`)
       .all(String(meetingId), limit) as { at: string; severity: string; summary: string }[]);
+  }
+
+  // ---------------------------------------------------------------------------
+  // reminders (migration 019)
+
+  /** Create the reminder rows for one meeting start; existing rows are kept (UNIQUE: idempotent). */
+  ensureReminders(meetingId: number, meetingStart: string, offsets: number[], nowIso: string): number {
+    const ins = this.db.prepare(
+      `INSERT OR IGNORE INTO meeting_reminders (meeting_id, offset_minutes, meeting_start, due_at, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'PENDING', ?, ?)`
+    );
+    let created = 0;
+    for (const offset of [...new Set(offsets)]) {
+      const due = new Date(Date.parse(meetingStart) - offset * 60_000).toISOString();
+      created += ins.run(meetingId, offset, meetingStart, due, nowIso, nowIso).changes;
+    }
+    return created;
+  }
+
+  /** Skip every unsent reminder of a meeting (optionally only those for another start). */
+  skipReminders(meetingId: number, reason: string, nowIso: string, exceptStart: string | null = null): number {
+    return this.db
+      .prepare(`UPDATE meeting_reminders SET status = 'SKIPPED', reason = ?, updated_at = ? WHERE meeting_id = ? AND status IN ('PENDING','DUE') AND (? IS NULL OR meeting_start <> ?)`)
+      .run(reason, nowIso, meetingId, exceptStart, exceptStart).changes;
+  }
+
+  /** Skip unsent reminders of meetings whose booking no longer stands (cancelled, declined, completed, ...). */
+  skipRemindersOfInactiveMeetings(validStatuses: readonly string[], nowIso: string): number {
+    const list = validStatuses.map(() => '?').join(',');
+    return this.db
+      .prepare(`UPDATE meeting_reminders SET status = 'SKIPPED', reason = 'The meeting is no longer booked.', updated_at = ? WHERE status IN ('PENDING','DUE') AND meeting_id IN (SELECT id FROM meetings WHERE status NOT IN (${list}))`)
+      .run(nowIso, ...validStatuses).changes;
+  }
+
+  remindersFor(meetingId: number): MeetingReminder[] {
+    return (this.db.prepare(`SELECT * FROM meeting_reminders WHERE meeting_id = ? ORDER BY meeting_start DESC, offset_minutes DESC`).all(meetingId) as ReminderRow[]).map(toReminder);
+  }
+
+  reminder(id: number): MeetingReminder | null {
+    const r = this.db.prepare(`SELECT * FROM meeting_reminders WHERE id = ?`).get(id) as ReminderRow | undefined;
+    return r ? toReminder(r) : null;
+  }
+
+  /** PENDING reminders whose time has come. */
+  pendingRemindersDue(nowIso: string): MeetingReminder[] {
+    return (this.db.prepare(`SELECT * FROM meeting_reminders WHERE status = 'PENDING' AND due_at <= ? ORDER BY due_at`).all(nowIso) as ReminderRow[]).map(toReminder);
+  }
+
+  /** DUE reminders (prepared, waiting for the operator), with the prospect. */
+  dueReminders(): DueMeetingReminder[] {
+    return (this.db
+      .prepare(
+        `SELECT r.*, p.full_name AS prospect_name, p.linkedin_url AS profile_url FROM meeting_reminders r JOIN meetings m ON m.id = r.meeting_id JOIN linkedin_prospects p ON p.id = m.prospect_id WHERE r.status = 'DUE' ORDER BY r.due_at`
+      )
+      .all() as (ReminderRow & { prospect_name: string | null; profile_url: string })[]).map((r) => ({ ...toReminder(r), prospectName: r.prospect_name || r.profile_url, profileUrl: r.profile_url }));
+  }
+
+  /** Compare-and-set status change; returns false when the row was not in one of `from`. */
+  setReminderStatus(id: number, status: MeetingReminder['status'], from: MeetingReminder['status'][], patch: { messageText?: string | null; reason?: string | null; dueNoticedAt?: string | null; sentAt?: string | null }, nowIso: string): boolean {
+    const r = this.reminder(id);
+    if (!r || !from.includes(r.status)) return false;
+    return (
+      this.db
+        .prepare(
+          `UPDATE meeting_reminders SET status = ?, message_text = COALESCE(?, message_text), reason = ?, due_noticed_at = COALESCE(?, due_noticed_at), sent_at = COALESCE(?, sent_at), updated_at = ? WHERE id = ? AND status = ?`
+        )
+        .run(status, patch.messageText ?? null, patch.reason ?? null, patch.dueNoticedAt ?? null, patch.sentAt ?? null, nowIso, id, r.status).changes === 1
+    );
+  }
+
+  reminderCounts(): Record<MeetingReminder['status'], number> {
+    const out: Record<MeetingReminder['status'], number> = { PENDING: 0, DUE: 0, SENT: 0, SKIPPED: 0 };
+    for (const r of this.db.prepare(`SELECT status, COUNT(*) AS c FROM meeting_reminders GROUP BY status`).all() as { status: MeetingReminder['status']; c: number }[]) out[r.status] = r.c;
+    return out;
   }
 
   /** Recent meeting-automation activity across all meetings (Settings > Meeting Automation log). */

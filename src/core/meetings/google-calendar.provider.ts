@@ -421,7 +421,7 @@ function toGoogleEvent(e: CalendarEventInput): Record<string, unknown> {
     guestsCanInviteOthers: false,
     guestsCanModify: false,
     transparency: 'opaque',
-    reminders: { useDefault: true },
+    reminders: e.reminderMinutes?.length ? { useDefault: false, overrides: e.reminderMinutes.slice(0, 5).map((minutes) => ({ method: 'popup', minutes })) } : { useDefault: true },
     extendedProperties: { private: e.privateProperties }
   };
 }

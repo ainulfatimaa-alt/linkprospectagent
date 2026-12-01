@@ -81,6 +81,8 @@ export interface ApprovalServiceDeps {
   activity: ActivityService;
   /** Whether an AI key is configured (suggestions can be generated at all). */
   aiConfigured?: () => boolean;
+  /** Meeting drafts: why this text must not go out any more (offered time passed / taken, booking changed). Null = fine. */
+  meetingProblem?: (replyCandidateId: number, text: string, edited: boolean) => Promise<string | null>;
   now?: () => Date;
 }
 
@@ -282,6 +284,8 @@ export class ApprovalService {
 
   /** APPROVE: send the AI suggestion exactly as shown. */
   async approve(id: number, actor: ApprovalActor): Promise<ApprovalActionResult> {
+    const pending = this.require(id);
+    await this.assertMeetingCurrent(pending, pending.proposedContent, false);
     const a = this.approveChecked(id, actor);
     return this.dispatch(a.id);
   }
@@ -302,6 +306,12 @@ export class ApprovalService {
       .listByState('PENDING', 200)
       .filter((a) => a.draftMessageId && meetingKindOfMessage(this.deps.messages.get(a.draftMessageId)))
       .map((a) => ({ approvalId: a.id, draftMessageId: a.draftMessageId }));
+  }
+
+  /** Refuses (the approval stays pending) when a meeting message is out of date. */
+  private async assertMeetingCurrent(a: ApprovalRecord, text: string, edited: boolean): Promise<void> {
+    const why = a.replyCandidateId && this.deps.meetingProblem ? await this.deps.meetingProblem(a.replyCandidateId, text, edited) : null;
+    if (why) throw new ConflictError(`${a.code}: ${why} Nothing was sent. Generate a new suggestion, or reject this one.`);
   }
 
   private approveChecked(id: number, actor: ApprovalActor): ApprovalRecord {
@@ -333,6 +343,7 @@ export class ApprovalService {
     const body = text.replace(/^\s+|\s+$/g, '');
     if (!body) throw new ValidationError('The replacement message is empty.');
     if (body.length > MAX_REPLY_CHARS) throw new ValidationError(`The replacement message is longer than LinkedIn allows (${body.length}/${MAX_REPLY_CHARS} characters).`);
+    await this.assertMeetingCurrent(this.require(id), body, true);
     const a = this.requireDecidable(id);
     const c = this.requireLiveCandidate(a);
     this.assertStillUnanswered(a, c);
@@ -525,6 +536,14 @@ export class ApprovalService {
       this.deps.approvals.setDelivery(a.id, 'failed', { code: 'VERSION_MISMATCH', message: 'The approved text is no longer the reply queued for this conversation; nothing was sent.' });
       this.log('warning', 'APPROVAL_SEND_FAILED', a, 'version mismatch; nothing was sent');
       return { approval: this.toItem(this.require(a.id)), outcome: 'FAILED', message: `${a.code}: the approved text no longer matches the queued reply; nothing was sent.`, send: null };
+    }
+
+    // An approved meeting message may have waited for its send slot: its times are checked again right before sending.
+    const outdated = this.deps.meetingProblem ? await this.deps.meetingProblem(c.id, message.messageText, a.finalContent !== a.proposedContent) : null;
+    if (outdated) {
+      this.deps.approvals.setDelivery(a.id, 'failed', { code: 'MEETING_OUTDATED', message: outdated });
+      this.log('warning', 'APPROVAL_SEND_FAILED', a, `meeting message out of date; nothing was sent: ${outdated}`);
+      return { approval: this.toItem(this.require(a.id)), outcome: 'FAILED', message: `${a.code}: ${outdated} Nothing was sent.`, send: null };
     }
 
     let result: FirstMessageSendResult;

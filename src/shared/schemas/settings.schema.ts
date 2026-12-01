@@ -31,7 +31,8 @@ export const AppSettingsSchema = z.object({
   minimumDelayBetweenMessages: z.number().int().min(30).max(86_400).default(300),
   activeHoursStart: timeHHMM.default('09:00'),
   activeHoursEnd: timeHHMM.default('18:00'),
-  pauseAutomation: z.boolean().default(false),
+  /** EMERGENCY STOP. Default ON: a fresh installation (or a missing / corrupt value) can send nothing. */
+  pauseAutomation: z.boolean().default(true),
   linkedinReplyPollMinutes: z.number().int().min(1).max(1440).default(15),
 
   // LinkedIn browser / session (Phase 2)
@@ -92,6 +93,15 @@ export const AppSettingsSchema = z.object({
   connectionSyncBatchSize: z.number().int().min(5).max(100).default(25),
   conversationSyncBatchSize: z.number().int().min(1).max(25).default(8),
   connectionSyncBatchDelaySeconds: z.number().int().min(10).max(3600).default(30),
+  /**
+   * How a RUNNING existing-connections campaign finds new people.
+   * 'just-in-time' (default): only when nobody is left to message, ONE unchecked conversation is opened at a time,
+   * at most campaignDailyConversationChecks per business day, never re-reading the connections list.
+   * 'bulk': the earlier behaviour (batches up to the high-water mark, and more pages of the connections list).
+   */
+  campaignTopUpMode: z.enum(['just-in-time', 'bulk']).default('just-in-time'),
+  /** Just-in-time mode: maximum conversations the campaign may open per business day to find people (0 = none). Reply re-reads count too. */
+  campaignDailyConversationChecks: z.number().int().min(0).max(200).default(20),
 
   // Outreach scheduler (Phase 3)
   /** @deprecated No longer consulted: the campaign lifecycle (RUNNING) is the only switch for scheduled outreach. Kept for settings-file compatibility. */
@@ -198,6 +208,10 @@ export const AppSettingsSchema = z.object({
   meetingProposalHoldHours: z.number().int().min(1).max(168).default(72),
   /** Clarifying questions per meeting before an operator takes over. */
   meetingMaxClarifications: z.number().int().min(1).max(5).default(2),
+  /** Prepare meeting reminders (LinkedIn text due for the operator + Google Calendar reminders on the event). */
+  meetingRemindersEnabled: z.boolean().default(true),
+  /** Minutes before the meeting start (default 24 h and 1 h). */
+  meetingReminderOffsetsMinutes: z.array(z.number().int().min(10).max(7 * 24 * 60)).min(1).max(4).default([1440, 60]),
   /** The one reusable Google Meet link (meet.google.com > New meeting > Create a meeting for later). */
   meetingLink: z.string().trim().max(200).nullable().default(null),
   /** When the operator last confirmed the link opens a working meeting room. */

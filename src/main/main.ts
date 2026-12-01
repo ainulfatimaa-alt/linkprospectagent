@@ -7,6 +7,7 @@ import { resolveFacebookProfileDir, resolveInstagramProfileDir, resolveLinkedInP
 import { APP_DISPLAY_NAME } from '../shared/constants/app';
 import { loadEnv } from './env';
 import { registerAllIpc } from './ipc/register';
+import { abortStartup, runStartup } from './startup-failure';
 import type { SecretCipher } from '../core/secrets/secret-store';
 
 /** Windows DPAPI via Electron: ciphertext only the same Windows user on this machine can decrypt. */
@@ -20,7 +21,8 @@ let context: AppContext | null = null;
 let mainWindow: BrowserWindow | null = null;
 
 // Only one instance of the desktop app should run (single SQLite writer, single scheduler later).
-if (!app.requestSingleInstanceLock()) {
+const isPrimaryInstance = app.requestSingleInstanceLock();
+if (!isPrimaryInstance) {
   app.quit();
 }
 
@@ -74,6 +76,7 @@ function bootstrap(): AppContext {
     instagramProfileDir,
     redditProfileDir,
     env: { groqApiKey: env.groqApiKey, groqModel: env.groqModel },
+    appVersion: app.getVersion(),
     secretCipher: safeStorageCipher,
     reportFolder: join(app.getPath('userData'), 'reports'),
     // Google sign-in happens on Google's own page in the system browser; only an https consent URL is ever opened.
@@ -143,31 +146,28 @@ function createWindow(): BrowserWindow {
   return win;
 }
 
-function showFatal(title: string, err: unknown): void {
-  const message = err instanceof AppError ? err.userMessage : describeError(err);
-  console.error(`[FATAL] ${title}: ${message}`);
-  dialog.showErrorBox(`${APP_DISPLAY_NAME} - ${title}`, message);
+/** Never dialog.showErrorBox here: see abortStartup. */
+function failStartup(err: unknown): Promise<void> {
+  return abortStartup('Startup failed', err instanceof AppError ? err.userMessage : describeError(err), {
+    log: (line) => console.error(line),
+    showMessage: (title, message) => dialog.showMessageBox({ type: 'error', title: APP_DISPLAY_NAME, message: title, detail: message, buttons: ['Close'], noLink: true }),
+    exit: (code) => app.exit(code)
+  });
 }
 
-app.whenReady().then(() => {
-  try {
-    context = bootstrap();
-  } catch (err) {
-    showFatal('Startup failed', err);
-    app.exit(1);
-    return;
-  }
-  registerAllIpc(context);
+function start(ctx: AppContext): void {
+  context = ctx;
+  registerAllIpc(ctx);
   mainWindow = createWindow();
   // The scheduler loop always runs while the app is open, but it only acts for a RUNNING campaign
-  // (campaign lifecycle is the authoritative switch). A campaign restored as RUNNING waits for the
-  // LinkedIn health check below before any send can happen; PAUSED / SAFETY_STOPPED stay as they are.
-  context.scheduler.start();
+  // (campaign lifecycle is the authoritative switch). The startup safety hold has already set every
+  // RUNNING campaign to PAUSED and switched the emergency stop ON.
+  ctx.scheduler.start();
   // Daily social discovery: separate from LinkedIn outreach, off until enabled in Settings.
-  context.discoveryScheduler.start();
-  const restored = context.campaigns.restoreAfterRestart();
+  ctx.discoveryScheduler.start();
+  const restored = ctx.campaigns.restoreAfterRestart();
   if (restored) {
-    void context.linkedinSession.checkConnection().catch((err) => {
+    void ctx.linkedinSession.checkConnection().catch((err) => {
       console.error('[campaign] startup LinkedIn health check failed:', describeError(err));
     });
   }
@@ -182,6 +182,12 @@ app.whenReady().then(() => {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) mainWindow = createWindow();
   });
+}
+
+void app.whenReady().then(async () => {
+  // A second copy must never open the database or start a second scheduler.
+  if (!isPrimaryInstance) return;
+  await runStartup(bootstrap, start, failStartup);
 });
 
 app.on('window-all-closed', () => {

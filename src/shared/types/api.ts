@@ -31,7 +31,7 @@ import type { WhatsAppLogEntry, WhatsAppStatusView } from './whatsapp';
 import type { BusinessLead, DiscoveryJob, DiscoveryOverview, DiscoverySource, DiscoverySourceKind, ImportSummary, LeadFilter, ManualImportItem, PropertyLead } from './discovery';
 import type { SocialConnectionsSummary, SocialPlatform, SocialResearchOverview, SocialResearchProgress, SocialResearchTask, SocialSessionStatus } from './social';
 import type { ResearchOverview, ResearchPlan, ResearchRunDetail, SavedResearch, SourceDiscoveryResult } from './research';
-import type { CalendarConnectionStatus, CalendarSummary, CalendarTestCheck, CalendarTestEvent, MeetingActionResult, MeetingDetail, MeetingExportResult, MeetingLinkStatus, MeetingListItem, MeetingListQuery, MeetingOverview, MeetingSlot } from './meetings';
+import type { CalendarConnectionStatus, CalendarSummary, CalendarTestCheck, CalendarTestEvent, DueMeetingReminder, MeetingReminder, MeetingActionResult, MeetingDetail, MeetingExportResult, MeetingLinkStatus, MeetingListItem, MeetingListQuery, MeetingOverview, MeetingSlot } from './meetings';
 
 export type SecretName = 'groqApiKey' | 'redditClientId' | 'redditClientSecret' | 'metaAccessToken';
 export interface SecretsView {
@@ -67,6 +67,8 @@ export interface LinkProspectApi {
     getAll(): Promise<IpcResult<AppSettings>>;
     update(update: AppSettingsUpdate): Promise<IpcResult<AppSettings>>;
     reset(): Promise<IpcResult<AppSettings>>;
+    /** Typed confirmation, checked in the main process; pauses running campaigns first. */
+    releaseEmergencyStop(confirmation: string): Promise<IpcResult<{ pausedCampaigns: number }>>;
     getRampStatus(): Promise<IpcResult<DailyRampStatus>>;
   };
   activity: {
@@ -270,6 +272,9 @@ export interface LinkProspectApi {
     setAttendee(meetingId: number, email: string | null): Promise<IpcResult<MeetingActionResult>>;
     setProspectTimezone(meetingId: number, timeZone: string | null): Promise<IpcResult<MeetingActionResult>>;
     markLinkVerified(): Promise<IpcResult<MeetingLinkStatus>>;
+    dueReminders(): Promise<IpcResult<DueMeetingReminder[]>>;
+    markReminderSent(reminderId: number): Promise<IpcResult<MeetingReminder>>;
+    skipReminder(reminderId: number): Promise<IpcResult<MeetingReminder>>;
     activity(): Promise<IpcResult<{ at: string; severity: string; action: string; summary: string }[]>>;
     exportFile(format: 'csv' | 'xlsx', query?: MeetingListQuery): Promise<IpcResult<MeetingExportResult>>;
     calendarStatus(): Promise<IpcResult<CalendarConnectionStatus>>;

@@ -1,7 +1,7 @@
 {
   "name": "linkprospect-agent",
   "productName": "LinkProspect Agent",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "description": "LinkProspect Agent - Windows desktop assistant for LinkedIn outreach to existing connections, approval-controlled replies, and UAE lead discovery with Excel reporting",
   "main": "./out/main/index.js",
   "private": true,

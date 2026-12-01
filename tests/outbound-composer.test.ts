@@ -517,3 +517,24 @@ describe('runComposerSend - composer stabilisation before an outbound send', () 
     expect(serialised).not.toContain(PARTIAL.slice(0, 12));
   });
 });
+
+describe('emergency stop inside the browser send path', () => {
+  it('ON before typing: nothing is typed or clicked', async () => {
+    const s = new FakeSurface();
+    const r = await runComposerSend(s, BODY, { ...options(), isEmergencyStopOn: () => true });
+    expect(r).toMatchObject({ outcome: 'BLOCKED', code: 'AUTOMATION_PAUSED' });
+    expect(s.fills + s.types + s.clicks).toBe(0);
+  });
+
+  it('switched ON (or unreadable) after typing, before the click: the composer is cleared and Send is never clicked', async () => {
+    for (const second of [() => true, () => { throw new Error('database locked'); }]) {
+      const s = new FakeSurface();
+      let n = 0;
+      const r = await runComposerSend(s, BODY, { ...options(), isEmergencyStopOn: () => (n++ === 0 ? false : second()) });
+      expect(r).toMatchObject({ outcome: 'BLOCKED', code: 'AUTOMATION_PAUSED' });
+      expect(s.fills).toBe(1);
+      expect(s.clicks).toBe(0);
+      expect(s.calls).toContain('clear');
+    }
+  });
+});

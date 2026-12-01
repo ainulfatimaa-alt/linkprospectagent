@@ -29,6 +29,16 @@ export function isRestrictionState(state: LinkedInAccountState): boolean {
 }
 
 /**
+ * States in which RUNNING automation must stop and wait for the operator: every challenge, and also being signed out
+ * while the LinkedIn browser is open. LinkedIn ends the session when it restricts an account (27 Nov 2026: the app saw
+ * LOGIN_REQUIRED mid-sync, the restriction page appeared only at the next sign-in), so a sign-out during automation is
+ * treated as a possible restriction: the campaign is safety-stopped and is never resumed by signing in again.
+ */
+export function isUnsafeAutomationState(state: LinkedInAccountState): boolean {
+  return isChallengeState(state) || state === 'LOGIN_REQUIRED';
+}
+
+/**
  * Pure pause policy.
  *
  * - Any challenge state pauses the runtime session. Nothing may run until a

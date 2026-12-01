@@ -363,7 +363,7 @@ describe('guards and structural outbound prohibition', () => {
     h.ctx.settings.update({ pauseAutomation: true });
     report = await h.ctx.staleOutboundRefresh.run();
     expect(report.refused).toMatch(/pauseAutomation/);
-    h.ctx.settings.update({ pauseAutomation: false });
+    h.ctx.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP');
 
     await h.provider.close();
     report = await h.ctx.staleOutboundRefresh.run();
@@ -559,7 +559,7 @@ describe('targeted mode (connectionIds): exactly the requested conversations, ne
     h.ctx.settings.update({ pauseAutomation: true });
     report = await h.ctx.staleOutboundRefresh.run({ connectionIds: ids });
     expect(report.refused).toMatch(/pauseAutomation/);
-    h.ctx.settings.update({ pauseAutomation: false });
+    h.ctx.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP');
     await h.provider.close();
     report = await h.ctx.staleOutboundRefresh.run({ connectionIds: ids });
     expect(report.refused).toMatch(/not ready/);

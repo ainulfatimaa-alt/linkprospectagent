@@ -119,7 +119,7 @@ describe('re-verification batch: pre-fix NEVER_CONTACTED rows re-read through th
     let st = await h.ctx.connectionSync.runReverifyBatch(3);
     expect(st.pausedReason).toMatch(/pauseAutomation/);
     expect(h.provider.historyCalls).toEqual([]);
-    h.ctx.settings.update({ pauseAutomation: false });
+    h.ctx.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP');
 
     h.provider.state = 'CAPTCHA';
     st = await h.ctx.connectionSync.runReverifyBatch(3);
@@ -132,7 +132,7 @@ describe('re-verification batch: pre-fix NEVER_CONTACTED rows re-read through th
     // Healthy again: works, and a challenge observed mid-batch stops the rest.
     h.provider.state = 'CONNECTED';
     await h.ctx.linkedinSession.checkConnection();
-    h.ctx.settings.update({ pauseAutomation: false }); // the CAPTCHA safety stop also sets the pause flag
+    h.ctx.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP'); // the CAPTCHA safety stop also sets the pause flag
     h.provider.state = 'CHECKPOINT';
     st = await h.ctx.connectionSync.runReverifyBatch(3);
     expect(st.status).toBe('paused');

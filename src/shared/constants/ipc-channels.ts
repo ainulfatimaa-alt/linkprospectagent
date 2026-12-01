@@ -18,6 +18,7 @@ export const IPC = {
     getAll: 'settings:getAll',
     update: 'settings:update',
     reset: 'settings:reset',
+    releaseEmergencyStop: 'settings:releaseEmergencyStop',
     getRampStatus: 'settings:getRampStatus'
   },
   activity: {
@@ -175,6 +176,9 @@ export const IPC = {
     setAttendee: 'meetings:setAttendee',
     setProspectTimezone: 'meetings:setProspectTimezone',
     markLinkVerified: 'meetings:markLinkVerified',
+    dueReminders: 'meetings:dueReminders',
+    markReminderSent: 'meetings:markReminderSent',
+    skipReminder: 'meetings:skipReminder',
     activity: 'meetings:activity',
     exportFile: 'meetings:exportFile',
     calendarStatus: 'meetings:calendarStatus',

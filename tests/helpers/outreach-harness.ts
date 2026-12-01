@@ -205,14 +205,18 @@ export interface Harness {
   clock: { now: Date; set(iso: string): void; advance(ms: number): void };
   dir: string;
   cleanup(): Promise<void>;
-  /** Reopen the same database with a fresh context (restart simulation). */
-  restart(): AppContext;
+  /**
+   * Reopen the same database with a fresh context (restart simulation). The startup safety hold always applies; by
+   * default the harness then acts as the operator who releases the stop and resumes what was running, so older tests
+   * can exercise post-restart behaviour. `{ hold: true }` = exactly what the app does.
+   */
+  restart(opts?: { hold?: boolean }): AppContext;
 }
 
 /** 12:00 Asia/Dubai on the given date = 08:00Z; inside the default 09:00-18:00 active window. */
 export const NOON_DUBAI = '2026-09-14T08:00:00.000Z';
 
-export function createHarness(options: { groqKey?: string | null; nowIso?: string; whatsappProviderFactory?: () => WhatsAppProvider; extra?: Partial<AppContextOptions> } = {}): Harness {
+export function createHarness(options: { groqKey?: string | null; nowIso?: string; whatsappProviderFactory?: () => WhatsAppProvider; extra?: Partial<AppContextOptions>; /** Keep the production default (emergency stop ON). */ keepEmergencyStop?: boolean } = {}): Harness {
   const dir = mkdtempSync(join(tmpdir(), 'lp-p3-'));
   const clock = {
     now: new Date(options.nowIso ?? NOON_DUBAI),
@@ -247,6 +251,8 @@ export function createHarness(options: { groqKey?: string | null; nowIso?: strin
       }
     });
   let ctx = make();
+  // Production starts with the emergency stop ON; sending tests release it the way an operator does.
+  if (!options.keepEmergencyStop) ctx.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP');
   const harness: Harness = {
     get ctx() {
       return ctx;
@@ -261,9 +267,15 @@ export function createHarness(options: { groqKey?: string | null; nowIso?: strin
       await ctx.shutdown();
       rmSync(dir, { recursive: true, force: true });
     },
-    restart() {
+    restart(opts = {}) {
+      const released = !ctx.settings.isEmergencyStopOn();
+      const running = (ctx.db.prepare(`SELECT id FROM linkedin_campaigns WHERE status = 'RUNNING'`).all() as { id: number }[]).map((r) => r.id);
       ctx.close();
       ctx = make();
+      if (!opts.hold) {
+        if (released) ctx.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP');
+        for (const id of running) ctx.db.prepare(`UPDATE linkedin_campaigns SET status = 'RUNNING', paused_at = NULL WHERE id = ?`).run(id);
+      }
       return ctx;
     }
   };

@@ -345,7 +345,7 @@ export function SettingsPage(): JSX.Element {
               <Panel title="Automation controls" hint="Scheduled sending runs only while a campaign is Running (Campaigns page). Every send passes all pre-send checks whatever these values are.">
                 <div className="form-grid">
                   <div className="span-2">
-                    <Toggle id="pauseAutomation" label="Pause automation" checked={form.pauseAutomation} onChange={(v) => set('pauseAutomation', v)} help="Master switch. Also set automatically if LinkedIn shows any restriction or challenge." />
+                    <p className="muted">The emergency stop is the bar at the top of every page. It is also switched on automatically if LinkedIn shows any restriction or challenge, and saving or resetting settings never releases it.</p>
                     <Toggle id="autoDraftFirstMessages" label="Auto-draft messages" checked={form.autoDraftFirstMessages} onChange={(v) => set('autoDraftFirstMessages', v)} help="Let the scheduler generate first-message and follow-up drafts for the running campaign (max 2 each per cycle)." />
                   </div>
                   <Field label="Default active hours start" htmlFor="activeHoursStart" help="Business timezone; a running campaign's own hours take precedence">
@@ -403,6 +403,18 @@ export function SettingsPage(): JSX.Element {
                   </Field>
                   <Field label="Delay between sync batches (seconds)" htmlFor="connectionSyncBatchDelaySeconds">
                     <NumberInput id="connectionSyncBatchDelaySeconds" value={form.connectionSyncBatchDelaySeconds} min={10} max={3600} onChange={(v) => set('connectionSyncBatchDelaySeconds', v)} />
+                  </Field>
+                  <div className="span-2">
+                    <Toggle
+                      id="campaignTopUpMode"
+                      label="Just-in-time campaign top-up (recommended)"
+                      checked={form.campaignTopUpMode !== 'bulk'}
+                      onChange={(v) => set('campaignTopUpMode', v ? 'just-in-time' : 'bulk')}
+                      help="On: a running campaign reads nothing while it has people to message. When it has nobody left, it opens one unchecked conversation at a time (at least 3 minutes apart, up to the daily limit below) and never re-reads your connections list. Off: the older bulk top-up, which reads many conversations and more of the connections list."
+                    />
+                  </div>
+                  <Field label="Conversation checks per day (just-in-time)" htmlFor="campaignDailyConversationChecks" help="LinkedIn reads the campaign may make per day to find never-contacted people; re-reading replied conversations counts too. 0 = none.">
+                    <NumberInput id="campaignDailyConversationChecks" value={form.campaignDailyConversationChecks} min={0} max={200} onChange={(v) => set('campaignDailyConversationChecks', v)} />
                   </Field>
                 </div>
               </Panel>

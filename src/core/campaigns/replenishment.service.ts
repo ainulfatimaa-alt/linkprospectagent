@@ -6,7 +6,7 @@ import type { ConnectionRepository } from '../database/repositories/connection.r
 import type { CampaignService } from './campaign.service';
 import type { CampaignRecord } from '../../shared/types/campaigns';
 import type { ReplenishmentStatus } from '../../shared/types/outreach';
-import { LINKEDIN_CHALLENGE_STATES } from '../../shared/types/linkedin';
+import { isUnsafeAutomationState } from '../linkedin/pause-policy';
 import {
   OUTREACH_ACTIONS,
   REPLENISH_DISCOVERY_BATCH,
@@ -14,6 +14,7 @@ import {
   REPLENISH_HIGH_WATER,
   REPLENISH_HISTORY_BATCH,
   REPLENISH_LOW_WATER,
+  JIT_CHECK_MIN_GAP_MS,
   REPLENISH_MAX_CONSECUTIVE_FAILURES,
   REPLENISH_SEND_PRIORITY_WINDOW_MS,
   REPLY_RECONCILE_BATCH
@@ -72,6 +73,9 @@ export class CampaignReplenishmentService {
   private consecutiveFailures = 0;
   private backoffUntil: number | null = null;
   private haltedReason: string | null = null;
+  /** Just-in-time mode: when the last conversation check started (spacing only; the daily count is persisted). */
+  private lastCheckAt: number | null = null;
+  private limitLoggedFor: string | null = null;
   private readonly now: () => Date;
 
   constructor(private readonly deps: ReplenishmentDeps) {
@@ -123,6 +127,7 @@ export class CampaignReplenishmentService {
 
   private async decide(campaign: CampaignRecord, ctx: ReplenishmentContext): Promise<string> {
     if (this.haltedReason) return `halted - ${this.haltedReason}`;
+    if (this.deps.settings.get('campaignTopUpMode') !== 'bulk') return await this.decideJustInTime(campaign, ctx);
     const now = this.now().getTime();
     const counts = this.deps.campaigns.stateCounts(campaign.id);
     const supply = counts.ELIGIBLE + counts.QUEUED;
@@ -180,12 +185,82 @@ export class CampaignReplenishmentService {
     return this.afterOperation(campaign, action, before, pending > 0);
   }
 
+  /**
+   * Just-in-time top-up. Nothing is read while anyone is left to message. When nobody is (supply 0), ONE unchecked
+   * conversation is opened per check, at least JIT_CHECK_MIN_GAP_MS apart, at most campaignDailyConversationChecks per
+   * business day (persisted, so restarts do not reset it). Connections an imported earlier database shows as contacted
+   * are never opened, and the connections list itself is never re-read here: discovering more is an operator action.
+   */
+  private async decideJustInTime(campaign: CampaignRecord, ctx: ReplenishmentContext): Promise<string> {
+    this.replenishing = false;
+    const counts = this.deps.campaigns.stateCounts(campaign.id);
+    const supply = counts.ELIGIBLE + counts.QUEUED;
+    if (supply > 0) return await this.maybeReconcile(campaign, ctx, `just-in-time: ${supply} to message; no conversation checks needed.`);
+
+    const now = this.now();
+    const yieldReason = this.yieldReason(ctx, now.getTime());
+    if (yieldReason) return `just-in-time: nobody left to message; ${yieldReason}`;
+    const { day, used, cap } = this.budget(campaign, now);
+    if (used >= cap) {
+      if (this.limitLoggedFor !== day) {
+        this.limitLoggedFor = day;
+        this.deps.activity.info('scheduler', OUTREACH_ACTIONS.REPLENISHMENT_DAILY_LIMIT, `Campaign "${campaign.name}": daily conversation-check limit reached (${used}/${cap} on ${day}). No more LinkedIn reads to find people until tomorrow.`, {
+          entityType: 'campaign',
+          entityId: String(campaign.id),
+          metadata: { campaignId: campaign.id, day, used, cap }
+        });
+      }
+      return `just-in-time: daily conversation-check limit reached (${used}/${cap}); no LinkedIn reads until tomorrow.`;
+    }
+    if (this.lastCheckAt !== null && now.getTime() - this.lastCheckAt < JIT_CHECK_MIN_GAP_MS) {
+      return `just-in-time: next conversation check after ${new Date(this.lastCheckAt + JIT_CHECK_MIN_GAP_MS).toISOString()} (${used}/${cap} today).`;
+    }
+    if (this.deps.connections.countPendingHistory() === 0) {
+      if (!this.exhaustedLogged) {
+        this.exhaustedLogged = true;
+        this.deps.activity.warning('scheduler', OUTREACH_ACTIONS.REPLENISHMENT_EXHAUSTED, `Campaign "${campaign.name}" has nobody left to message and no unchecked connections (${this.deps.connections.countPriorContacts()} skipped as already contacted earlier). The connections list is not re-read automatically in just-in-time mode.`, {
+          entityType: 'campaign',
+          entityId: String(campaign.id),
+          metadata: { campaignId: campaign.id, discovered: this.deps.connections.count(), priorContacts: this.deps.connections.countPriorContacts() }
+        });
+      }
+      return await this.maybeReconcile(campaign, ctx, 'just-in-time: nobody left to message or check.');
+    }
+    this.exhaustedLogged = false;
+    const shouldContinue = this.continueGuard(campaign.id);
+    const before = this.deps.connectionSync.getStatus().lastBatchOutcome;
+    this.lastCheckAt = now.getTime();
+    // Counted before the read: a check that fails still used LinkedIn.
+    const total = this.deps.connections.addReads(day, 1, now.toISOString());
+    this.deps.activity.info('scheduler', OUTREACH_ACTIONS.REPLENISHMENT_CHECK, `Campaign "${campaign.name}" has nobody left to message: checking one unchecked conversation (${total}/${cap} today).`, {
+      entityType: 'campaign',
+      entityId: String(campaign.id),
+      metadata: { campaignId: campaign.id, day, used: total, cap }
+    });
+    await this.deps.connectionSync.runHistoryBatch(1, { shouldContinue });
+    return this.afterOperation(campaign, `checked 1 conversation (${total}/${cap} today)`, before, true);
+  }
+
+  private budget(campaign: CampaignRecord, now: Date): { day: string; used: number; cap: number } {
+    const day = businessDay(campaign.businessTimezone, now);
+    return { day, used: this.deps.connections.readsOn(day), cap: this.deps.settings.get('campaignDailyConversationChecks') };
+  }
+
   /** Reply reconciliation uses the same single per-cycle slot when replenishment itself has nothing to do. */
   private async maybeReconcile(campaign: CampaignRecord, ctx: ReplenishmentContext, otherwise: string): Promise<string> {
     const due = this.deps.connections.stats(this.now()).replyReconcilePending;
     if (due === 0) return otherwise;
     const yieldReason = this.yieldReason(ctx, this.now().getTime());
     if (yieldReason) return `${otherwise} ${due} replied conversation(s) due for reconcile; ${yieldReason}`;
+    if (this.deps.settings.get('campaignTopUpMode') !== 'bulk') {
+      // Re-reading replied conversations is LinkedIn reading too: same daily limit and spacing as a check.
+      const now = this.now();
+      const { day, used, cap } = this.budget(campaign, now);
+      if (used + REPLY_RECONCILE_BATCH > cap) return `${otherwise} ${due} replied conversation(s) due for reconcile; daily conversation-check limit (${used}/${cap}).`;
+      if (this.lastCheckAt !== null && now.getTime() - this.lastCheckAt < JIT_CHECK_MIN_GAP_MS) return `${otherwise} ${due} replied conversation(s) due for reconcile after the check spacing.`;
+      this.lastCheckAt = now.getTime();
+      this.deps.connections.addReads(day, REPLY_RECONCILE_BATCH, now.toISOString());
+    }
     const before = this.deps.connectionSync.getStatus().lastBatchOutcome;
     await this.deps.connectionSync.runReconcileBatch(REPLY_RECONCILE_BATCH, { shouldContinue: this.continueGuard(campaign.id) });
     return this.afterOperation(campaign, `re-read up to ${REPLY_RECONCILE_BATCH} replied conversation(s) for manual replies (${due} were due)`, before, true);
@@ -207,7 +282,7 @@ export class CampaignReplenishmentService {
       const running = this.deps.campaigns.getRunning();
       if (!running || running.id !== campaignId) return false;
       const s = this.deps.session.getStatus();
-      if (s.sessionPaused || LINKEDIN_CHALLENGE_STATES.includes(s.state)) return false;
+      if (s.sessionPaused || isUnsafeAutomationState(s.state)) return false;
       return !this.deps.settings.get('pauseAutomation');
     };
   }
@@ -221,7 +296,7 @@ export class CampaignReplenishmentService {
 
     // A challenge / paused session observed during the batch stops the campaign right away (the scheduler would too, next cycle).
     const session = this.deps.session.getStatus();
-    if (session.browserOpen && LINKEDIN_CHALLENGE_STATES.includes(session.state)) {
+    if (session.browserOpen && isUnsafeAutomationState(session.state)) {
       this.deps.campaigns.safetyStop(campaign.id, `LinkedIn reported ${session.state} during audience replenishment: ${session.reason}`);
       this.replenishing = false;
       return `${action}; LinkedIn ${session.state} - campaign safety-stopped.`;
@@ -253,6 +328,15 @@ export class CampaignReplenishmentService {
       this.replenishing = false;
       this.deps.activity.warning('scheduler', OUTREACH_ACTIONS.REPLENISHMENT_HALTED, `Audience replenishment halted: ${this.haltedReason}`, { metadata: { consecutiveFailures: this.consecutiveFailures, reason } });
     }
+  }
+}
+
+/** YYYY-MM-DD in the campaign's business time zone (falls back to UTC for an unknown zone). */
+export function businessDay(timeZone: string, at: Date): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
+  } catch {
+    return at.toISOString().slice(0, 10);
   }
 }
 

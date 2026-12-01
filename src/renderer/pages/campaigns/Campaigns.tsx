@@ -6,6 +6,7 @@ import { Alert } from '../../components/feedback/Alert';
 import { Badge } from '../../components/feedback/Badge';
 import { ConfirmDialog } from '../../components/feedback/ConfirmDialog';
 import { useAsync } from '../../components/feedback/useAsync';
+import { useEmergencyStop } from '../../components/layout/EmergencyStopBar';
 import { getApi, unwrap, errorMessage } from '../../api/client';
 import type { CampaignListItem } from '../../../shared/types/campaigns';
 import { CAMPAIGN_STATUS_LABEL, campaignStatusKind } from '../../components/campaigns/campaign-labels';
@@ -22,6 +23,7 @@ export function Campaigns(): JSX.Element {
   const { data, loading, error, reload } = useAsync(() => unwrap(getApi().campaigns.list()), []);
   const [pending, setPending] = useState<Pending>(null);
   const [busy, setBusy] = useState(false);
+  const stop = useEmergencyStop();
   const [notice, setNotice] = useState<{ kind: 'success' | 'error' | 'warning'; message: string } | null>(null);
 
   const confirm = async (): Promise<void> => {
@@ -138,6 +140,11 @@ export function Campaigns(): JSX.Element {
         onConfirm={() => void confirm()}
         onCancel={() => setPending(null)}
       >
+        {pending && pending.kind !== 'pause' && (
+          <p>
+            Emergency stop: <strong>{stop.on === false ? 'OFF - real messages will be sent' : 'ON - the campaign will be refused; release the stop first'}</strong>
+          </p>
+        )}
         {pending?.kind === 'start' && (
           <p>
             LinkedIn will be checked first. If it is connected and healthy, <strong>{pending.campaign.name}</strong> starts sending conversation-first messages gradually within its active hours, beginning at Day 1 of the ramp.

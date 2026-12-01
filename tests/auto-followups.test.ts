@@ -343,7 +343,7 @@ describe('automatic no-reply follow-ups (approval OFF)', () => {
     expect(h.provider.sendCalls.length).toBe(before);
     h.provider.state = 'CONNECTED';
     await h.ctx.linkedinSession.checkConnection();
-    h.ctx.settings.update({ pauseAutomation: false });
+    h.ctx.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP');
 
     // 17. UNCERTAIN -> halt; the candidate is UNCERTAIN and never retried.
     h.provider.sendScript = () => h.provider.uncertain();
@@ -434,6 +434,7 @@ describe('automatic no-reply follow-ups (approval OFF)', () => {
   });
 
   it('30. replenishment still yields to a due follow-up send', async () => {
+    h.ctx.settings.update({ campaignTopUpMode: 'bulk' }); // bulk top-up yielding; just-in-time reads nothing while anyone is left to message (campaign-jit-topup.test.ts)
     const { list, histories } = silentJanes(2, 'y', 200);
     const c = await campaignWith(list, histories, { autoSendFollowUps: true, autoSendFirstMessage: false });
     // More undiscovered connections so replenishment has work; supply is 0 (seed's first message is not auto-sent, so it is QUEUED... make it count as supply anyway)

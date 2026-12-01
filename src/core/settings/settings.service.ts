@@ -8,6 +8,7 @@ import {
   type AppSettingsKey,
   type AppSettingsUpdate
 } from '../../shared/schemas/settings.schema';
+import { EMERGENCY_STOP_RELEASE_PHRASE } from '../../shared/constants/app';
 import { isValidTimeZone } from '../../shared/utils/time';
 import { ValidationError } from '../errors';
 import type { ActivityService } from '../activity/activity.service';
@@ -46,7 +47,39 @@ export class SettingsService {
     return Object.keys(missing);
   }
 
+  /**
+   * Emergency stop, read from the database EVERY time and fail-closed: it is OFF only when the stored value is
+   * exactly `false`. A missing row, a corrupt value or an unreadable database all mean ON.
+   */
+  isEmergencyStopOn(): boolean {
+    try {
+      return this.repo.get('pauseAutomation') !== false;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * The ONLY way to switch the emergency stop off. An ordinary settings save, a reset and a repair of a corrupt
+   * value can switch it on but never off. Use AppContext.releaseEmergencyStop from the app: it pauses any running
+   * campaign first, so releasing the stop never restarts sending by itself.
+   */
+  releaseEmergencyStop(confirmation: string): AppSettings {
+    if (confirmation !== EMERGENCY_STOP_RELEASE_PHRASE) throw new ValidationError(`Type "${EMERGENCY_STOP_RELEASE_PHRASE}" to release the emergency stop.`);
+    if (!this.isEmergencyStopOn()) return this.getAll();
+    this.repo.set('pauseAutomation', false);
+    this.cache = null;
+    this.activity.warning('settings', 'EMERGENCY_STOP_RELEASED', 'The emergency stop was RELEASED by the operator. Sending still needs a campaign to be resumed (or a reply approved) explicitly.');
+    return this.getAll();
+  }
+
   getAll(): AppSettings {
+    const s = this.loadAll();
+    const stop = this.isEmergencyStopOn();
+    return s.pauseAutomation === stop ? s : { ...s, pauseAutomation: stop };
+  }
+
+  private loadAll(): AppSettings {
     if (this.cache) return this.cache;
     const raw = this.repo.getAll();
     const parsed = AppSettingsSchema.safeParse(raw);
@@ -81,7 +114,15 @@ export class SettingsService {
         parsed.error.issues.map((i) => `${i.path.join('.') || 'value'}: ${i.message}`)
       );
     }
-    const update: AppSettingsUpdate = parsed.data;
+    const update: AppSettingsUpdate = { ...parsed.data };
+    if (update.pauseAutomation === false && this.isEmergencyStopOn()) {
+      throw new ValidationError('The emergency stop cannot be released by saving settings. Use Release in the emergency-stop bar at the top of the window and type the confirmation.');
+    }
+    // A new meeting link has not been opened by anyone yet: its verification starts again (meetings refuse an
+    // unverified link, so a typo can never be sent to a contact as "our meeting link").
+    if (update.meetingLink !== undefined && update.meetingLink !== this.getAll().meetingLink && update.meetingLinkVerifiedAt === undefined) {
+      update.meetingLinkVerifiedAt = null;
+    }
     const merged: AppSettings = { ...this.getAll(), ...update };
 
     const problems = validateSettingsInvariants(merged);
@@ -111,7 +152,8 @@ export class SettingsService {
   /** Reset every setting to its default, preserving the ramp start date so the ramp is not restarted. */
   resetToDefaults(): AppSettings {
     const current = this.getAll();
-    const next: AppSettings = { ...DEFAULT_SETTINGS, messageRampStartDate: current.messageRampStartDate };
+    // The default is ON: a reset can never release the emergency stop.
+    const next: AppSettings = { ...DEFAULT_SETTINGS, messageRampStartDate: current.messageRampStartDate, pauseAutomation: true };
     this.repo.setMany(next);
     this.cache = next;
     this.activity.warning('settings', 'reset', 'All settings were reset to defaults.');

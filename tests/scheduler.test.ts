@@ -87,7 +87,7 @@ describe('OutreachSchedulerService', () => {
     await h.ctx.scheduler.runCycle();
     expect(h.provider.sendCalls).toHaveLength(0);
     expect(h.ctx.scheduler.getStatus().lastCycleSummary).toMatch(/paused/i);
-    h.ctx.settings.update({ pauseAutomation: false });
+    h.ctx.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP');
 
     await h.ctx.linkedinSession.closeBrowser();
     await h.ctx.scheduler.runCycle();

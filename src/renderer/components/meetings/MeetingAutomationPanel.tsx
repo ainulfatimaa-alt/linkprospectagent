@@ -242,7 +242,21 @@ export function MeetingAutomationPanel({ form, saved, set, onSettingsChanged }: 
           <Field label="Hold offered slots (hours)" htmlFor="meetingProposalHoldHours" help="Offered slots are not offered to anyone else for this long.">
             <NumberInput id="meetingProposalHoldHours" value={form.meetingProposalHoldHours} onChange={(v) => set('meetingProposalHoldHours', v)} min={1} max={168} />
           </Field>
+          <Field label="Reminders (minutes before, comma-separated)" htmlFor="meetingReminderOffsetsMinutes" help="Default 1440, 60 = 24 hours and 1 hour before. Set on the Google Calendar event, and the LinkedIn reminder text is prepared on the Meetings page when due.">
+            <input
+              id="meetingReminderOffsetsMinutes"
+              className="input"
+              key={form.meetingReminderOffsetsMinutes.join(',')}
+              defaultValue={form.meetingReminderOffsetsMinutes.join(', ')}
+              onBlur={(e) => {
+                const list = e.target.value.split(',').map((x) => Number(x.trim())).filter((n) => Number.isInteger(n) && n >= 10 && n <= 10080);
+                if (list.length > 0) set('meetingReminderOffsetsMinutes', [...new Set(list)].slice(0, 4));
+                else e.target.value = form.meetingReminderOffsetsMinutes.join(', ');
+              }}
+            />
+          </Field>
         </div>
+        <Toggle id="meetingRemindersEnabled" label="Meeting reminders" checked={form.meetingRemindersEnabled} onChange={(v) => set('meetingRemindersEnabled', v)} help="Persistent: they survive a restart, are never prepared twice, follow a moved meeting and are skipped for a cancelled or started one." />
       </Panel>
 
       <Panel

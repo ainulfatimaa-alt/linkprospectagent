@@ -52,6 +52,11 @@ export function registerMeetingsIpc(ctx: AppContext): void {
   handleIpc(ctx, IPC.meetings.setAttendee, MeetingAttendeeSchema, ({ meetingId, email }) => calendarCall(() => ctx.meetings.setAttendee(meetingId, email)));
   handleIpc(ctx, IPC.meetings.setProspectTimezone, MeetingTimezoneSchema, ({ meetingId, timeZone }) => ctx.meetings.setProspectTimezone(meetingId, timeZone));
   handleIpc(ctx, IPC.meetings.markLinkVerified, z.undefined(), () => ctx.meetings.markLinkVerified());
+  // Reminders: listing is database-only; "mark sent" records that the operator sent it on LinkedIn (nothing is sent here).
+  const ReminderIdSchema = z.object({ reminderId: z.number().int().positive() }).strict();
+  handleIpc(ctx, IPC.meetings.dueReminders, z.undefined(), () => ctx.meetings.dueReminders());
+  handleIpc(ctx, IPC.meetings.markReminderSent, ReminderIdSchema, ({ reminderId }) => ctx.meetings.markReminderSent(reminderId));
+  handleIpc(ctx, IPC.meetings.skipReminder, ReminderIdSchema, ({ reminderId }) => ctx.meetings.skipReminder(reminderId));
   handleIpc(ctx, IPC.meetings.activity, z.undefined(), () => ctx.meetings.recentActivity(60));
 
   handleIpc(ctx, IPC.meetings.exportFile, MeetingExportSchema, async ({ format, query }, event) => {

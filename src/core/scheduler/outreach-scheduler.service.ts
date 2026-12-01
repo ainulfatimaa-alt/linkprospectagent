@@ -13,7 +13,7 @@ import type { CampaignService } from '../campaigns/campaign.service';
 import type { CampaignReplenishmentService } from '../campaigns/replenishment.service';
 import type { InboundReplyService } from '../replies/inbound-reply.service';
 import type { ApprovalService } from '../approvals/approval.service';
-import { LINKEDIN_CHALLENGE_STATES } from '../../shared/types/linkedin';
+import { isUnsafeAutomationState } from '../linkedin/pause-policy';
 import type { SchedulerStatus, SendOutcome } from '../../shared/types/outreach';
 import type { CampaignRecord } from '../../shared/types/campaigns';
 import type { LinkedInSessionStatus } from '../../shared/types/linkedin';
@@ -48,7 +48,7 @@ export interface OutreachSchedulerDeps {
    * Meeting automation: state refresh each cycle and - only after supervised acceptance with meeting approval
    * switched off - recording approvals of its own meeting drafts (sent later in the normal paced slot). Optional.
    */
-  meetings?: { cycle(): Promise<number> };
+  meetings?: { cycle(): Promise<number>; processReminders?(): unknown };
   activity: ActivityService;
   now?: () => Date;
   setTimeoutFn?: typeof setTimeout;
@@ -316,13 +316,20 @@ export class OutreachSchedulerService implements SchedulerService {
     this.lastCycleAt = this.now().toISOString();
     try {
       const s = this.deps.settings.getAll();
+      // Meeting reminders are database-only (nothing is sent here) and must keep working while campaigns are paused
+      // or the emergency stop is on: a booked meeting still needs its reminder prepared.
+      try {
+        this.deps.meetings?.processReminders?.();
+      } catch (err) {
+        this.deps.activity.warning('meetings', 'MEETING_REMINDERS_FAILED', `Meeting reminder step failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
       // Campaign lifecycle is the only trigger for scheduled outreach: no RUNNING campaign, nothing happens.
       const campaign = this.deps.campaigns.getRunning();
       if (!campaign) return this.summarise('No running campaign.');
 
-      // Safety first: a challenge / restriction / paused session stops the campaign before anything else runs.
+      // Safety first: a challenge / restriction / sign-out / paused session stops the campaign before anything else runs.
       const session = this.deps.session.getStatus();
-      if (session.browserOpen && LINKEDIN_CHALLENGE_STATES.includes(session.state)) {
+      if (session.browserOpen && isUnsafeAutomationState(session.state)) {
         this.deps.campaigns.safetyStop(campaign.id, `LinkedIn reported ${session.state}: ${session.reason}`);
         return this.summarise(`Campaign safety-stopped: LinkedIn ${session.state}.`);
       }
@@ -450,7 +457,7 @@ export class OutreachSchedulerService implements SchedulerService {
         break;
       case 'BLOCKED':
         // A challenge detected inside the send path stops the campaign too.
-        if (result.accountState && LINKEDIN_CHALLENGE_STATES.includes(result.accountState)) {
+        if (result.accountState && isUnsafeAutomationState(result.accountState)) {
           this.deps.campaigns.safetyStop(campaign.id, `LinkedIn reported ${result.accountState} during a send (${result.code}).`);
         }
         break;

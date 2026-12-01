@@ -226,13 +226,31 @@ export class ConnectionRepository {
   /** Connections whose conversation has not been inspected yet, oldest discovery first (stable order for resuming). */
   listPendingHistory(limit: number): ConnectionRecord[] {
     const rows = this.db
-      .prepare(`SELECT * FROM linkedin_connections WHERE conversation_discovered = 0 AND do_not_contact = 0 ORDER BY id ASC LIMIT ?`)
+      .prepare(`SELECT * FROM linkedin_connections WHERE conversation_discovered = 0 AND do_not_contact = 0 AND prior_contact_source IS NULL ORDER BY id ASC LIMIT ?`)
       .all(limit) as ConnectionRow[];
     return rows.map(rowToRecord);
   }
 
   countPendingHistory(): number {
-    return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections WHERE conversation_discovered = 0 AND do_not_contact = 0`).get() as { c: number }).c;
+    return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections WHERE conversation_discovered = 0 AND do_not_contact = 0 AND prior_contact_source IS NULL`).get() as { c: number }).c;
+  }
+
+  /** Unchecked connections an imported earlier database shows as already contacted: never opened, never messaged. */
+  countPriorContacts(): number {
+    return (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections WHERE conversation_discovered = 0 AND prior_contact_source IS NOT NULL`).get() as { c: number }).c;
+  }
+
+  /** Conversation checks the campaign top-up made on `day` (business-timezone date, YYYY-MM-DD). */
+  readsOn(day: string): number {
+    const row = this.db.prepare(`SELECT reads FROM linkedin_read_budget WHERE day = ?`).get(day) as { reads: number } | undefined;
+    return row?.reads ?? 0;
+  }
+
+  addReads(day: string, n: number, nowIso: string): number {
+    this.db
+      .prepare(`INSERT INTO linkedin_read_budget (day, reads, updated_at) VALUES (@day, @n, @now) ON CONFLICT(day) DO UPDATE SET reads = reads + @n, updated_at = @now`)
+      .run({ day, n, now: nowIso });
+    return this.readsOn(day);
   }
 
   /**
@@ -375,7 +393,7 @@ export class ConnectionRepository {
     const count = (sql: string): number => (this.db.prepare(`SELECT COUNT(*) AS c FROM linkedin_connections ${sql}`).get() as { c: number }).c;
     return {
       total: count(''),
-      pendingHistory: count(`WHERE conversation_discovered = 0`),
+      pendingHistory: count(`WHERE conversation_discovered = 0 AND prior_contact_source IS NULL`),
       neverContacted: count(`WHERE conversation_state = 'NEVER_CONTACTED'`),
       outboundNoReply: count(`WHERE conversation_state = 'OUTBOUND_NO_REPLY'`),
       inboundReply: count(`WHERE conversation_state = 'INBOUND_REPLY'`),

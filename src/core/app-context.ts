@@ -64,6 +64,7 @@ import { SOCIAL_PLATFORMS, type SocialConnectionsSummary, type SocialPlatform } 
 import { ExcelReportService } from './reports/excel-report.service';
 import { MeetingRepository } from './database/repositories/meeting.repository';
 import { MeetingService } from './meetings/meeting.service';
+import { applyStartupSafetyHold } from './safety/startup-hold';
 import { CalendarTestService } from './meetings/calendar-test.service';
 import { GoogleCalendarProvider } from './meetings/google-calendar.provider';
 import type { CalendarProvider } from './meetings/calendar-provider';
@@ -110,6 +111,8 @@ export interface AppContextOptions {
   googleFetch?: typeof fetch;
   /** Test seam: shorter upper bounds for LinkedIn browser reads (sync + stale-outbound refresh). */
   linkedinReadTimeouts?: { historyMs?: number; connectionsPageMs?: number };
+  /** Running app version, recorded with the startup safety hold (which runs on every start regardless). */
+  appVersion?: string;
 }
 
 /**
@@ -185,6 +188,26 @@ export class AppContext {
   /** Supervised calendar acceptance test (operator clicks only). */
   readonly calendarTest: CalendarTestService;
 
+  /**
+   * Operator action: release the emergency stop. Running campaigns are PAUSED first, so this never restarts sending:
+   * resuming is always a second, separate, explicit action.
+   */
+  releaseEmergencyStop(confirmation: string): { pausedCampaigns: number } {
+    const wasOn = this.settings.isEmergencyStopOn();
+    let pausedCampaigns = 0;
+    this.db.transaction(() => {
+      if (wasOn) pausedCampaigns = this.pauseRunningCampaigns('The emergency stop was released; resume the campaign explicitly when you want it to send.');
+      this.settings.releaseEmergencyStop(confirmation);
+    })();
+    return { pausedCampaigns };
+  }
+
+  private pauseRunningCampaigns(reason: string): number {
+    const running = this.campaignRepo.list().filter((c) => c.status === 'RUNNING');
+    for (const c of running) this.campaigns.pause(c.id, reason);
+    return running.length;
+  }
+
   private constructor(opts: AppContextOptions, db: AppDatabase) {
     const now = opts.now ?? (() => new Date());
     this.db = db;
@@ -228,7 +251,9 @@ export class AppContext {
             channel: this.settings.get('linkedinBrowserChannel'),
             navigationTimeoutMs: this.settings.get('linkedinNavigationTimeoutSeconds') * 1000
           }),
-          onBrowserClosed
+          onBrowserClosed,
+          // Read again from the database immediately before the single Send click.
+          isEmergencyStopOn: () => this.settings.isEmergencyStopOn()
         });
     this.linkedinSession = new LinkedInSessionService(this.linkedinProvider, this.settings, this.activity, {
       profilePath: opts.linkedinProfileDir,
@@ -357,6 +382,7 @@ export class AppContext {
       settings: this.settings,
       activity: this.activity,
       aiConfigured: () => this.groq.isConfigured(),
+      meetingProblem: (candidateId, text, edited) => this.meetings.messageProblem(candidateId, text, edited),
       now
     });
     this.meetingRepo = new MeetingRepository(db);
@@ -617,6 +643,14 @@ export class AppContext {
 
   static create(opts: AppContextOptions): AppContext {
     const opened = openDatabase(opts.databasePath);
+    // FIRST, on the bare database: emergency stop ON and nothing RUNNING, before any scheduler, worker, provider or send
+    // service exists. Throws (the app does not start) when it cannot be applied and verified.
+    try {
+      applyStartupSafetyHold(opened.db, opts.appVersion ?? null);
+    } catch (err) {
+      closeDatabase(opened.db);
+      throw err;
+    }
     const ctx = new AppContext(opts, opened.db);
     if (opened.migrations.applied.length > 0) {
       ctx.activity.info(

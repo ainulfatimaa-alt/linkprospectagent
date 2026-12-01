@@ -17,7 +17,7 @@ import { HISTORY_EMPTY_UNVERIFIED_REASON, HISTORY_EXISTING_UNREAD_REASON, HISTOR
 import { toBusinessDate } from '../../shared/utils/time';
 import { normalizeLinkedInProfileUrl } from '../../shared/utils/linkedin-url';
 import { AppError, NotFoundError, ValidationError, describeError } from '../errors';
-import { isChallengeState } from '../linkedin/pause-policy';
+import { isUnsafeAutomationState } from '../linkedin/pause-policy';
 import { CONNECTIONS_PAGE_TIMEOUT_MS, HISTORY_READ_TIMEOUT_MS, describeTimeout, withReadDeadline } from '../linkedin/read-deadline';
 import { classifyConversation, summariseThread, type Classification } from './conversation-classifier';
 
@@ -800,7 +800,7 @@ export class ConnectionSyncService {
   private observeState(state: LinkedInAccountState): void {
     if (state === 'UNKNOWN' || !this.deps.provider.isBrowserOpen()) return;
     this.deps.session.recordObservedState({ state, isAuthenticated: state === 'CONNECTED', currentUrl: null, reason: 'Observed during connection sync.', detectedAt: this.now().toISOString() });
-    if (isChallengeState(state)) this.pause(`LinkedIn showed ${state} during the sync.`, true);
+    if (isUnsafeAutomationState(state)) this.pause(`LinkedIn showed ${state} during the sync${state === 'LOGIN_REQUIRED' ? ' (signed out - this can accompany a restriction)' : ''}.`, true);
   }
 
   private wait(ms: number): Promise<void> {

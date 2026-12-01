@@ -22,6 +22,7 @@ beforeEach(async () => {
   h = createHarness({ nowIso: '2026-11-23T08:00:00.000Z', extra: { calendarProviderFactory: () => cal } });
   await connect(h);
   h.ctx.settings.update({ meetingLink: LINK });
+  h.ctx.meetings.markLinkVerified();
 });
 afterEach(async () => {
   await h.cleanup();

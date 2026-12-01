@@ -26,7 +26,9 @@ import type {
   MeetingRecord,
   MeetingSlot,
   MeetingStats,
-  MeetingStatus
+  MeetingStatus,
+  MeetingReminder,
+  DueMeetingReminder
 } from '../../shared/types/meetings';
 import { OUTREACH_ACTIONS } from '../../shared/constants/app';
 import { checkMeetLink, meetLinkReminderDue } from '../../shared/utils/meeting-link';
@@ -116,6 +118,15 @@ export const MEETING_PROMPT_PREFIX = 'meeting-';
  *  - Calendar writes use app-chosen event ids recorded before the request, so
  *    a crash or an unknown outcome is verified by id, never repeated blindly.
  */
+/** A booking still stands in these states (RESCHEDULE_PROPOSED: the old time holds until a new one is booked). */
+const REMINDER_VALID_STATUSES: MeetingStatus[] = ['BOOKED', 'RESCHEDULE_PROPOSED'];
+
+function offsetLabel(minutes: number): string {
+  if (minutes % 1440 === 0) return `${minutes / 1440} day${minutes === 1440 ? '' : 's'}`;
+  if (minutes % 60 === 0) return `${minutes / 60} hour${minutes === 60 ? '' : 's'}`;
+  return `${minutes} minutes`;
+}
+
 export class MeetingService {
   private readonly now: () => Date;
   private connectPromise: Promise<CalendarConnectionStatus> | null = null;
@@ -165,6 +176,9 @@ export class MeetingService {
     if (!st.calendarId) return 'No calendar is selected (Meeting Automation > Calendar).';
     const link = this.linkStatus();
     if (!link.valid) return `The reusable meeting link is not set: ${link.problem}`;
+    // Google answers every meet.google.com code the same way to an automated request, so only a person opening it
+    // proves it works. Nothing quotes the link to a contact until that was confirmed once for this exact link.
+    if (!link.verifiedAt) return 'The meeting link has not been verified: open it once, then press "I opened it - mark link verified" (Meeting Automation).';
     return null;
   }
 
@@ -681,34 +695,41 @@ export class MeetingService {
 
   private eventInput(m: MeetingRecord, prospect: ProspectRecord, eventId: string, slot: MeetingSlot, link: string, attendees: { email: string; displayName?: string }[]) {
     const s = this.deps.settings.getAll();
-    const persona = this.deps.persona.getPersona();
     const agenda = s.meetingAgenda
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean)
       .map((l) => `- ${l.replace(/^[-*]\s*/, '')}`);
-    const who = `${prospect.fullName || 'LinkedIn contact'}${prospect.companyName ? ` (${prospect.companyName})` : ''}`;
+    const name = prospect.fullName || 'LinkedIn contact';
+    const who = `${name}${prospect.companyName ? ` (${prospect.companyName})` : ''}`;
     return {
       id: eventId,
-      summary: `Partnership call: ${who}${persona.companyName ? ` x ${persona.companyName}` : ''}`,
+      summary: `Partnership Discussion – ${name}`,
+      // No tokens, credentials or internal debugging data: only what the attendee and the operator need.
       description: [
-        `Partnership discussion with ${who}.`,
-        `LinkedIn: ${prospect.linkedinProfileUrl}`,
+        'Meeting arranged through LinkProspect Agent.',
+        '',
+        `Prospect: ${who}`,
+        'Purpose: Partnership discussion',
+        `Duration: ${m.durationMinutes} minutes`,
+        `Timezone: ${m.timezone}`,
+        `LinkedIn prospect: ${prospect.linkedinProfileUrl}`,
+        `Reference: LinkProspect meeting #${m.id}, prospect #${prospect.id}${m.conversationId ? `, conversation #${m.conversationId}` : ''}`,
         '',
         'Agenda:',
         ...agenda,
         '',
-        `Join: ${link}`,
+        `Google Meet: ${link}`,
         '',
-        attendees.length ? `Invitation sent to ${attendees[0].email}.` : 'No verified email for the contact: no calendar invitation was sent; the meeting details were shared on LinkedIn.',
-        `Booked by LinkProspect Agent (meeting #${m.id}).`
+        attendees.length ? `Calendar invitation: sent to ${attendees[0].email}.` : 'Calendar invitation: not sent (no verified email for the contact); the meeting link was shared on LinkedIn.'
       ].join('\n'),
       location: link,
       start: slot.start,
       end: slot.end,
       timeZone: m.timezone,
       attendees,
-      privateProperties: { linkprospectMeetingId: String(m.id), linkprospectProspectId: String(prospect.id) }
+      privateProperties: { linkprospectMeetingId: String(m.id), linkprospectProspectId: String(prospect.id), ...(m.conversationId ? { linkprospectConversationId: String(m.conversationId) } : {}), linkprospectSource: 'linkprospect-agent' },
+      ...(s.meetingRemindersEnabled ? { reminderMinutes: s.meetingReminderOffsetsMinutes } : {})
     };
   }
 
@@ -754,6 +775,8 @@ export class MeetingService {
 
   /** After a restart: every write left in flight is verified by its event id; nothing is re-sent blindly. */
   async recoverAfterRestart(): Promise<number> {
+    // Reminders that came due while the app was closed are prepared now (or skipped if the meeting has started).
+    this.processReminders();
     let n = 0;
     for (const a of this.deps.meetings.allInFlightAttempts()) {
       n++;
@@ -924,6 +947,144 @@ export class MeetingService {
         this.log('info', 'MEETING_COMPLETED', m, 'the meeting time has passed');
       }
     }
+    this.processReminders();
+  }
+
+  // ===========================================================================
+  // last check before a meeting message is sent
+
+  /**
+   * Why a drafted meeting message must not be sent any more, or null. Offered times must still be at least an hour
+   * ahead and free on the live calendar; a confirmation must match a booking that still stands. An operator's edited
+   * text is checked only for the times it still contains. Fails closed when the calendar cannot be read.
+   */
+  async messageProblem(replyCandidateId: number, text: string, edited: boolean): Promise<string | null> {
+    for (const p of this.deps.meetings.draftedForCandidate(replyCandidateId)) {
+      const m = this.deps.meetings.get(p.meetingId);
+      if (!m) continue;
+      const slots = p.slots.filter((x) => !edited || text.includes(slotLabel(x.start, m.timezone)) || text.includes(slotLabel(x.start, m.timezone, m.prospectTimezone)));
+      if (slots.length === 0) continue;
+      if (p.kind === 'confirmation') {
+        if (m.status !== 'BOOKED' || m.selectedStart !== slots[0].start) return 'The booking this confirms no longer stands.';
+        if (Date.parse(slots[0].start) <= this.now().getTime()) return 'The meeting this confirms has already started.';
+        continue;
+      }
+      if (!['proposal', 'clarification', 'alternative', 'single_confirm'].includes(p.kind)) continue;
+      const label = (x: MeetingSlot): string => slotShortLabel(x, m.timezone);
+      const past = slots.find((x) => Date.parse(x.start) < this.now().getTime() + BOOKING_MIN_LEAD_MINUTES * 60_000);
+      if (past) return `An offered time (${label(past)}) has passed or is too close.`;
+      const problem = this.calendarProblem();
+      if (problem) return `The offered times cannot be checked: ${problem}`;
+      const schedule = this.schedule();
+      const pad = schedule.bufferMinutes * 60_000;
+      const starts = slots.map((x) => Date.parse(x.start));
+      const ends = slots.map((x) => Date.parse(x.end));
+      try {
+        const own = m.calendarEventId && m.selectedStart && m.selectedEnd ? { start: m.selectedStart, end: m.selectedEnd } : null;
+        const busy = await this.busyFor(m.id, new Date(Math.min(...starts) - pad).toISOString(), new Date(Math.max(...ends) + pad).toISOString(), { includeHeld: false, excludeOwnEvent: own });
+        const taken = slots.find((x) => !slotIsFree(x, busy, schedule.bufferMinutes));
+        if (taken) return `An offered time (${label(taken)}) is no longer free in the calendar.`;
+      } catch (err) {
+        return `The offered times cannot be checked (${describeCalendarError(err)}).`;
+      }
+    }
+    return null;
+  }
+
+  // ===========================================================================
+  // reminders (persistent, database only: nothing is sent from here)
+
+  /**
+   * Keeps reminder rows in line with the bookings and prepares the ones that came due. Database only and
+   * idempotent (UNIQUE rows, compare-and-set status changes), so it is safe on every scheduler tick, at start-up and
+   * on every page refresh, whether or not a campaign runs. A reminder is bound to the meeting start it was made
+   * for: a moved meeting skips the old ones; a cancelled / declined / completed meeting skips all unsent ones; a
+   * reminder is never prepared once the meeting has started. Delivery on LinkedIn is the operator's (the text is
+   * shown as due, then "Mark sent"); Google Calendar's own reminders are set on the event at booking time.
+   */
+  processReminders(): { scheduled: number; due: number; skipped: number } {
+    const s = this.deps.settings.getAll();
+    const nowIso = this.iso();
+    const nowMs = this.now().getTime();
+    let scheduled = 0;
+    let due = 0;
+    let skipped = this.deps.meetings.skipRemindersOfInactiveMeetings(REMINDER_VALID_STATUSES, nowIso);
+    if (s.meetingRemindersEnabled) {
+      for (const m of this.deps.meetings.listByStatus(REMINDER_VALID_STATUSES)) {
+        if (!m.selectedStart || !m.calendarEventId) continue;
+        skipped += this.deps.meetings.skipReminders(m.id, 'The meeting was moved; a reminder for the new time replaces this one.', nowIso, m.selectedStart);
+        const start = m.selectedStart;
+        const future = s.meetingReminderOffsetsMinutes.filter((o) => Date.parse(start) - o * 60_000 > Date.parse(m.bookedAt ?? nowIso));
+        const created = this.deps.meetings.ensureReminders(m.id, start, future, nowIso);
+        if (created > 0) {
+          scheduled += created;
+          this.log('info', 'MEETING_REMINDERS_SCHEDULED', m, `${created} reminder(s) scheduled for ${slotShortLabel({ start, end: m.selectedEnd ?? start }, m.timezone)} (${future.map(offsetLabel).join(', ')} before)`);
+        }
+      }
+    }
+    for (const r of this.deps.meetings.pendingRemindersDue(nowIso)) {
+      const m = this.deps.meetings.get(r.meetingId);
+      const invalid =
+        !m || !REMINDER_VALID_STATUSES.includes(m.status) || m.selectedStart !== r.meetingStart
+          ? 'The booking is no longer valid for this time.'
+          : Date.parse(r.meetingStart) <= nowMs
+            ? 'The meeting had already started.'
+            : !s.meetingRemindersEnabled
+              ? 'Reminders are switched off.'
+              : null;
+      if (invalid || !m) {
+        if (this.deps.meetings.setReminderStatus(r.id, 'SKIPPED', ['PENDING'], { reason: invalid }, nowIso)) skipped++;
+        continue;
+      }
+      const text = this.reminderText(m, r.offsetMinutes);
+      if (this.deps.meetings.setReminderStatus(r.id, 'DUE', ['PENDING'], { messageText: text, dueNoticedAt: nowIso, reason: null }, nowIso)) {
+        due++;
+        this.log('info', 'MEETING_REMINDER_DUE', m, `${offsetLabel(r.offsetMinutes)} reminder is due: send it on LinkedIn (Meetings > Reminders due), then mark it sent`);
+      }
+    }
+    // A prepared reminder that was not sent before the meeting started is no longer useful.
+    for (const r of this.deps.meetings.dueReminders()) {
+      if (Date.parse(r.meetingStart) <= nowMs && this.deps.meetings.setReminderStatus(r.id, 'SKIPPED', ['DUE'], { reason: 'Not sent before the meeting started.' }, nowIso)) skipped++;
+    }
+    return { scheduled, due, skipped };
+  }
+
+  private reminderText(m: MeetingRecord, offsetMinutes: number): string {
+    const prospect = this.deps.prospects.get(m.prospectId);
+    const first = prospect?.firstName?.trim();
+    const when = slotLabel(m.selectedStart as string, m.timezone, m.prospectTimezone);
+    const link = m.meetingLink ?? this.linkStatus().link ?? '';
+    const lead = offsetMinutes >= 1440 ? 'a quick reminder of our call' : 'a quick reminder that our call starts soon';
+    return `Hi${first ? ` ${first}` : ''}, ${lead}: ${when} (${m.durationMinutes} minutes). Here is the meeting link: ${link}. Looking forward to speaking with you.`;
+  }
+
+  /** Operator: the reminder was sent on LinkedIn. */
+  markReminderSent(reminderId: number): MeetingReminder {
+    const r = this.deps.meetings.reminder(reminderId);
+    if (!r) throw new NotFoundError(`Reminder #${reminderId} was not found.`);
+    if (!this.deps.meetings.setReminderStatus(r.id, 'SENT', ['DUE'], { sentAt: this.iso(), reason: 'Sent by the operator on LinkedIn.' }, this.iso())) {
+      throw new ValidationError(`This reminder is ${r.status}; only a due reminder can be marked sent.`);
+    }
+    const m = this.deps.meetings.get(r.meetingId);
+    if (m) this.log('info', 'MEETING_REMINDER_SENT', m, `${offsetLabel(r.offsetMinutes)} reminder marked sent by the operator`);
+    return this.deps.meetings.reminder(r.id) as MeetingReminder;
+  }
+
+  /** Operator: do not send this reminder. */
+  skipReminder(reminderId: number): MeetingReminder {
+    const r = this.deps.meetings.reminder(reminderId);
+    if (!r) throw new NotFoundError(`Reminder #${reminderId} was not found.`);
+    if (!this.deps.meetings.setReminderStatus(r.id, 'SKIPPED', ['PENDING', 'DUE'], { reason: 'Skipped by the operator.' }, this.iso())) {
+      throw new ValidationError(`This reminder is already ${r.status}.`);
+    }
+    const m = this.deps.meetings.get(r.meetingId);
+    if (m) this.log('info', 'MEETING_REMINDER_SKIPPED', m, `${offsetLabel(r.offsetMinutes)} reminder skipped by the operator`);
+    return this.deps.meetings.reminder(r.id) as MeetingReminder;
+  }
+
+  dueReminders(): DueMeetingReminder[] {
+    this.refresh();
+    return this.deps.meetings.dueReminders();
   }
 
   private refreshMeeting(m: MeetingRecord): void {
@@ -1035,7 +1196,9 @@ export class MeetingService {
       cancelled: n('CANCELLED'),
       rescheduled: this.deps.meetings.countWhere('reschedule_count > 0'),
       failed: n('BOOKING_FAILED'),
-      interestDetected: n('INTEREST_DETECTED')
+      interestDetected: n('INTEREST_DETECTED'),
+      remindersDue: this.deps.meetings.reminderCounts().DUE,
+      remindersPending: this.deps.meetings.reminderCounts().PENDING
     };
   }
 
@@ -1063,7 +1226,8 @@ export class MeetingService {
         .listHistory(fresh.prospectId)
         .filter((x) => x.messageText.trim().length > 0)
         .map((x) => ({ direction: x.direction === 'inbound' ? ('inbound' as const) : ('outbound' as const), text: x.messageText, sentAt: x.sentAt })),
-      activity: this.deps.meetings.activity(id)
+      activity: this.deps.meetings.activity(id),
+      reminders: this.deps.meetings.remindersFor(id)
     };
   }
 

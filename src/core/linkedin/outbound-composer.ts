@@ -59,6 +59,8 @@ export interface ComposerSendOptions {
   /** Injected for tests. */
   wait?: (ms: number) => Promise<void>;
   now?: () => Date;
+  /** Emergency stop, consulted before typing and again immediately before the click. Throwing counts as ON. */
+  isEmergencyStopOn?: () => boolean;
 }
 
 export type ComposerSendResult =
@@ -112,6 +114,16 @@ export async function runComposerSend(surface: ComposerSurface, body: string, op
     await discardOwnResidue(surface, body, trace, step);
     return blocked('COMPOSER_UNSTABLE', UNSTABLE_MESSAGE);
   };
+
+  const stopped = (): boolean => {
+    if (!options.isEmergencyStopOn) return false;
+    try {
+      return options.isEmergencyStopOn();
+    } catch {
+      return true;
+    }
+  };
+  if (stopped()) return blocked('AUTOMATION_PAUSED', 'The emergency stop is ON; nothing was typed or sent.');
 
   // 6a. settle
   let poll = 0;
@@ -232,6 +244,12 @@ export async function runComposerSend(surface: ComposerSurface, body: string, op
   if (!button || !button.visible || !button.enabled) {
     await surface.clear().catch(() => undefined);
     return failed('SEND_CONTROL_UNAVAILABLE', 'The Send control was not available or was disabled.');
+  }
+
+  if (stopped()) {
+    trace('7:emergency-stop');
+    await surface.clear().catch(() => undefined);
+    return blocked('AUTOMATION_PAUSED', 'The emergency stop was switched on while the message was being prepared; nothing was sent.');
   }
 
   // 8. click exactly once

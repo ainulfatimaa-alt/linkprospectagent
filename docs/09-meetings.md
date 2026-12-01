@@ -26,7 +26,7 @@ The client does this once, signed in as **linkprospectsuae@gmail.com**. Nobody n
    - User type **External**; app name *LinkProspect Agent*; support and developer email linkprospectsuae@gmail.com.
    - Scopes: nothing needs to be added here; the app asks for its own (listed below).
    - Test users: add linkprospectsuae@gmail.com.
-   - **Important:** while the consent screen is in *Testing*, Google expires the authorisation after **7 days**, and the app will show *Reconnect required*. For continuous use, press **Publish app** (*In production*). An app Google has not verified, used only by the client's own account, may show Google's "unverified app" notice at sign-in; the client can continue through *Advanced → Go to LinkProspect Agent*. Check Google's current rules on the consent-screen page when publishing.
+   - **Important:** while the consent screen is in *Testing*, Google expires the authorisation after **7 days**, and the app will show *Reconnect required*. **Current decision (26 Nov 2026): stay in *Testing*** and reconnect every 7 days. Publishing (*In production*) would remove the 7-day limit. An app Google has not verified, used only by the client's own account, may show Google's "unverified app" notice at sign-in; the client can continue through *Advanced → Go to LinkProspect Agent*. Check Google's current rules on the consent-screen page when publishing.
 4. **APIs & Services → Credentials → Create credentials → OAuth client ID**. Application type: **Desktop app**. Copy the **Client ID** and **Client secret**.
 
 The app requests only these permissions:
@@ -61,6 +61,8 @@ The status badge shows **CONNECTED** only after Google has confirmed the account
 2. Paste it into *Default meeting link* and save. Only `meet.google.com` links are accepted.
 3. Open the link once yourself and press **I opened it - mark link verified**. The app reminds you to re-check it every 30 days.
 
+**Until the link is verified, no meeting is proposed, booked or confirmed.** Changing the link clears the verification. The app cannot check a Meet link by itself: Google answers every meet.google.com code (real or invented) in the same way to an automated request, so only a person opening it proves it works.
+
 Because the same link is used for every meeting, two meetings can never be booked at overlapping times.
 
 ## 4. How a conversation becomes a meeting
@@ -68,7 +70,8 @@ Because the same link is used for every meeting, two meetings can never be booke
 1. **Interest.** When a contact replies, the reply is checked as usual. A meeting proposal is drafted when *Proposal trigger* says so:
    - *Intent* (default): the contact shows business interest (asks about pricing or how it works, says "interested", "tell me more"), or this is their second meaningful reply.
    - *First reply* / *Second reply*: on the first interested reply / on the second meaningful reply.
-   - The contact asking for a call always qualifies.
+   - The contact asking for a call always qualifies, in natural wording: "Let's schedule a call", "Can we discuss this?", "Please share your availability", "Let's connect next week", "Send me a calendar invite", "When suits you for a quick conversation?".
+   - Pleasantries are not requests: "Nice to meet you", "Thanks for connecting", "Interesting", "Let me think about it" never trigger a proposal on their own.
    - Never proposed: opted-out or do-not-contact contacts, sensitive conversations, "no meetings", a recent decline, or after you rejected a proposal for that contact.
 2. **Proposal.** The draft appears in **Approvals** marked *meeting proposal*. The AI writes only the short opening sentence; the times, the duration and the link are inserted by the app from the calendar, for example:
    > Would Tuesday, 24 November 2026 at 2:00 PM UAE time, Wednesday, 25 November 2026 at 11:00 AM UAE time or Thursday, 26 November 2026 at 10:00 AM UAE time work for a quick 20-minute call?
@@ -108,7 +111,18 @@ If the connection drops or the app closes during a booking, the app checks with 
   - **Cancel meeting** (removes the calendar event, drafts a polite note) and **Close**
 - When a message cannot go through LinkedIn automatically (for example an operator move), the text is shown for you to copy.
 
+- **Reminders due:** see *Reminders* below.
+
 Exports never contain tokens, the client secret or calendar credentials.
+
+### Reminders
+
+Default: 24 hours and 1 hour before the meeting (*Settings → Meeting Automation → Schedule → Reminders*).
+
+- At booking time the reminders are set on the Google Calendar event (pop-up reminders for the client's calendar).
+- When a LinkedIn reminder is due, it appears under **Reminders due** on the Meetings page with the exact text (time in UAE time, duration, meeting link). Press **Copy**, paste it into the LinkedIn conversation, then **Mark sent** (or **Skip**). The app does not send reminders on LinkedIn by itself.
+- Reminders are stored in the database: they survive a restart, are never prepared twice, follow a moved meeting (the old ones are skipped), and are skipped for a cancelled, declined or completed meeting or once the meeting has started.
+- A reminder that is already past at booking time (for example the 24-hour one for a meeting booked 6 hours ahead) is not created.
 
 ## 7. Safe rollout
 

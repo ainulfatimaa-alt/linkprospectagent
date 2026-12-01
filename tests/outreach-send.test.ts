@@ -206,7 +206,7 @@ describe('guarded send path - pre-send checks', () => {
     const id = await prospectWithDraft(h);
     h.ctx.settings.update({ pauseAutomation: true });
     expect((await h.ctx.sending.sendFirstMessage(id, 'manual')).code).toBe('AUTOMATION_PAUSED');
-    h.ctx.settings.update({ pauseAutomation: false });
+    h.ctx.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP');
 
     h.clock.set('2026-09-14T16:30:00.000Z'); // 20:30 Dubai
     expect((await h.ctx.sending.sendFirstMessage(id, 'manual')).code).toBe('OUTSIDE_ACTIVE_HOURS');

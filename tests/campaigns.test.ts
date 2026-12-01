@@ -326,7 +326,7 @@ describe('campaign lifecycle: start / pause / resume / restart / safety stop', (
     // Still unhealthy: resume refused. Healthy again (and pauseAutomation cleared by the operator): resume works.
     expect((await h.ctx.campaigns.resume(c.id)).ok).toBe(false);
     h.provider.state = 'CONNECTED';
-    h.ctx.settings.update({ pauseAutomation: false });
+    h.ctx.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP');
     await h.ctx.linkedinSession.checkConnection();
     const resumed = await h.ctx.campaigns.resume(c.id);
     expect(resumed.ok).toBe(true);

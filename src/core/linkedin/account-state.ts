@@ -103,6 +103,8 @@ const RESTRICTION_PATTERNS = [
   /account has been restricted/,
   /we've restricted your account/,
   /we have restricted your account/,
+  /we restricted your account/,
+  /your restriction will be lifted/,
   /your account is restricted/,
   /access to your account has been temporarily restricted/,
   /you've reached the limit/,

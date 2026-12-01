@@ -1,6 +1,6 @@
 export const APP_NAME = 'LINKPROSPECT AGENT';
 export const APP_DISPLAY_NAME = 'LinkProspect Agent';
-export const APP_VERSION = '0.1.0';
+export const APP_VERSION = '0.2.1';
 export const APP_PHASE = 'Release candidate';
 
 /** Default business timezone used for daily counters and active hours. */
@@ -57,6 +57,8 @@ export const REPLENISH_MAX_CONSECUTIVE_FAILURES = 3;
  */
 export const REPLY_RECONCILE_AFTER_HOURS = 24;
 export const REPLY_RECONCILE_BATCH = 2;
+/** Just-in-time top-up: minimum time between two conversation checks, so a day's checks are never a burst. */
+export const JIT_CHECK_MIN_GAP_MS = 3 * 60_000;
 /**
  * Stale OUTBOUND_NO_REPLY refresh: an explicit, read-only operator action that
  * re-reads already-discovered no-reply conversations whose last history read
@@ -67,6 +69,9 @@ export const STALE_OUTBOUND_REFRESH_AFTER_HOURS = 24;
 export const STALE_OUTBOUND_REFRESH_BATCH = 10;
 
 /** Activity log action names for the Phase 3 outreach pipeline. */
+/** Typed by the operator to release the emergency stop (checked in the main process, not only in the UI). */
+export const EMERGENCY_STOP_RELEASE_PHRASE = 'RELEASE EMERGENCY STOP';
+
 export const OUTREACH_ACTIONS = {
   PROSPECT_CREATED: 'PROSPECT_CREATED',
   PROSPECT_UPDATED: 'PROSPECT_UPDATED',
@@ -101,6 +106,8 @@ export const OUTREACH_ACTIONS = {
   REPLENISHMENT_SATISFIED: 'REPLENISHMENT_SATISFIED',
   REPLENISHMENT_EXHAUSTED: 'REPLENISHMENT_EXHAUSTED',
   REPLENISHMENT_HALTED: 'REPLENISHMENT_HALTED',
+  REPLENISHMENT_CHECK: 'REPLENISHMENT_CHECK',
+  REPLENISHMENT_DAILY_LIMIT: 'REPLENISHMENT_DAILY_LIMIT',
   REPLY_RECONCILED: 'REPLY_RECONCILED',
   /** Read-only refresh of stale OUTBOUND_NO_REPLY conversations (one summary per batch). */
   STALE_OUTBOUND_REFRESHED: 'STALE_OUTBOUND_REFRESHED',

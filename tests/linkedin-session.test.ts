@@ -67,7 +67,7 @@ let ctx: AppContext;
 let fake: FakeProvider;
 
 function create(): AppContext {
-  return AppContext.create({
+  const created = AppContext.create({
     databasePath: join(dir, 'test.sqlite'),
     linkedinProfileDir: join(dir, 'browser', 'linkedin-profile'),
     env: { groqApiKey: null, groqModel: null },
@@ -77,6 +77,9 @@ function create(): AppContext {
       return fake;
     }
   });
+  // Only a fresh database (default ON) is released; a restart keeps whatever was persisted.
+  if (!created.activity.list({ limit: 50, offset: 0 }).items.some((a) => a.action === 'EMERGENCY_STOP_RELEASED')) created.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP');
+  return created;
 }
 
 const actions = (): string[] => ctx.activity.list({ limit: 50, offset: 0, category: 'linkedin' }).items.map((i) => i.action);

@@ -17,6 +17,9 @@ import { migration015 } from './015_social_research_tasks';
 import { migration016 } from './016_ai_research';
 import { migration017 } from './017_daily_research_schedule';
 import { migration018 } from './018_meetings';
+import { migration019 } from './019_meeting_reminders';
+import { migration020 } from './020_install_state';
+import { migration021 } from './021_read_budget';
 
 /** Ordered list of all migrations. Add new migrations at the end. */
-export const migrations: Migration[] = [migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008, migration009, migration010, migration011, migration012, migration013, migration014, migration015, migration016, migration017, migration018];
+export const migrations: Migration[] = [migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008, migration009, migration010, migration011, migration012, migration013, migration014, migration015, migration016, migration017, migration018, migration019, migration020, migration021];

@@ -35,6 +35,14 @@ export interface FacebookBrowserProviderOptions {
 const IDLE_SCROLL_LIMIT = 2;
 /** "See more" expansions per pass (keeps one pass short). */
 const SEE_MORE_PER_PASS = 15;
+/** A page that keeps navigating is re-read at most this many times before the error is reported. */
+const READ_ATTEMPTS = 4;
+const NAVIGATION_SETTLE_MS = 5_000;
+
+/** The page navigated while it was being read (a redirect, a security check): the read changed nothing and can be repeated. */
+export function isNavigationInterruption(err: unknown): boolean {
+  return /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated|most likely because of a navigation/i.test(describeError(err));
+}
 
 /**
  * The ONLY file that drives a browser for Facebook. Same model as the
@@ -99,7 +107,11 @@ export class FacebookBrowserProvider implements FacebookProvider {
     if (blocked) return blocked;
 
     await page.waitForSelector('[role="feed"]', { timeout: 10_000 }).catch(() => undefined);
-    const access = classifyGroupPage(await this.signals(page));
+    const signals = await this.signals(page);
+    // The page may have moved to a security check or sign-in page since the first look.
+    const moved = this.stateOutcome(classifyFacebookState(signals), []);
+    if (moved) return moved;
+    const access = classifyGroupPage(signals);
     if (access.outcome !== 'OK') return { outcome: access.outcome, state: first, articles: [], detail: access.detail };
 
     const seen = new Map<string, RawFacebookArticle>();
@@ -108,11 +120,13 @@ export class FacebookBrowserProvider implements FacebookProvider {
       if (o.shouldStop()) return { outcome: 'STOPPED', state: first, articles: [...seen.values()], detail: 'Stopped by the operator.' };
       await this.expandSeeMore(page);
       if (!this.onGroupPage(page, groupId)) {
-        return { outcome: 'LAYOUT_UNRECOGNIZED', state: await this.safeInspect(page), articles: [...seen.values()], detail: 'The Facebook window left the group page unexpectedly; reading stopped.' };
+        // A security check or sign-in page that replaced the group is reported as such, not as a layout problem.
+        const now = await this.settledOrUnknown(page);
+        return this.stateOutcome(now, [...seen.values()]) ?? { outcome: 'LAYOUT_UNRECOGNIZED', state: now, articles: [...seen.values()], detail: 'The Facebook window left the group page unexpectedly; reading stopped.' };
       }
-      const { feed, articles } = await page.evaluate(extractGroupArticlesInPage);
+      const { feed, articles } = await this.read(page, extractGroupArticlesInPage);
       if (!feed) {
-        const now = await this.safeInspect(page);
+        const now = await this.settledOrUnknown(page);
         return this.stateOutcome(now, [...seen.values()]) ?? { outcome: 'LAYOUT_UNRECOGNIZED', state: now, articles: [...seen.values()], detail: 'The group feed disappeared while reading; nothing more was read.' };
       }
       let added = 0;
@@ -132,9 +146,11 @@ export class FacebookBrowserProvider implements FacebookProvider {
       idle = added === 0 ? idle + 1 : 0;
       if (idle >= IDLE_SCROLL_LIMIT) break;
 
-      await page.evaluate(() => window.scrollBy(0, Math.round(window.innerHeight * 0.9)));
+      await page.evaluate(() => window.scrollBy(0, Math.round(window.innerHeight * 0.9))).catch((err: unknown) => {
+        if (!isNavigationInterruption(err)) throw err; // a scroll is never repeated; the page is classified below
+      });
       await new Promise((r) => setTimeout(r, o.scrollPauseMs));
-      const after = await this.inspect(page);
+      const after = await this.inspectSettled(page);
       const stop = this.stateOutcome(after, [...seen.values()]);
       if (stop) return stop;
     }
@@ -176,7 +192,7 @@ export class FacebookBrowserProvider implements FacebookProvider {
       const stop = this.stateOutcome(state, []);
       if (stop) return { outcome: stop.outcome as SourceReadOutcome, state, candidates: [...found.values()], detail: stop.detail };
       await page.waitForSelector('[role="main"] a[href*="/groups/"]', { timeout: 8_000 }).catch(() => undefined);
-      const raw = await page.evaluate(extractFacebookGroupSearchInPage);
+      const raw = await this.read(page, extractFacebookGroupSearchInPage);
       for (const c of normalizeFacebookGroupResults(raw.groups, plan)) if (!found.has(c.target)) found.set(c.target, c);
     }
     return { outcome: 'OK', state, candidates: [...found.values()], detail: found.size === 0 ? 'Facebook search showed no groups for these searches.' : null };
@@ -215,8 +231,24 @@ export class FacebookBrowserProvider implements FacebookProvider {
     }
   }
 
+  /** Runs a read-only function in the page; when a navigation interrupts it, waits for the new page and reads that instead. */
+  private async read<T>(page: Page, fn: () => T): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return (await page.evaluate(fn)) as T;
+      } catch (err) {
+        if (attempt >= READ_ATTEMPTS || !isNavigationInterruption(err)) throw err;
+        await page.waitForLoadState('domcontentloaded', { timeout: NAVIGATION_SETTLE_MS }).catch(() => undefined);
+      }
+    }
+  }
+
+  private async settledOrUnknown(page: Page): Promise<FacebookStateResult> {
+    return this.inspectSettled(page).catch(() => this.safeInspect(page));
+  }
+
   private async signals(page: Page): Promise<FacebookPageSignals> {
-    const s = await page.evaluate(collectFacebookSignalsInPage);
+    const s = await this.read(page, collectFacebookSignalsInPage);
     const cookies = await this.context!.cookies(FACEBOOK_HOME).catch(() => []);
     return { ...s, hasSessionCookie: cookies.some((c) => c.name === 'c_user' && c.value.length > 0) };
   }

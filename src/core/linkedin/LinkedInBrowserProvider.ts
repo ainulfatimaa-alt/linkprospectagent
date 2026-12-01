@@ -63,6 +63,8 @@ export interface LinkedInBrowserProviderOptions {
   getLaunchConfig: () => LinkedInBrowserLaunchConfig;
   /** Called when the browser context closes for any reason (user closed the window, crash). */
   onBrowserClosed?: (reason: string) => void;
+  /** Emergency stop, checked before typing and immediately before the Send click. */
+  isEmergencyStopOn?: () => boolean;
 }
 
 /** A page or an iframe (the 2026 messaging overlay is an iframe). */
@@ -362,7 +364,7 @@ export class LinkedInBrowserProvider implements LinkedInProvider {
     // may have reached LinkedIn as something to CONFIRM or leave UNCERTAIN - never as a clean failure.
     const slug = linkedInProfileSlug(target.profileUrl) ?? '';
     const surface = this.composerSurface(page, target, slug, tracer);
-    const sent = await runComposerSend(surface, body, { wait: (ms) => this.pause(ms) });
+    const sent = await runComposerSend(surface, body, { wait: (ms) => this.pause(ms), isEmergencyStopOn: this.options.isEmergencyStopOn });
     switch (sent.outcome) {
       case 'CONFIRMED': {
         const current = surface.current();

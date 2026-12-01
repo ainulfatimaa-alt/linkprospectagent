@@ -132,7 +132,7 @@ describe('SettingsService', () => {
     ctx.dailyCounter.getStatus(new Date('2026-09-14T06:00:00Z'));
     ctx.settings.update({ pauseAutomation: true });
     const reset = ctx.settings.resetToDefaults();
-    expect(reset.pauseAutomation).toBe(false);
+    expect(reset.pauseAutomation).toBe(true); // a reset never releases the emergency stop
     expect(reset.messageRampStartDate).toBe('2026-09-14');
   });
 });

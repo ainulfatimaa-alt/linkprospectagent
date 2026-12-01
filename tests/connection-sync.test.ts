@@ -95,7 +95,7 @@ describe('connection sync - discovery, dedupe, resume', () => {
     expect(acts()).toContain('CONNECTION_SYNC_PAUSED');
     expect(h.ctx.settings.get('pauseAutomation')).toBe(true); // pause policy engaged by the live check
 
-    h.ctx.settings.update({ pauseAutomation: false });
+    h.ctx.settings.releaseEmergencyStop('RELEASE EMERGENCY STOP');
     h.provider.state = 'CONNECTED';
     await h.ctx.linkedinSession.checkConnection();
     await h.ctx.linkedinSession.closeBrowser();

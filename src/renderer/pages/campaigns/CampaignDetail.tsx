@@ -291,6 +291,9 @@ export function CampaignDetail(): JSX.Element {
 
       <ConfirmDialog open={action === 'start'} title="Start campaign?" confirmLabel="Start campaign" busy={busy} onConfirm={() => void run()} onCancel={() => setAction(null)}>
         <p>
+          Emergency stop: <strong>{metrics.automationPaused ? 'ON - the campaign will be refused; release the stop first' : 'OFF - real messages will be sent'}</strong>
+        </p>
+        <p>
           LinkedIn is checked first. If it is connected and healthy, <strong>{campaign.name}</strong> begins at Day 1 of its ramp ({campaign.rampEnabled ? campaign.rampStartLimit : campaign.rampMaximum} per day) and sends gradually within {describeActiveWindow(campaign.activeHoursStart, campaign.activeHoursEnd, campaign.businessTimezone)}.
           {campaign.autoSendFirstMessage ? ' First messages are sent automatically.' : ' Auto-send is off: drafts wait for you to press Send Now.'}
           {campaign.requireApprovalAfterFirstMessage ? ' Follow-up drafts require your approval.' : ' Eligible no-reply follow-ups are sent automatically.'}
@@ -300,6 +303,9 @@ export function CampaignDetail(): JSX.Element {
         <p>Sending stops immediately. Queued prospects and progress are kept, and replies you still need to approve stay where they are.</p>
       </ConfirmDialog>
       <ConfirmDialog open={action === 'resume'} title="Resume campaign?" confirmLabel="Resume" busy={busy} onConfirm={() => void run()} onCancel={() => setAction(null)}>
+        <p>
+          Emergency stop: <strong>{metrics.automationPaused ? 'ON - the campaign will be refused; release the stop first' : 'OFF - real messages will be sent'}</strong>
+        </p>
         <p>LinkedIn is checked first. The campaign then continues at its normal pace - there is no catch-up burst for the time it was {campaign.status === 'SAFETY_STOPPED' ? 'stopped' : 'paused'}.</p>
       </ConfirmDialog>
       <ConfirmDialog open={action === 'schedule' && schedule !== null} title="Edit schedule" confirmLabel="Save schedule" busy={busy} onConfirm={() => void run()} onCancel={() => setAction(null)}>

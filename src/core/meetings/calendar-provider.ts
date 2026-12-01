@@ -50,6 +50,8 @@ export interface CalendarEventInput {
   attendees: { email: string; displayName?: string }[];
   /** Tags the event so it can be recognised as ours (meeting id). */
   privateProperties: Record<string, string>;
+  /** Google Calendar pop-up reminders for the calendar owner (minutes before). Omitted: the calendar's defaults. */
+  reminderMinutes?: number[];
 }
 
 export interface CalendarEvent {

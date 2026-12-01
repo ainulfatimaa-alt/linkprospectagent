@@ -221,3 +221,31 @@ The supervised steps are in [09-meetings.md](09-meetings.md#7-safe-rollout).
 Not verified live: Google sign-in, free/busy, event and invitation writes, LinkedIn sends.
 
 **Full suite on the final code (2026-11-23):** 75 files, 1049 tests, 0 failed, no unhandled errors, run as 8 shards with 2 workers and JSON reports. Two unsharded runs (and the first try of shard 1) ended early with exit code 0 and no summary on this PC (about 0.4 GB RAM free; cause not proven): always check the totals, not the exit code.
+
+## RC3 + Meetings, phase 3 (2026-11-25): lifecycle completion
+
+**Trial state found before this phase** (read from a copy of `linkprospect-testing\rc3-meetings`, nothing changed):
+- Google connected as linkprospectsuae@gmail.com with the 5 scopes, calendar "LinkProspectUae", Meet link xif-aiwc-nvk verified, read-only calendar check OK.
+- 2026-11-24: emergency stop switched off by the operator (09:11), campaign resumed (09:36). The trial build sent 52 LinkedIn messages (51 follow-ups, 1 first message) until the campaign was paused (21:00). The emergency stop is still off.
+- One real meeting proposal (Anurag Pandey, LP-1022) waits in Approvals; it offers 25, 26 and 27 Nov.
+
+**Changes:**
+- **Meeting-request detection** (`meeting-intent.ts`): a context-aware detector replaces keyword matching. Pleasantries are removed first ("nice to meet you", "thanks for connecting", "call it a day"), then a request is needed in context: request verb + meeting noun, modal + talking verb, availability ask or invite ask. Negations are handled. The general reply classifier's MEETING_INTEREST label alone no longer triggers a proposal.
+  - *Before:* "Nice to meet you too!" proposed a meeting; "Can we discuss this?", "Let's connect next week" and "Ping me a time that works" did not.
+- **Calendar event:** title "Partnership Discussion – [Name]"; description with prospect, purpose, duration, timezone, LinkedIn profile, internal references (meeting, prospect, conversation) and the Meet link. Private properties carry the meeting, prospect and conversation ids.
+- **Meet link:** an unverified link blocks proposals, bookings and confirmations, and changing the link clears its verification. Evidence: meet.google.com answers real and invented codes identically (HTTP 302 to /unsupported) to an anonymous request, so no automated validity check is possible.
+- **Reminders** (migration 019 `meeting_reminders`, additive):
+  - Persistent rows per (meeting, offset, start), UNIQUE.
+  - Prepared by a database-only pass on every scheduler tick (also with no running campaign or the emergency stop on), at start-up and on page refresh.
+  - Moved meeting: old reminders SKIPPED, new ones created. Cancelled/declined/completed: SKIPPED. Never prepared after the start.
+  - Google pop-up reminders are set on the event.
+  - LinkedIn delivery is by the operator (copy, then Mark sent). **Not automatic:** the send path has no verified mode for an unprompted message to a contact who has replied.
+- **Bug fixed (from phase 1):** the Meetings tab search queried non-existent columns (`linkedin_profile_url`, `company_name`) and failed with an error. Regression test added.
+
+**Tests:** `tests/meeting-intent.test.ts` (31) and 8 new lifecycle tests in `meetings-flow.test.ts`: reminders once/restart/due/sent, move/cancel, started, unverified link, confirmation failure then retry with no second event, duplicate confirmation gives one event, auto-book conflict gives alternatives, search/date range. Migration 019 verified on a copy of the trial database (34 tables identical, integrity ok, re-run no-op).
+
+**Not verified live:** Google event create/move/cancel and invitations against the real calendar (supervised test panel ready); LinkedIn proposal/confirmation delivery to a test contact; the OAuth consent-screen status (Cloud Console would not load in the browser here).
+
+## Release candidate 0.2.0 (2026-11-25)
+
+Campaign safety hardening, stale meeting-message guard, migration 020 (install state). Scope, evidence, install, recovery and open items: [10-release-0.2.0.md](10-release-0.2.0.md).

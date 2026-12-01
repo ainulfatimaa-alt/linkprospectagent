@@ -170,7 +170,7 @@ describe.sequential('FacebookBrowserProvider in a real browser (local fixtures, 
       const blocked = await p.readGroupPosts('blocked', read);
       expect(blocked).toMatchObject({ outcome: 'BLOCKED' });
       expect(blocked.state.state).toBe('CHECKPOINT');
-      const mid = await p.readGroupPosts('midblock', read);
+      const mid = await p.readGroupPosts('midblock', { ...read, scrollPauseMs: 1_500 }); // enough for the fixture's own redirect to commit; the exact interleavings are in facebook-navigation-race.test.ts
       expect(mid.outcome).toBe('BLOCKED');
       expect(mid.articles).toHaveLength(3); // what was visible before the check is returned, flagged by the outcome
     } finally {

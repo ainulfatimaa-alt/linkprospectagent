@@ -173,6 +173,30 @@ export interface MeetingDetail extends MeetingListItem {
   attempts: MeetingBookingAttempt[];
   conversation: { direction: 'inbound' | 'outbound'; text: string; sentAt: string | null }[];
   activity: { at: string; severity: string; summary: string }[];
+  reminders: MeetingReminder[];
+}
+
+export type MeetingReminderStatus = 'PENDING' | 'DUE' | 'SENT' | 'SKIPPED';
+
+/** A reminder for one meeting start (see migration 019). */
+export interface MeetingReminder {
+  id: number;
+  meetingId: number;
+  offsetMinutes: number;
+  meetingStart: string;
+  dueAt: string;
+  status: MeetingReminderStatus;
+  /** The LinkedIn reminder text, prepared when the reminder became due. */
+  messageText: string | null;
+  reason: string | null;
+  dueNoticedAt: string | null;
+  sentAt: string | null;
+}
+
+/** A due reminder with its prospect, for the Meetings page. */
+export interface DueMeetingReminder extends MeetingReminder {
+  prospectName: string;
+  profileUrl: string;
 }
 
 export interface MeetingStats {
@@ -190,6 +214,10 @@ export interface MeetingStats {
   rescheduled: number;
   failed: number;
   interestDetected: number;
+  /** Reminders prepared and waiting to be sent by the operator. */
+  remindersDue: number;
+  /** Reminders scheduled for later. */
+  remindersPending: number;
 }
 
 export interface MeetingListQuery {

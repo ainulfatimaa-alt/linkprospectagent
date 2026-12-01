@@ -7,6 +7,7 @@ import type { LinkedInThreadMessage } from '../src/core/providers';
 let h: Harness;
 beforeEach(async () => {
   h = createHarness();
+  h.ctx.settings.update({ campaignTopUpMode: 'bulk' }); // this file covers the bulk top-up; just-in-time is in campaign-jit-topup.test.ts
   await connect(h);
 });
 afterEach(async () => {

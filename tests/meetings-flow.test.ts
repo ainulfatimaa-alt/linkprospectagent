@@ -43,6 +43,7 @@ beforeEach(async () => {
   h = createHarness({ nowIso: '2026-11-23T08:00:00.000Z', extra: { calendarProviderFactory: () => cal } });
   await connect(h);
   h.ctx.settings.update({ meetingLink: LINK });
+  h.ctx.meetings.markLinkVerified();
 });
 afterEach(async () => {
   await h.cleanup();
@@ -202,6 +203,7 @@ describe('rejections, opt-outs and pauses', () => {
     h = createHarness({ nowIso: '2026-11-23T08:00:00.000Z', extra: { calendarProviderFactory: () => cal } });
     await connect(h);
     h.ctx.settings.update({ meetingLink: LINK });
+    h.ctx.meetings.markLinkVerified();
     await campaignWithInbound();
     await draftReply();
     await approveAndSend('proposal');
@@ -254,7 +256,11 @@ describe('confirmations: explicit slot -> recheck -> booking -> LinkedIn confirm
     expect(ev).toMatchObject({ start: WED_14, location: LINK, timeZone: 'Asia/Dubai', attendees: [] });
     expect(Date.parse(ev.end) - Date.parse(ev.start)).toBe(20 * 60_000);
     expect(ev.description).toContain('https://www.linkedin.com/in/jane-reply');
-    expect(ev.description).toContain('No verified email');
+    expect(ev.description).toContain('no verified email');
+    expect(ev.summary).toBe('Partnership Discussion – Jane Reply');
+    for (const line of ['Meeting arranged through LinkProspect Agent.', 'Prospect: Jane Reply', 'Purpose: Partnership discussion', 'Duration: 20 minutes', 'Timezone: Asia/Dubai', `Google Meet: ${LINK}`]) expect(ev.description).toContain(line);
+    expect(ev.description).toMatch(/Reference: LinkProspect meeting #\d+, prospect #\d+/);
+    expect(ev.reminderMinutes).toEqual([1440, 60]);
     expect(sendUpdates).toBe('none');
     expect(meeting()).toMatchObject({ invitationStatus: 'NOT_SENT_NO_EMAIL', confirmationStatus: 'DRAFTED', meetingLink: LINK, calendarEventLink: expect.stringContaining('calendar.google.com') });
 
@@ -522,5 +528,181 @@ describe('supervised rollout controls', () => {
     h.groq.queue.push(FakeGroq.goodReply());
     await h.ctx.scheduler.runCycle();
     expect(h.ctx.approvals.list({ states: ['APPROVED'] }).items).toHaveLength(0);
+  });
+});
+
+describe('meeting lifecycle completion: reminders, link verification, notification retry, duplicates', () => {
+  async function bookedTue(): Promise<void> {
+    await campaignWithInbound();
+    await draftReply();
+    await approveAndSend('proposal');
+    contactReplies('Tuesday at 11 works for me');
+    await h.ctx.replies.draft(liveCandidate().id);
+    await h.ctx.meetings.operatorBook(meeting().id, null);
+  }
+  const reminders = () => h.ctx.meetingRepo.remindersFor(meeting().id);
+
+  it('booking schedules reminders once, they survive a restart and are prepared exactly once when due (with the exact time and link)', async () => {
+    await bookedTue(); // booked Mon ~13:00 for Tue 11:00 Dubai (< 24 h ahead): only the 1 h reminder is still in the future
+    h.ctx.meetings.refresh();
+    expect(reminders().map((r) => [r.offsetMinutes, r.status])).toEqual([[60, 'PENDING']]);
+    h.ctx.meetings.refresh();
+    expect(reminders()).toHaveLength(1);
+
+    const ctx2 = h.restart();
+    ctx2.meetings.refresh();
+    expect(ctx2.meetingRepo.remindersFor(meeting().id)).toHaveLength(1);
+
+    h.clock.set(dubai(2026, 11, 24, 10, 5));
+    await ctx2.scheduler.runCycle();
+    ctx2.meetings.refresh();
+    const [r] = ctx2.meetingRepo.remindersFor(meeting().id);
+    expect(r.status).toBe('DUE');
+    expect(r.messageText).toContain('Tuesday, 24 November 2026 at 11:00 AM UAE time');
+    expect(r.messageText).toContain(LINK);
+    expect(ctx2.meetings.stats().remindersDue).toBe(1);
+    expect(ctx2.meetings.dueReminders()).toHaveLength(1);
+    ctx2.meetings.markReminderSent(r.id);
+    expect(() => ctx2.meetings.markReminderSent(r.id)).toThrow(/only a due reminder/);
+    ctx2.meetings.refresh();
+    expect(ctx2.meetingRepo.remindersFor(meeting().id).map((x) => x.status)).toEqual(['SENT']);
+    expect(h.provider.sendCalls.filter((c) => /reminder/i.test(c.body))).toHaveLength(0); // the app itself never sends it
+  });
+
+  it('a meeting booked days ahead gets both reminders; moving it skips the old ones and schedules new ones; cancelling skips all', async () => {
+    await campaignWithInbound();
+    await draftReply();
+    await approveAndSend('proposal');
+    const free = await h.ctx.meetings.availability(meeting().id);
+    const first = free.find((s) => Date.parse(s.start) > h.clock.now.getTime() + 2 * 86_400_000)!;
+    await h.ctx.meetings.operatorBook(meeting().id, first);
+    h.ctx.meetings.refresh();
+    expect(reminders().map((r) => r.offsetMinutes).sort((a, b) => a - b)).toEqual([60, 1440]);
+
+    const later = (await h.ctx.meetings.availability(meeting().id)).find((s) => Date.parse(s.start) > Date.parse(first.start) + 86_400_000)!;
+    await h.ctx.meetings.operatorBook(meeting().id, later);
+    h.ctx.meetings.refresh();
+    const byStart = (start: string) => reminders().filter((r) => r.meetingStart === start);
+    expect(byStart(first.start).every((r) => r.status === 'SKIPPED' && /moved/.test(r.reason ?? ''))).toBe(true);
+    expect(byStart(later.start).map((r) => r.status)).toEqual(['PENDING', 'PENDING']);
+
+    await h.ctx.meetings.cancel(meeting().id, 'test');
+    h.ctx.meetings.refresh();
+    expect(reminders().filter((r) => r.status === 'PENDING' || r.status === 'DUE')).toHaveLength(0);
+  });
+
+  it('a reminder is never prepared after the meeting started', async () => {
+    await bookedTue();
+    h.ctx.meetings.refresh();
+    h.clock.set(dubai(2026, 11, 24, 11, 5)); // the app was closed through the reminder time
+    h.ctx.meetings.refresh();
+    expect(reminders()[0].status).toBe('SKIPPED');
+    expect(h.ctx.meetings.dueReminders()).toHaveLength(0);
+  });
+
+  it('an unverified meeting link blocks proposals; changing the link resets its verification', async () => {
+    h.ctx.settings.update({ meetingLink: 'https://meet.google.com/xyz-abcd-efg' });
+    expect(h.ctx.settings.get('meetingLinkVerifiedAt')).toBeNull();
+    await campaignWithInbound();
+    await draftReply();
+    expect(h.ctx.meetingRepo.latestForProspect(prospect().id)?.status ?? 'INTEREST_DETECTED').toBe('INTEREST_DETECTED');
+    expect(inserts()).toHaveLength(0);
+    expect(h.ctx.meetings.overview().automationNotes.join(' ')).toMatch(/not been verified/);
+  });
+
+  it('the event is booked but the LinkedIn confirmation fails: the meeting stays booked, a retry resends only the message (no second event)', async () => {
+    await bookedTue();
+    h.ctx.approvals.sync();
+    const [a] = pending();
+    expect(a.meetingKind).toBe('confirmation');
+    h.clock.advance(60 * 60_000);
+    h.provider.sendScript = () => h.provider.failed('COMPOSER_NOT_FOUND');
+    const r = await h.ctx.approvals.approve(a.id, DESK);
+    expect(r.send?.outcome).toBe('FAILED');
+    expect(meeting()).toMatchObject({ status: 'BOOKED', calendarEventId: expect.any(String) });
+    expect(inserts()).toHaveLength(1);
+    h.provider.sendScript = () => h.provider.confirmed();
+    h.clock.advance(60 * 60_000);
+    const retried = await h.ctx.approvals.retry(a.id);
+    expect(retried.send?.outcome).toBe('CONFIRMED');
+    h.ctx.meetings.refresh();
+    expect(meeting()).toMatchObject({ status: 'BOOKED', confirmationStatus: 'SENT' });
+    expect(inserts()).toHaveLength(1);
+    expect(cal.callsTo('patchEvent')).toHaveLength(0);
+  });
+
+  it('the same confirmation processed again (repeated drafting / polling / scheduler cycles) books exactly one event', async () => {
+    h.ctx.settings.update({ meetingAcceptanceConfirmed: true, meetingAutoBook: true });
+    await campaignWithInbound();
+    await draftReply();
+    await approveAndSend('proposal');
+    const c = contactReplies('Tuesday at 11 works');
+    await h.ctx.replies.draft(c.id);
+    await h.ctx.replies.draft(c.id).catch(() => undefined);
+    h.ctx.replies.ensureCandidates();
+    await h.ctx.scheduler.runCycle();
+    expect(inserts()).toHaveLength(1);
+    expect(meeting().status).toBe('BOOKED');
+  });
+
+  it('a proposal whose offered time has passed (the LP-1022 case) is refused, stays pending and sends nothing', async () => {
+    await campaignWithInbound();
+    await draftReply();
+    const [a] = pending();
+    h.clock.set(dubai(2026, 11, 24, 10, 30)); // Tue 11:00 was offered: under an hour ahead
+    await expect(h.ctx.approvals.approve(a.id, DESK)).rejects.toThrow(/passed or is too close/);
+    await expect(h.ctx.approvals.edit(a.id, `How about ${a.proposedContent}`, DESK)).rejects.toThrow(/passed or is too close/);
+    expect(h.ctx.approvals.list({ states: ['PENDING'] }).items.map((x) => x.id)).toContain(a.id);
+    expect(replySends()).toHaveLength(0);
+  });
+
+  it('a proposal whose offered time was taken since, or whose calendar cannot be read, is refused', async () => {
+    await campaignWithInbound();
+    await draftReply();
+    const [a] = pending();
+    h.clock.advance(60 * 60_000);
+    cal.busy = [{ start: WED_14, end: dubai(2026, 11, 25, 15) }];
+    await expect(h.ctx.approvals.approve(a.id, DESK)).rejects.toThrow(/no longer free/);
+    cal.busy = [];
+    cal.connected = false;
+    await expect(h.ctx.approvals.approve(a.id, DESK)).rejects.toThrow(/cannot be checked/);
+    cal.connected = true;
+    expect(replySends()).toHaveLength(0);
+    expect((await h.ctx.approvals.approve(a.id, DESK)).outcome).toBe('SENT');
+  });
+
+  it('a confirmation for a meeting cancelled meanwhile is never sent', async () => {
+    await bookedTue();
+    h.ctx.approvals.sync();
+    const [a] = pending();
+    expect(a.meetingKind).toBe('confirmation');
+    h.ctx.meetingRepo.update(meeting().id, { status: 'CANCEL_REQUESTED' }, { nowIso: h.clock.now.toISOString() });
+    const before = replySends().length;
+    await expect(h.ctx.approvals.approve(a.id, DESK)).rejects.toThrow(/no longer stands/);
+    expect(replySends()).toHaveLength(before);
+  });
+
+  it('Meetings tab search (name, company, profile, email) and date range work (regression: the search used a missing column)', async () => {
+    await bookedTue();
+    const ids = (q: Parameters<typeof h.ctx.meetings.list>[0]) => h.ctx.meetings.list(q).items.map((m) => m.id);
+    expect(ids({ search: 'Jane Reply' })).toEqual([meeting().id]);
+    expect(ids({ search: 'jane-reply' })).toEqual([meeting().id]);
+    expect(ids({ search: 'nobody-like-this' })).toEqual([]);
+    expect(ids({ from: '2026-11-24', to: '2026-11-24' })).toEqual([meeting().id]);
+    expect(ids({ from: '2026-11-25' })).toEqual([]);
+  });
+
+  it('auto-book: the chosen slot was taken meanwhile -> nothing booked, fresh alternatives drafted', async () => {
+    h.ctx.settings.update({ meetingAcceptanceConfirmed: true, meetingAutoBook: true });
+    await campaignWithInbound();
+    await draftReply();
+    await approveAndSend('proposal');
+    cal.busy = [{ start: TUE_11, end: dubai(2026, 11, 24, 12) }];
+    contactReplies('Tuesday at 11 works');
+    await draftReply(null);
+    expect(inserts()).toHaveLength(0);
+    const [a] = pending();
+    expect(a.meetingKind).toBe('alternative');
+    expect(a.proposedContent).not.toContain('Tuesday, 24 November 2026 at 11:00 AM');
   });
 });

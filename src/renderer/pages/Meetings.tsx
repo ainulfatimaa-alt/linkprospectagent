@@ -8,7 +8,7 @@ import { ConfirmDialog } from '../components/feedback/ConfirmDialog';
 import { StatCard } from '../components/cards/StatCard';
 import { getApi, unwrap, errorMessage } from '../api/client';
 import { fmtDate } from '../components/outreach/outreach-labels';
-import type { MeetingDetail, MeetingListItem, MeetingListQuery, MeetingOverview, MeetingSlot, MeetingStatus } from '../../shared/types/meetings';
+import type { DueMeetingReminder, MeetingDetail, MeetingListItem, MeetingListQuery, MeetingOverview, MeetingSlot, MeetingStatus } from '../../shared/types/meetings';
 import { CONFIRMATION_LABEL, INVITATION_LABEL, STATUS_LABEL, fmtInZone, fmtSlot, statusKind } from '../components/meetings/meeting-labels';
 
 type Notice = { kind: 'success' | 'error' | 'warning' | 'info'; message: string } | null;
@@ -30,6 +30,7 @@ const MOVABLE: MeetingStatus[] = ['BOOKED', 'RESCHEDULE_PROPOSED', 'CANCEL_REQUE
 
 export function Meetings(): JSX.Element {
   const [overview, setOverview] = useState<MeetingOverview | null>(null);
+  const [reminders, setReminders] = useState<DueMeetingReminder[]>([]);
   const [items, setItems] = useState<MeetingListItem[]>([]);
   const [total, setTotal] = useState(0);
   const [filter, setFilter] = useState(0);
@@ -50,8 +51,9 @@ export function Meetings(): JSX.Element {
   const load = useCallback(async () => {
     try {
       const api = getApi().meetings;
-      const [ov, page] = await Promise.all([unwrap(api.overview()), unwrap(api.list(query()))]);
+      const [ov, page, due] = await Promise.all([unwrap(api.overview()), unwrap(api.list(query())), unwrap(api.dueReminders())]);
       setOverview(ov);
+      setReminders(due);
       setItems(page.items);
       setTotal(page.total);
     } catch (err) {
@@ -155,7 +157,41 @@ export function Meetings(): JSX.Element {
           <StatCard label="Cancelled" value={st.cancelled} />
           <StatCard label="Rescheduled" value={st.rescheduled} />
           <StatCard label="Failed bookings" value={st.failed} />
+          <StatCard label="Reminders due" value={st.remindersDue} hint={`${st.remindersPending} scheduled`} />
         </div>
+      )}
+
+      {reminders.length > 0 && (
+        <Panel title={`Reminders due (${reminders.length})`} hint="The app does NOT send these. Copy only copies the text: paste and send it yourself in LinkedIn, then press Mark sent. Reminders for a moved, cancelled or started meeting are skipped automatically.">
+          <table className="table">
+            <tbody>
+              {reminders.map((r) => (
+                <tr key={r.id}>
+                  <td className="nowrap">
+                    <strong>{r.prospectName}</strong>
+                    <div className="dim small-text">meeting {fmtInZone(r.meetingStart, 'Asia/Dubai')}</div>
+                  </td>
+                  <td>
+                    <pre className="message-body small">{r.messageText}</pre>
+                  </td>
+                  <td className="nowrap">
+                    <div className="btn-row">
+                      <button className="btn small" onClick={() => void navigator.clipboard.writeText(r.messageText ?? '').then(() => setNotice({ kind: 'success', message: 'Reminder copied. Paste it into the LinkedIn conversation, then mark it sent.' }))}>
+                        Copy
+                      </button>
+                      <button className="btn small primary" disabled={busy} onClick={() => void act(async () => (await unwrap(getApi().meetings.markReminderSent(r.id)), { message: 'Reminder recorded as sent.' }), 'success')}>
+                        Mark sent
+                      </button>
+                      <button className="btn small" disabled={busy} onClick={() => void act(async () => (await unwrap(getApi().meetings.skipReminder(r.id)), { message: 'Reminder skipped.' }), 'info')}>
+                        Skip
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Panel>
       )}
 
       <Panel
@@ -367,6 +403,17 @@ export function Meetings(): JSX.Element {
                     </div>
                   ))}
                 </div>
+
+                {d.reminders.length > 0 && (
+                  <>
+                    <h3 style={{ margin: '12px 0 6px' }}>Reminders</h3>
+                    {d.reminders.map((r) => (
+                      <div key={r.id} className="small-text">
+                        <Badge kind={r.status === 'SENT' ? 'success' : r.status === 'DUE' ? 'warning' : r.status === 'SKIPPED' ? 'neutral' : 'info'}>{r.status}</Badge> {r.offsetMinutes >= 60 ? `${r.offsetMinutes / 60} h` : `${r.offsetMinutes} min`} before {fmtInZone(r.meetingStart, d.timezone)} <span className="dim">(due {fmtDate(r.dueAt)}{r.reason ? ` - ${r.reason}` : ''})</span>
+                      </div>
+                    ))}
+                  </>
+                )}
 
                 <h3 style={{ margin: '12px 0 6px' }}>Activity</h3>
                 {d.activity.map((a, i) => (
